@@ -6,15 +6,16 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { policySchema, specPolicySchema } from '../src/contracts.ts';
-import { createLifecycle, executionHash, specBinding, startJob } from '../src/lifecycle.ts';
+import { checkedSpecInputs } from '../src/build.ts';
+import { BudgetExceeded, createLifecycle, executionHash, specBinding, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
-import { describeCapabilities } from '../src/changes.ts';
+import { changeAuthority, describeCapabilities } from '../src/changes.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { readSpecFiles } from '../src/spec-io.ts';
-import { requirementHash, specHash } from '../src/spec.ts';
+import { buildManifestPath, constitutionPath, requirementHash, specHash } from '../src/spec.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
-import { registerFrozenBuild } from './fixtures/build.ts';
+import { approvedBuild, fixtureBaseline, manifestText, readerRecord, readNote, registerFrozenBuild } from './fixtures/build.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 
@@ -597,6 +598,247 @@ test('collector includes edits, additions, and deletions without following symli
       /regular text files/);
     symlinkSync('/etc/hosts', join(directory, 'linked.txt'));
     assert.throws(() => collectChanges(directory, sha, 'code', policy, 'delivery', {}), /regular text files/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a build collects under its own budgets and deletes a baseline test only when all its requirements are retired', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-build-collector-'));
+  try {
+    const git = (...args: string[]) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8' }).trim();
+    git('init', '--quiet');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    mkdirSync(join(directory, 'test'));
+    const baseline = ['test/editable.test.ts', 'test/immutable.test.ts', 'test/removable.test.ts'];
+    for (const path of baseline) writeFileSync(join(directory, path), 'before');
+    git('add', '.');
+    git('commit', '--quiet', '-m', 'fixture');
+    const sha = git('rev-parse', 'HEAD');
+    const enabled = policySchema.parse({ ...policy, spec: { build: { maxFiles: 2, maxChangeBytes: 12 } } });
+    const context = { baselineTests: baseline, mutableBaselineTests: ['test/editable.test.ts', 'test/removable.test.ts'],
+      removableBaselineTests: ['test/removable.test.ts'] };
+    const collect = (kind: 'build' | 'delivery') => collectChanges(directory, sha, 'test', enabled, kind, context);
+    const reset = () => { git('checkout', '--quiet', '--', '.'); git('clean', '--quiet', '-fd'); };
+
+    rmSync(join(directory, 'test/removable.test.ts'));
+    assert.deepEqual(collect('build'), [{ path: 'test/removable.test.ts', content: null }]);
+    reset();
+    writeFileSync(join(directory, 'test/editable.test.ts'), 'after');
+    assert.deepEqual(collect('build'), [{ path: 'test/editable.test.ts', content: 'after' }]);
+    reset();
+    rmSync(join(directory, 'test/editable.test.ts'));
+    assert.throws(() => collect('build'), /deleted only when all its requirements are retired/);
+    reset();
+    writeFileSync(join(directory, 'test/immutable.test.ts'), 'after');
+    assert.throws(() => collect('build'), /baseline tests are immutable/);
+    reset();
+    // A build reads its own budgets. The same policy leaves a delivery on the global limits. A file or byte breach names the
+    // limit and the first value over it, so the collector can report it and the controller can check it.
+    const failure = (run: () => unknown): unknown => { try { run(); } catch (error) { return error; } return undefined; };
+    const budgets: [Record<string, string>, RegExp, { limit: string; observed: number }][] = [
+      [{ 'test/a.test.ts': 'x', 'test/b.test.ts': 'x', 'test/c.test.ts': 'x' }, /Changed-file budget exceeded/, { limit: 'files', observed: 3 }],
+      [{ 'test/large.test.ts': 'x'.repeat(13) }, /Change-size budget exceeded/, { limit: 'bytes', observed: 13 }],
+      [{ 'test/a.test.ts': 'x'.repeat(7), 'test/b.test.ts': 'y'.repeat(7) }, /Change-size budget exceeded/, { limit: 'bytes', observed: 14 }],
+    ];
+    for (const [files, message, budget] of budgets) {
+      for (const [path, content] of Object.entries(files)) writeFileSync(join(directory, path), content);
+      const thrown = failure(() => collect('build'));
+      assert.ok(thrown instanceof BudgetExceeded, message.source);
+      assert.match(thrown.message, message);
+      assert.deepEqual(thrown.budget, budget);
+      assert.equal(collect('delivery').length, Object.keys(files).length);
+      reset();
+    }
+    // The limits are inclusive: a result exactly at a limit is collected whole.
+    for (const files of [{ 'test/a.test.ts': 'x', 'test/b.test.ts': 'x' }, { 'test/a.test.ts': 'x'.repeat(12) },
+      { 'test/a.test.ts': 'x'.repeat(6), 'test/b.test.ts': 'y'.repeat(6) }]) {
+      for (const [path, content] of Object.entries(files)) writeFileSync(join(directory, path), content);
+      assert.deepEqual(collect('build').map(change => change.path), Object.keys(files).sort());
+      reset();
+    }
+    // An oversize file is reported after the whole scan, so a path error wins whether it sorts before or after the file.
+    for (const other of ['README.md', 'zz.md']) {
+      writeFileSync(join(directory, 'test/large.test.ts'), 'x'.repeat(13));
+      writeFileSync(join(directory, other), 'x');
+      const thrown = failure(() => collect('build'));
+      assert.ok(thrown instanceof Error && !(thrown instanceof BudgetExceeded), other);
+      assert.match(thrown.message, /Testing agent may only change tests/, other);
+      reset();
+    }
+    // Only a build treats the size of a single file as a budget. A delivery and every other failure keep their plain errors.
+    writeFileSync(join(directory, 'test/large.test.ts'), 'x'.repeat(13));
+    const oversize = failure(() => collectChanges(directory, sha, 'test', { ...enabled, maxChangeBytes: 12 }, 'delivery', context));
+    assert.ok(oversize instanceof Error && !(oversize instanceof BudgetExceeded));
+    assert.match(oversize.message, /regular text files/);
+    reset();
+    symlinkSync('/etc/hosts', join(directory, 'test/linked.test.ts'));
+    const linked = failure(() => collect('build'));
+    assert.ok(linked instanceof Error && !(linked instanceof BudgetExceeded));
+    assert.match(linked.message, /regular text files/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a build job collects and checks the same editable baseline tests that its capabilities list', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-build-entry-'));
+  const source = join(directory, 'source');
+  const output = join(directory, '.sdlc-output');
+  const script = resolve('src/worker.ts');
+  try {
+    mkdirSync(join(source, 'test'), { recursive: true });
+    mkdirSync(output);
+    const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+    git('init', '--quiet');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.invalid');
+    git('config', 'commit.gpgsign', 'false');
+    const baseline = ['test/automatic.test.ts', 'test/granted.test.ts', 'test/immutable.test.ts', 'test/retired.test.ts'];
+    for (const path of baseline) writeFileSync(join(source, path), 'before');
+    git('add', '.');
+    git('commit', '--quiet', '-m', 'fixture');
+    const sha = git('rev-parse', 'HEAD');
+    const enabled = policySchema.parse({ ...policy, spec: {} });
+    const state = createLifecycle(123, 'maintainer', 'Build', sha, 'main', sha, undefined, { requestedBy: 'maintainer', grants: [] });
+    state.plan = makePlan('Approved plan', 0);
+    state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1, authorized: true, actor: 'maintainer',
+      commentId: 1, at: '2026-09-08T12:00:00Z' });
+    registerFrozenBuild(state, ['test/granted.test.ts'],
+      { automatic: ['test/automatic.test.ts', 'test/retired.test.ts'], removable: ['test/retired.test.ts'] });
+    state.phase = 'coding';
+    state.tasks = [{ id: 'implement', title: 'Implement', description: 'Implement the requirement', requirementIds: ['REQ-012-001'],
+      acceptance: ['Works'], completed: false, dependsOn: [] }];
+    startJob(state, 'code', '2026-09-08T12:00:00Z');
+    const capabilities = describeCapabilities('code', enabled, ...changeAuthority(state, baseline));
+    assert.deepEqual([capabilities.mutableBaselineTests, capabilities.removableTests, capabilities.immutableTests],
+      [['test/automatic.test.ts', 'test/granted.test.ts', 'test/retired.test.ts'], ['test/retired.test.ts'], ['test/immutable.test.ts']]);
+    writeFileSync(join(directory, '.sdlc-context.json'), JSON.stringify({ state, policy: enabled, capabilities }));
+    writeFileSync(join(output, 'report.json'), JSON.stringify({ outcome: 'pass', summary: 'Done' }));
+    const run = (...args: string[]) => spawnSync(process.execPath, [script, ...args], {
+      cwd: directory, env: { ...process.env, GITHUB_WORKSPACE: directory }, encoding: 'utf8' });
+    const reset = () => {
+      git('checkout', '--quiet', '--', '.');
+      rmSync(join(output, 'result.json'), { force: true });
+    };
+    // The check and the collection read the same lists, so an agent sees the verdict that the controller applies.
+    for (const path of baseline) assert.equal(run('check', path).status === 0, capabilities.mutableBaselineTests.includes(path), path);
+    const deletion = /deleted only when all its requirements are retired/;
+    const cases: [string, 'edit' | 'delete', RegExp | undefined][] = [
+      ['test/automatic.test.ts', 'edit', undefined], ['test/granted.test.ts', 'edit', undefined],
+      ['test/retired.test.ts', 'edit', undefined], ['test/retired.test.ts', 'delete', undefined],
+      ['test/automatic.test.ts', 'delete', deletion], ['test/granted.test.ts', 'delete', deletion],
+      ['test/immutable.test.ts', 'edit', /baseline tests are immutable/], ['test/immutable.test.ts', 'delete', /baseline tests are immutable/],
+    ];
+    for (const [path, action, refusal] of cases) {
+      if (action === 'delete') rmSync(join(source, path)); else writeFileSync(join(source, path), 'after');
+      const result = run('collect');
+      if (refusal) {
+        assert.notEqual(result.status, 0, `${action} ${path}`);
+        assert.match(result.stderr, refusal, `${action} ${path}`);
+        assert.throws(() => readFileSync(join(output, 'result.json')), /ENOENT/);
+      } else {
+        assert.equal(result.status, 0, result.stderr);
+        assert.deepEqual(JSON.parse(readFileSync(join(output, 'result.json'), 'utf8')).changes,
+          [{ path, content: action === 'delete' ? null : 'after' }], `${action} ${path}`);
+      }
+      reset();
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('prepare gives a build agent job its frozen spec inputs and refuses a checkout that left the snapshot', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-prepare-build-'));
+  const script = resolve('src/worker.ts');
+  const preload = join(directory, 'mock-fetch.mjs');
+  const annotated = (id: string) => `// @req ${id}\ntest('${id}', () => {});`;
+  const tests = { 'test/modified.test.ts': annotated('REQ-012-001'), 'test/retired.test.ts': annotated('REQ-012-002'),
+    'test/regression.test.ts': annotated('REQ-012-003') };
+  const built = { 'REQ-012-001': 'd'.repeat(64), 'REQ-012-002': readerRecord.retired['REQ-012-002']! };
+  const baseline = fixtureBaseline(tests, built);
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  const state = await approvedBuild(baseline, []);
+  state.tasks = [{ id: 'implement', title: 'Implement', description: 'Implement the requirement', requirementIds: ['REQ-012-001'],
+    acceptance: ['Works'], completed: false, dependsOn: [] }];
+  const job = startJob(state, 'code', '2026-09-08T12:00:00Z');
+  const scanState = structuredClone(state);
+  scanState.job = undefined;
+  scanState.phase = 'scanning';
+  const scan = startJob(scanState, 'scan', '2026-09-08T12:00:00Z');
+  const tree = [constitutionPath, 'specs/012-read-note/spec.md', ...Object.keys(tests)].map((path, index) =>
+    ({ path, mode: '100644', type: 'blob', sha: String(index).repeat(40) }));
+  writeFileSync(preload, `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFileSync;
+fs.readFileSync = (path, ...args) => {
+  const result = read(path, ...args);
+  return String(path).endsWith('/.github/sdlc/policy.json') ? JSON.stringify({ ...JSON.parse(result), spec: {} }) : result;
+};
+syncBuiltinESMExports();
+globalThis.fetch = async (input, init) => {
+  const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+  if ((input instanceof Request ? input.method : init?.method || 'GET') !== 'GET') throw new Error('Unexpected method');
+  const path = decodeURIComponent(url.pathname);
+  if (path.endsWith('/git/ref/heads/main')) return Response.json({ object: { sha: '${state.baseSha}' } });
+  if (path.includes('/git/commits/')) return Response.json({ tree: { sha: '${'c'.repeat(40)}' } });
+  if (path.includes('/git/trees/')) return Response.json({ truncated: false, tree: ${JSON.stringify(tree)} });
+  if (!path.endsWith('/repos/owner/repo/contents/issues/7.json') || url.searchParams.get('ref') !== 'sdlc-state') {
+    throw new Error('Unexpected request: ' + url);
+  }
+  const raw = process.env.MOCK_STATE;
+  return new Response(JSON.stringify({ type: 'file', sha: '${'c'.repeat(40)}', size: Buffer.byteLength(raw),
+    content: Buffer.from(raw).toString('base64') }), { status: 200, headers: { 'content-type': 'application/json' } });
+};
+`);
+  const execute = (name: string, current: typeof state, stage: string, id: string, source?: Map<string, string>) => {
+    const workspace = join(directory, name);
+    mkdirSync(workspace);
+    for (const [path, text] of source ?? []) {
+      mkdirSync(join(workspace, 'source', path, '..'), { recursive: true });
+      writeFileSync(join(workspace, 'source', path), text);
+    }
+    const output = join(workspace, 'github-output.txt');
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, script, 'prepare'], {
+      cwd: workspace, encoding: 'utf8', env: {
+        ...process.env, MOCK_STATE: JSON.stringify(current), GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: output,
+        GITHUB_REPOSITORY: 'owner/repo', GH_TOKEN: 'unused', SDLC_BOT_LOGIN: 'sdlc[bot]', SDLC_ISSUE: '7', SDLC_JOB: id,
+        SDLC_SOURCE_SHA: current.job!.inputSha, SDLC_CONTROL_SHA: current.job!.controlSha, SDLC_STAGE: stage,
+        GITHUB_SHA: current.job!.controlSha, GITHUB_ACTOR: 'sdlc[bot]', SDLC_AIC_CREDIT_LIMIT: '', SDLC_KIND: 'build',
+      },
+    });
+    return { result, workspace, output };
+  };
+  try {
+    const checkout = new Map(baseline.files);
+    const valid = execute('valid', state, 'code', job.id, checkout);
+    assert.equal(valid.result.status, 0, valid.result.stderr);
+    const context = JSON.parse(readFileSync(join(valid.workspace, '.sdlc-context.json'), 'utf8'));
+    const frozen = state.build as Extract<NonNullable<typeof state.build>, { scope: unknown }>;
+    assert.deepEqual(context.specInputs, { trust: 'untrusted-data', specSha: frozen.specSha, specHash: frozen.specHash, features: ['012'],
+      files: ['plan.md', 'spec.md'].map(name => ({ path: `specs/012-read-note/${name}`, content: readNote(name) })),
+      constitution: { path: constitutionPath, content: 'Constitution' } });
+    assert.deepEqual(context.specInputs, checkedSpecInputs(frozen as never, readSpecFiles(join(valid.workspace, 'source'), enabled.spec!), enabled.spec!));
+    // The context lists the same editable, deletable and immutable tests that the collection applies.
+    const { mutableBaselineTests, removableTests, immutableTests } = context.capabilities;
+    assert.deepEqual([mutableBaselineTests, removableTests, immutableTests],
+      [['test/modified.test.ts', 'test/retired.test.ts'], ['test/retired.test.ts'], ['test/regression.test.ts']]);
+    assert.equal(readFileSync(join(valid.workspace, '.sdlc-persona.md'), 'utf8'), readFileSync('.github/agents/code.build.agent.md', 'utf8'));
+    assert.match(readFileSync(valid.output, 'utf8'), /kind=build\nscanners=\["audit","secrets"\]\ncodeql=true\nvalidation=tests\n/);
+
+    // A check stage reads no spec checkout and gets no spec inputs.
+    const scanning = execute('scan', scanState, 'scan', scan.id);
+    assert.equal(scanning.result.status, 0, scanning.result.stderr);
+    assert.equal(JSON.parse(readFileSync(join(scanning.workspace, '.sdlc-context.json'), 'utf8')).specInputs, undefined);
+
+    // A checkout whose manifest or spec differs from the freeze stops before any context or persona exists.
+    const moved = new Map(checkout).set(buildManifestPath, manifestText({ ...built, 'REQ-012-001': 'e'.repeat(64) }));
+    const edited = new Map(checkout).set('specs/012-read-note/spec.md', `${readNote('spec.md')}\nAnother paragraph.\n`);
+    for (const [name, source] of [['moved-manifest', moved], ['edited-spec', edited], ['missing-spec', new Map<string, string>()]] as const) {
+      const stale = execute(name, state, 'code', job.id, source);
+      assert.notEqual(stale.result.status, 0, name);
+      assert.match(stale.result.stderr, /the spec changed since the freeze; use \/sdlc revise/, name);
+      assert.throws(() => readFileSync(join(stale.workspace, '.sdlc-context.json')), /ENOENT/, name);
+      assert.throws(() => readFileSync(join(stale.workspace, '.sdlc-persona.md')), /ENOENT/, name);
+    }
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -284,8 +284,21 @@ export function formatObservedModels(models: readonly string[] = []): string {
   return displayed + (models.length > 20 ? ` (+${models.length - 20} more recorded)` : '');
 }
 
+// A budget stop is final for a build: the controller never drops or merges work to fit. A file or byte breach names the
+// limit and the first count or size that crossed it, so the collector can report it and the controller can recheck it.
+export interface BudgetBreach { limit: 'files' | 'bytes'; observed: number }
+export class BudgetExceeded extends Error {
+  budget?: BudgetBreach;
+
+  constructor(message: string, budget?: BudgetBreach) {
+    super(message);
+    this.budget = budget;
+  }
+}
+
 export function validateTasks(tasks: Task[], maximum: number): void {
-  if (!tasks.length || tasks.length > maximum) throw new Error('Task count exceeds policy');
+  if (tasks.length > maximum) throw new BudgetExceeded('Task count exceeds policy');
+  if (!tasks.length) throw new Error('Task count exceeds policy');
   const byId = new Map(tasks.map(task => [task.id, task]));
   if (byId.size !== tasks.length) throw new Error('Duplicate task IDs');
   const visiting = new Set<string>();

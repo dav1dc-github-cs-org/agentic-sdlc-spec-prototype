@@ -490,7 +490,10 @@ A `describe` annotation does not cover its children. A new test file names
 exactly one requirement ID, even if it contains several tests. A mixed
 file has an unannotated leaf or includes an ID outside the modified and
 retired sets. An orphan file has no linked requirement. Both stay immutable
-unless the writer grants the file in the approved build plan.
+unless the writer grants the file in the approved build plan. So does the
+test file of a feature that only needs rework. A file with an annotation on
+every leaf and only modified or retired IDs is editable without a grant. A
+build can delete it only when all its IDs are retired.
 
 ## Policy
 
@@ -520,7 +523,10 @@ of nonempty strings. Limits are positive integers.
 
 Keep `policy.label` equal to `agentic-SDLC`. Reject an equal `build.label`.
 Build limits must fit the global schema maxima. Do not replace the delivery
-limits. Each target has a separate optional Boolean `spec`, default `false`.
+limits: a build lifecycle applies `build.maxTasks`, `build.maxJobs`,
+`build.maxFiles` and `build.maxChangeBytes` to itself, and delivery and spec
+changes keep the global limits. Each target has a separate optional Boolean
+`spec`, default `false`.
 
 `maxSpecBytes` counts all UTF-8 content bytes under `specs/**`.
 `maxRequirements` counts active requirements across the set.
@@ -760,8 +766,11 @@ The controller records `intake: label`, `kind: build`, the writer as
 build lock before reading the spec. It checks the entire published tree
 even if `policy.preflight` is off. That switch controls only the code scan,
 coverage measurement and dependency preflight. Only a writer can approve,
-revise or cancel. The diagram also shows planned comment intake, execution
-and publication. A successful approval hands off to decomposition.
+revise or cancel. A successful approval hands off to decomposition. The
+controller then runs the execution stages, as the paragraphs below describe.
+The traceability gate at validation is planned, so a build cannot yet pass
+validation. The diagram also shows planned comment intake, the convergence
+review and manifest publication.
 
 ```mermaid
 flowchart TD
@@ -769,7 +778,7 @@ flowchart TD
   Lock -->|No| Busy["Refuse and identify the owner"]
   Lock -->|Yes| Freeze["Freeze spec, manifest, constitutions and base"]
   Freeze -->|Invalid baseline| Invalid["Blocked: human repairs the default branch"]
-  Freeze --> Scope["Compute scope and check test conflicts"]
+  Freeze --> Scope["Compute scope and the baseline test lists"]
   Scope -->|Empty, too large or impossible retirement| Refuse["Refuse before build jobs and explain why"]
   Scope -->|Code preflight enabled| Preflight["Baseline code scan and coverage"]
   Scope -->|Code preflight disabled| Plan
@@ -778,9 +787,12 @@ flowchart TD
   Approve -->|Revise| Freeze
   Approve -->|Approve vN| Frozen{"Frozen inputs unchanged?"}
   Frozen -->|No| Stale["Blocked: use /sdlc revise to freeze again"]
-  Frozen -->|Yes| Tasks["Decompose with exact scope coverage"]
-  Tasks --> Code["Implement code and tests; specs are read-only"]
-  Code -->|Spec defect| Defect["Block and propose a spec change issue"]
+  Frozen -->|Yes| Tasks["Decompose with exact scope coverage and a removal task for each retired ID"]
+  Tasks -->|Recheck frozen inputs for each job and result| Code["Implement code and tests; specs are read-only"]
+  Tasks -->|Over the task limit| Budget["Blocked: build limit reached. Restrict the scope and use /sdlc revise"]
+  Code -->|Frozen input changed| Stale
+  Code -->|Over a job, file or byte limit| Budget
+  Code -->|Spec defect| Defect["Block and suggest text for a spec change issue"]
   Code --> Commit["Commit changes with the current manifest"]
   Commit --> Gates["Scan, security, tests, coverage and traceability"]
   Gates -->|Pass| Docs["Update documentation"]
@@ -797,11 +809,15 @@ flowchart TD
 **Freeze.** At intake, bind `baseSha`, `specSha` (the default branch head),
 `specHash`, `manifestHash`, and the constitution hashes. Validate the entire
 spec set. Validate any manifest and require its `specSha` to be an ancestor
-of `baseSha`. Before moving the base at approval, on acceptance of each
-result, at integration, and before publication, call `assertFrozen` against
-the proposed baseline. Recompute the spec, manifest, and constitution hashes.
-A code-only change can move the base. A different frozen input blocks the
-build: "the spec changed since the freeze; use /sdlc revise".
+of `baseSha`. Before moving the base at approval, whenever the default branch or
+the trusted revision moves, on every result of a job, at integration, and
+before publication, call `assertFrozen` against the proposed baseline.
+Recompute the spec, manifest, and constitution hashes. A code-only change can
+move the base. A different frozen input blocks the build: "the spec changed
+since the freeze; use /sdlc revise". The check runs before the controller
+reads a result. It applies to a passing result, a failed run and an
+interrupted checkpoint alike. The controller accepts none of them after a
+change and blocks the build.
 
 The controller stores the source `constitutionHash` and a separate
 `controlConstitutionHash`. The plan hash includes `buildHash`, a digest of
@@ -819,16 +835,81 @@ Include all active requirements of each reworked feature in traceability.
 Apply the feature list to this scope. Refuse an empty scope. Never truncate.
 If the scope or plan exceeds its limit, say "restrict the scope by feature".
 If one feature is too large, say "split the feature". Enforce task, job,
-file, and byte limits at decomposition and during execution.
+file, and byte limits at decomposition and during execution, as the
+[budgets](#build) paragraph below describes.
 
-**Baseline tests.** Parse the base tree at freeze. Automatic edit permission
-requires an annotation on **every** leaf and all IDs in the modified or
-retired sets. To permit edits to a mixed, orphan, or rework-only file, a writer
-must grant it in `mutableTests`, bound by the build plan hash. Each grant must name an existing
-baseline test file. List conflicts in the plan. Require a grant or a separate
-file split before approval. Refuse a retirement that no grant can satisfy
-before any build job runs. Allow deletion only if all requirements of the
-file are retired.
+**Baseline tests.** Parse the base tree at freeze. Decision D7 gives edit
+authority by whole file. A file is *automatic* when it has an annotation on
+**every** leaf and all its IDs are in the modified or retired sets. It is
+*removable* when all its IDs are retired. The freeze stores both lists as
+`build.automatic` and `build.removable`, and the plan hash covers them. A
+mixed file (an unannotated leaf or an ID outside those sets), an orphan file
+and the test file of a rework-only feature stay immutable. To permit edits
+to one of them, a writer must grant it in `mutableTests`, bound by the build
+plan hash. Each grant must name an existing baseline test file. List
+conflicts in the plan. Require a grant or a separate file split before
+approval. Refuse a retirement that no grant can satisfy before any build job
+runs. A grant makes the whole file editable but never allows deletion. Allow
+deletion only for a removable file, because then all its requirements are
+retired. Approval derives the lists again from the current baseline and
+refuses a difference. Every job and the publication use the frozen lists. A
+baseline test that changed after the freeze needs `/sdlc revise`. New test
+files are not baseline tests. They stay free, with one requirement ID for
+each file.
+
+**Execution.** After approval, the build runs the profile stages `decompose`,
+`code`, `scan`, `security`, `test`, `validate` and `document`. The `validate`
+stage also requires the traceability gate. That gate is planned, and the
+controller requires a successful job for each selected check, so a build
+cannot pass `validate` until the gate exists. Each agent stage uses a trusted
+overlay (`decompose.build`, `code.build` or `test.build`) and `specInputs` in
+`.sdlc-context.json`. That object holds the bounded in-scope feature files
+and the constitution at the frozen snapshot, marked as untrusted data. The
+worker derives the spec and manifest hashes from its own checkout before it
+shows any text to an agent. If they differ from the frozen values, or the
+constitution is absent, it refuses to start. The controller checks the
+snapshot again whenever the default branch moves and on every result.
+`specs/**`, `.specify/**` and the manifest are read-only in every stage,
+and the shared path checker enforces this for every proposal. Decomposition
+must cover the added, modified and retired IDs exactly. A retired ID needs a
+removal task, which is a task whose `requirementIds` name retired IDs only.
+The controller derives this from the frozen `scope.retired` before it links a
+task issue or starts a job, never from a title or a description. A task that
+names a retired ID together with another ID is rejected, even when the IDs of
+all tasks are exact. Several live IDs can share a task, and so can several
+retired IDs. Each job binds the registered plan, the frozen `specSha` and
+`specHash`, the workflow revision and the source commit, so new code makes
+older evidence stale. A pause or an interruption invalidates the job. The
+controller accepts no later result of that job.
+
+**Budgets.** `policy.spec.build.maxTasks`, `maxJobs`, `maxFiles` and
+`maxChangeBytes` replace the delivery limits for a build only. Delivery and
+spec changes keep the global limits. The controller checks tasks at
+decomposition, jobs before each dispatch (the count includes every plan
+version), and files and bytes for each result and at publication. The worker
+applies the file and byte limits when it collects changes. A breach makes
+`collect` replace the seeded checkpoint with a stop-only result and exit with
+code 0: `blocked`, the limit, the count or size, no changes and no agent text.
+The agent's own report cannot carry that field. The controller accepts the
+stop, from a passing or a failed run, only for the current job of a build
+stage that can change files, after the freeze check, and only while the value
+is above the limit of the current policy. It records no failure, keeps no
+checkpoint and starts no job. A stop that fails these checks follows the
+ordinary failure rules. The controller never truncates, merges or defers a
+requirement to fit. A build that exceeds a limit stops as `blocked`, with a
+status that starts `Build stopped` and names the limit. `/sdlc retry` cannot
+continue it. Restrict the scope by feature and use `/sdlc revise <feedback>`.
+The job count does not reset, so a maintainer must first raise
+`policy.spec.build.maxJobs` after a jobs stop. The schema maximum is 100
+jobs. After that, cancel the build and start a new one with a smaller
+feature list.
+
+**Spec defects.** An agent that finds a contradictory or infeasible
+requirement returns `blocked` with the `spec_defect` category. The
+controller blocks the build and adds suggested text for a new spec change
+issue to the recovery comment. It does not create the issue, edit a spec or
+amend the build. After a human merges the spec change, a writer uses
+`/sdlc revise <feedback>` to freeze the new snapshot.
 
 **Traceability.** Treat dynamic test names, loops, test-producing helpers,
 imported tests, unsupported constructs, and duplicate qualified names as
@@ -867,15 +948,17 @@ merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
 [Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
 preflight, synthesized work and publication gates. Intake starts `delivery`,
 and it starts `spec_change` in spec mode. The `build` column describes the
-stages through approval and planned execution. A missing implementation cannot
-satisfy a gate.
+stages. The controller runs each stage from `decompose` through `document`.
+The traceability gate, the convergence review, and the build manifest and PR
+are planned. A missing implementation cannot satisfy a gate, so a build cannot
+pass `validate` until the traceability gate exists.
 
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |
-| Preflight | Code scan and coverage when `policy.preflight` is on | Always: deterministic spec baseline check, stage `validate` | Always: snapshot and test conflicts. Code scan and coverage when `policy.preflight` is on |
+| Preflight | Code scan and coverage when `policy.preflight` is on | Always: deterministic spec baseline check, stage `validate` | Always: snapshot, scope and baseline test lists. Code scan and coverage when `policy.preflight` is on |
 | `research` | Delivery plan | Requirements and plan | Approach, dependencies and grants |
 | Approval | Requester or writer | Requester or writer | Writer |
-| `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage |
+| `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage and a removal task for each retired ID |
 | `code` | Implementation | Prose and `plan.md` | Code and tests |
 | `scan` | CodeQL, audit and secrets | Secrets only | Same as delivery |
 | `security` | Agent | Not selected | Agent |
@@ -920,7 +1003,7 @@ the original verdicts before the new `.specify` protection.
 | --- | --- | --- | --- | --- |
 | Unprotected application and vendor paths | `code` | No | `code` | No |
 | New tests | `code`, `test` | No | `code`, `test`, one ID per file | No |
-| Baseline tests | Immutable | No | Only D7 files and writer grants | No |
+| Baseline tests | Immutable | No | Whole files that the freeze lists as automatic, and files that the approved plan grants. Deletion only of a removable file | No |
 | `docs/**`, `README.md` | `code`, `document` | No | `code`, `document` | No |
 | `specs/<feature>/**` except derived files | `code` if unprotected | `code`, approved features and closed list only | No | No |
 | `specs/*/requirements.json`, `specs/changes/**` | `code` if unprotected | No | No | Spec changes only |
@@ -1003,7 +1086,7 @@ without releasing locks. A merge takes precedence over supersession.
 
 | Category | Meaning | Action |
 | --- | --- | --- |
-| `spec_defect` | The spec is contradictory or not feasible. | Block the build. Propose text for a new spec change issue. Do not edit the spec in the build. |
+| `spec_defect` | The spec is contradictory or not feasible. | Block the build. Suggest text for a new spec change issue. The controller creates no issue. Do not edit the spec in the build. |
 | `spec_conflict` | Two spec changes overlap. | Identify the affected feature. Reject stale approval or block publication and require revision. |
 | `spec_baseline_defect` | The spec set on the default branch is invalid. | Block and identify the rule and path. A human repairs the branch. A writer uses `/sdlc retry` to check again. |
 

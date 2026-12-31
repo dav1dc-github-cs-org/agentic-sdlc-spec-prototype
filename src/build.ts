@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { assertSourceConstitution, SourceConstitutionChanged, constitutionHash, isProtectedPath, isReservedForSpec, isSafePath, isTestPath,
   type SnapshotEntry } from './changes.ts';
-import { buildStateSchema, planPolicySchema, type BuildRequest, type FrozenBuild, type PlanPolicy, type Policy } from './contracts.ts';
+import { buildStateSchema, maxAutomaticTests, planPolicySchema, type BuildRequest, type FrozenBuild, type PlanPolicy, type Policy,
+  type SpecPolicy } from './contracts.ts';
 import { buildHash, digest, hasFrozenInputs, matchesBuildPlan, planHash, type Plan } from './domain.ts';
 import type { Lifecycle } from './lifecycle.ts';
-import { buildManifestPath, buildManifestSchema, checkSpecSnapshot, constitutionPath, parseSpec, requirementsSchema,
-  scanAnnotations, specFeature, specHash, type BuildManifest, type RequirementsByFeature } from './spec.ts';
+import { buildManifestPath, buildManifestSchema, checkSpecSnapshot, constitutionPath, isSpecArtifact, parseSpec, requirementsSchema,
+  scanAnnotations, specFeature, specHash, type BuildManifest, type RequirementsByFeature, type SpecFiles } from './spec.ts';
 
 export interface BuildBaseline {
   sha: string;
@@ -20,20 +21,18 @@ export interface BuildBaseline {
 export const staleBuild = 'the spec changed since the freeze; use /sdlc revise';
 const restrict = 'Build refused: restrict the scope by feature.';
 export class BuildRefusal extends Error {}
+// Fixed text for an exhausted budget. The controller never drops, merges or truncates work to fit.
+export const budgetStop = (reason: string) => `Build stopped: ${reason}. The controller never truncates the scope. ` +
+  'Restrict the scope by feature and use `/sdlc revise <feedback>`. A maintainer can raise `policy.spec.build` first.';
 export class SpecBaselineDefect extends BuildRefusal {
   constructor(rule: string) {
     super(`spec_baseline_defect: ${rule}. A human must repair the default branch. Then a writer can use /sdlc retry.`);
   }
 }
 
-async function snapshot({ files, policy, source, control, isAncestor }: BuildBaseline) {
-  if (!policy.spec) throw new BuildRefusal('Build refused: spec mode is not enabled.');
-  for (const tree of [source, control]) {
-    const entry = tree.get(constitutionPath);
-    if (entry?.type !== 'blob' || entry.mode !== '100644' || !entry.sha) throw new SpecBaselineDefect('missing-constitution');
-  }
-  // This is the published tree itself. Its checked records preserve prior retirements, not candidate edits.
-  const { issues } = checkSpecSnapshot(files, policy.spec, { base: files });
+// This is the published tree itself. Its checked records preserve prior retirements, not candidate edits.
+function checkedRecords(files: ReadonlyMap<string, string>, limits: SpecPolicy) {
+  const { issues } = checkSpecSnapshot(files, limits, { base: files });
   if (issues.length) throw new SpecBaselineDefect(issues[0]!.rule);
   const records: RequirementsByFeature = {};
   for (const [path, text] of files) {
@@ -42,6 +41,16 @@ async function snapshot({ files, policy, source, control, isAncestor }: BuildBas
       records[feature] = requirementsSchema.parse(JSON.parse(text));
     }
   }
+  return records;
+}
+
+async function snapshot({ files, policy, source, control, isAncestor }: BuildBaseline) {
+  if (!policy.spec) throw new BuildRefusal('Build refused: spec mode is not enabled.');
+  for (const tree of [source, control]) {
+    const entry = tree.get(constitutionPath);
+    if (entry?.type !== 'blob' || entry.mode !== '100644' || !entry.sha) throw new SpecBaselineDefect('missing-constitution');
+  }
+  const records = checkedRecords(files, policy.spec);
   const raw = files.get(buildManifestPath);
   const manifest = raw === undefined ? undefined : buildManifestSchema.parse(JSON.parse(raw));
   if (manifest && !await isAncestor(manifest.specSha)) throw new SpecBaselineDefect('manifest-ancestry');
@@ -89,9 +98,12 @@ function grantable(path: string, baseline: BuildBaseline) {
     !isProtectedPath(path, policy) && !isReservedForSpec(path, policy);
 }
 
-function conflicts(scope: FrozenBuild['scope'], baseline: BuildBaseline) {
+// Decision D7. One pure rule gives the whole-file test authority of a build, so the freeze, the approval, the workers
+// and the publication check the same lists. A file that mentions no modified or retired ID keeps its regression role.
+function testMutability(scope: FrozenBuild['scope'], baseline: BuildBaseline) {
   const changed = new Set([...scope.modified, ...scope.retired]);
-  const paths: string[] = [];
+  const retired = new Set(scope.retired);
+  const result = { conflicts: [] as string[], automatic: [] as string[], removable: [] as string[] };
   for (const [path, scan] of scanAnnotations(baseline.tests)) {
     const ids = scan.tests.flatMap(test => test.ids);
     // An unsupported construct can hide a leaf. Never infer whole-file authority from a partial parse.
@@ -99,9 +111,12 @@ function conflicts(scope: FrozenBuild['scope'], baseline: BuildBaseline) {
     const mentions = (id: string) => ids.includes(id) || uncertain && baseline.tests.get(path)!.includes(id);
     if (![...changed].some(mentions)) continue;
     if (!grantable(path, baseline)) throw new BuildRefusal('Build refused: split the protected test file first.');
-    if (!scan.fullyAnnotated || ids.some(id => !changed.has(id))) paths.push(path);
+    if (scan.fullyAnnotated && ids.every(id => changed.has(id))) {
+      result.automatic.push(path);
+      if (ids.every(id => retired.has(id))) result.removable.push(path);
+    } else result.conflicts.push(path);
   }
-  return paths;
+  return result;
 }
 
 function checkedPolicy(proposal: PlanPolicy | undefined, requirements: NonNullable<FrozenBuild['requirements']>) {
@@ -117,12 +132,17 @@ function checkedPolicy(proposal: PlanPolicy | undefined, requirements: NonNullab
 export async function freezeBuild(request: BuildRequest, baseline: BuildBaseline): Promise<FrozenBuild> {
   const { records, manifest, ...hashes } = await snapshot(baseline);
   const scope = buildScope(records, manifest, request.features, baseline.policy.spec!.build.maxScopeRequirements);
-  const paths = conflicts(scope.scope, baseline);
-  const minimum = checkedPolicy({ allowTaskSplits: false, dependencies: [], vendorSecurityPatches: [], mutableTests: paths },
+  const { conflicts, automatic, removable } = testMutability(scope.scope, baseline);
+  if (automatic.length > maxAutomaticTests) {
+    throw new BuildRefusal('Build refused: too many baseline test files would become editable. Restrict the scope by feature.');
+  }
+  const minimum = checkedPolicy({ allowTaskSplits: false, dependencies: [], vendorSecurityPatches: [], mutableTests: conflicts },
     scope.requirements);
   const build = buildStateSchema.parse({ requestedBy: request.requestedBy, name: request.name, features: request.features,
-    specSha: baseline.sha, ...hashes, ...scope, conflicts: paths, grants: [] });
+    specSha: baseline.sha, ...hashes, ...scope, conflicts, automatic, removable, grants: [] });
   checkSize(buildDetails(build, baseline.files) + JSON.stringify(minimum));
+  // Every agent job receives these inputs, so a build that cannot fit them is refused before any job runs.
+  specInputs(build, baseline.files, baseline.policy.spec!);
   return build;
 }
 
@@ -168,8 +188,13 @@ export function approvedGrants(state: Lifecycle, baseline: BuildBaseline): strin
   if (!matchesBuildPlan(build, plan)) throw new Error('Plan does not match the frozen build');
   const paths = plan.policy?.mutableTests ?? [];
   checkGrants(paths, baseline);
-  if ([...build.conflicts, ...conflicts(build.scope, baseline)].some(path => !paths.includes(path))) {
+  const current = testMutability(build.scope, baseline);
+  if ([...build.conflicts, ...current.conflicts].some(path => !paths.includes(path))) {
     throw new Error('Grant each mixed test in mutableTests or split the file first. Use /sdlc revise.');
+  }
+  // The writer reviewed these lists in the plan, so a different set needs a new freeze.
+  if (digest(current.automatic) !== digest(build.automatic) || digest(current.removable) !== digest(build.removable)) {
+    throw new Error('The baseline tests changed since the freeze. Use /sdlc revise.');
   }
   return [...paths];
 }
@@ -189,7 +214,39 @@ function buildDetails(build: FrozenBuild, files: ReadonlyMap<string, string>) {
   return `Spec snapshot: \`${build.specSha}\`. Release: ${build.name ?? 'unnamed'}.\n\n` +
     `| ID | Operation | Requirement at the snapshot |\n| --- | --- | --- |\n${rows.join('\n')}\n\n` +
     `New or changed plan.md (features): ${build.planChanges!.join(', ') || 'none'}.\n\n` +
-    `Feature rework: ${rework.join(', ') || 'none'}.\n\nTest conflicts: ${build.conflicts!.join(', ') || 'none'}.`;
+    `Feature rework: ${rework.join(', ') || 'none'}.\n\nTest conflicts: ${build.conflicts!.join(', ') || 'none'}.\n\n` +
+    `Tests editable without a grant: ${build.automatic!.join(', ') || 'none'}.\n\n` +
+    `Tests that may be deleted (every requirement retired): ${build.removable!.join(', ') || 'none'}.`;
+}
+
+// The in-scope feature files and the constitution at the frozen snapshot, for the agent context. The text is untrusted
+// data. A set that exceeds the spec byte budget is refused and never cut.
+function specInputs(build: FrozenBuild, files: ReadonlyMap<string, string>, limits: SpecPolicy) {
+  const features = [...new Set([...build.requirements!.map(({ id }) => id.split('-')[1]!), ...build.scope.rework])].sort();
+  const entries = [...files].filter(([path]) => isSpecArtifact(path) && features.includes(specFeature(path)!))
+    .sort(([first], [second]) => first < second ? -1 : 1);
+  const constitution = files.get(constitutionPath);
+  if (constitution === undefined) throw new SpecBaselineDefect('missing-constitution');
+  const bytes = [...entries.map(([, text]) => text), constitution].reduce((total, text) => total + Buffer.byteLength(text), 0);
+  if (bytes > limits.maxSpecBytes) {
+    throw new BuildRefusal('Build refused: the in-scope spec files and the constitution exceed the spec byte limit. Restrict the scope by feature.');
+  }
+  return { trust: 'untrusted-data' as const, specSha: build.specSha, specHash: build.specHash, features,
+    files: entries.map(([path, content]) => ({ path, content })), constitution: { path: constitutionPath, content: constitution } };
+}
+
+// A worker derives the frozen spec and manifest hashes from its own checkout before it shows any text to an agent.
+// A checkout that fails the spec rules or lacks the constitution has left the frozen snapshot, so the refusal is the same.
+export function checkedSpecInputs(build: FrozenBuild, source: SpecFiles, limits: SpecPolicy) {
+  const files = new Map([...source].map(([path, file]) => [path, typeof file === 'string' ? file : file.content]));
+  const manifest = files.get(buildManifestPath);
+  let current: string | undefined;
+  try { current = files.has(constitutionPath) ? specHash(checkedRecords(files, limits)) : undefined; }
+  catch (error) { if (!(error instanceof SpecBaselineDefect)) throw error; }
+  if (current !== build.specHash || (manifest === undefined ? null : createHash('sha256').update(manifest).digest('hex')) !== build.manifestHash) {
+    throw new BuildRefusal(staleBuild);
+  }
+  return specInputs(build, files, limits);
 }
 
 function checkSize(comment: string) {

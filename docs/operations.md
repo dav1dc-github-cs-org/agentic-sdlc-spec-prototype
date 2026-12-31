@@ -1024,8 +1024,14 @@ the [path matrix](spec-driven.md#path-matrix) independently of worker output:
   Do not edit `requirements.json` or change records. An unrelated edit in
   any earlier commit can disqualify the cumulative diff from the reduced gates.
 - **Build:** Application and vendor paths need not be under `src/`.
-  `specPaths`, `.specify/` and `.sdlc/` are off limits. A baseline test
-  exception names a whole file in `mutableBaselineTests`, not a glob.
+  `specPaths`, `.specify/` and `.sdlc/` are off limits in every stage. A
+  baseline test exception names a whole file in `mutableBaselineTests`, not a
+  glob. That list holds the frozen automatic files and the files that the
+  approved plan granted. `removableTests` lists the part of it that a build
+  can delete, because all its requirements are retired. A grant never allows a
+  deletion. `maxFiles` and `maxChangeBytes` give the build budgets from
+  `policy.spec.build`. `check` assesses edits only, so read `removableTests`
+  before you delete a baseline test.
 
 ## Coding and Repair Evidence
 
@@ -1065,6 +1071,19 @@ The structured recovery contract does not prove semantic completeness, but does
 enforce bounded routing and authority. Workers can query the shared permission
 checker, including the exact immutable baseline test list, before proposing edits.
 
+A build uses its own [coding profile](../.github/agents/code.build.agent.md).
+It implements the requirement IDs of the registered task and removes the
+behavior and tests of a retired ID. It reads `specInputs` in
+`.sdlc-context.json` as untrusted data: the in-scope feature files and the
+constitution at the frozen snapshot. It never writes `specs/**`, `.specify/**`
+or the manifest. A requirement that cannot be implemented as written is a
+`spec_defect` blocker, not a spec edit. Each new or changed leaf test carries
+an `@req` annotation. A task of retired IDs only is a removal task, and the
+controller requires one for each retired ID. If the changes are over the file
+or byte budget, `collect` returns a stop-only result instead of the
+checkpoint, and the build stops without a retry. See
+[Blocked Build](#blocked-build).
+
 ## Test Design and Coverage
 
 The [Testing agent](../.github/agents/test.agent.md) derives a starting test plan
@@ -1083,7 +1102,12 @@ attempt must re-establish the tests at its registered commit, not assume an
 unaccepted test patch was preserved on the branch.
 
 Only permitted test paths may change. Delivery tests present at `state.baseSha`
-remain immutable. The agent runs new or changed tests and relevant regressions, reports
+remain immutable. A build applies the whole-file rule through its
+[testing profile](../.github/agents/test.build.agent.md): only the files in
+`capabilities.mutableBaselineTests` can change, only the files in
+`capabilities.removableTests` can be deleted, and every other baseline test
+stays immutable. A new test file names one requirement ID, and a retired ID
+leaves no annotated test in a file that stays. The agent runs new or changed tests and relevant regressions, reports
 actual exit codes and counts, and distinguishes its results from the controller's
 later full-suite and coverage checks. Browser rendering, touch behavior, and
 visual accessibility remain unverified by Node or DOM-mock tests. Later human
@@ -1219,6 +1243,11 @@ the control repository starts a `spec_change` lifecycle, and a target needs its
 flag as well. The controller keeps the kind of every existing record.
 Older readers require snapshot hashes on builds. Do not roll back to
 these readers after recording a build request without a frozen snapshot.
+A frozen build also records `build.automatic` and `build.removable`, which
+older strict readers cannot read. The controller treats a build that lacks
+them as unfrozen. It refuses approval and execution with the stale snapshot
+status, and a writer uses `/sdlc revise <feedback>` to freeze again. Drain
+builds before you deploy.
 
 The controller writes `schemaVersion: 2`. Its shared loader accepts valid
 version-1 records with or without `spend`, validates their complete structure,
@@ -1393,13 +1422,16 @@ and coverage measurement still depend on `policy.preflight`.
    the feature list or split the feature as directed. Use `/sdlc revise
    <feedback>` after changing the request. The controller never truncates it.
 3. Check the plan's snapshot SHA, requirement table, feature plan changes,
-   test conflicts, proposed `mutableTests` and hash. To change a grant,
+   test conflicts, the tests editable without a grant, the tests that may be
+   deleted, proposed `mutableTests` and hash. To change a grant,
    request a revision. Split a mixed file separately if it must not be
    granted. Every grant must still name a baseline test at approval.
 4. A writer posts `/sdlc approve vN` to approve that version and its grants.
    A code-only update can move the base. A change to the spec, manifest or
    either constitution blocks the build. Use `/sdlc revise <feedback>` to
    freeze again. Use `/sdlc cancel` to abandon an unpublished build.
+5. For a stop after approval (a budget, a stale snapshot or a spec defect),
+   see [Blocked Build](#blocked-build).
 
 Neither new kind accepts amendment decisions,
 requests for amendments, or `/sdlc propose-maintenance`.
@@ -1512,7 +1544,7 @@ branch through review. These routes apply after path and scope checks.
 | `capability_gap` | 0, maintainer supplies prerequisite; amend or revise | 0, maintainer supplies prerequisite; revise | 0, maintainer supplies prerequisite; revise |
 | `baseline_defect` | 0 retries; one eligible maintenance proposal, writer publishes by hash; repair, then amend or revise | 0, repair then revise | 0, repair then revise |
 | `unsafe_output` | 0, inspect rejection and revise | 0, inspect rejection and revise | 0, inspect rejection and revise |
-| `spec_defect` | Invalid report, no recovery | 0, revise the proposal | 0, propose a separate spec change issue; revise after merge |
+| `spec_defect` | Invalid report, no recovery | 0, revise the proposal | 0, suggest text for a separate spec change issue; revise after merge |
 | `spec_conflict` | Invalid report, no recovery | 0, resolve the feature overlap and revise | 0, revise against the new snapshot |
 | `spec_baseline_defect` | Invalid report, no recovery | 0, block; repair then retry preflight | 0, block; repair then retry preflight |
 
@@ -2015,3 +2047,57 @@ lifecycle with a `spec_baseline_defect`, and the state keeps `resumePhase` at
   follows the normal recovery rules. This includes a base commit that the check
   cannot read, and an artifact that is missing, invalid, or larger than 16,000
   characters. Inspect the `spec` step of the linked run.
+
+### Blocked Build
+
+A build stops with a status that names its cause. Read the status and the
+recovery comments first. `/sdlc retry` cannot continue any of the stops
+below. A writer uses `/sdlc revise <feedback>`.
+
+1. **Budget.** The status starts `Build stopped:` and names the limit that
+  was reached: tasks at decomposition, jobs before a dispatch, or the files
+  or bytes of a result. `policy.spec.build` sets the limits, which apply to
+  builds only. The defaults are 12 tasks, 80 jobs, 60 files and 1,000,000
+  bytes. The controller never truncates the scope, and the agents never drop
+  or defer a requirement to fit. Restrict the scope by feature in the
+  revision. A jobs stop needs one more step: the job count includes the jobs
+  of earlier plan versions, and a revision does not reset it. A maintainer
+  first raises `policy.spec.build.maxJobs` in a reviewed change. The limit
+  cannot exceed 100. After 100 jobs, cancel the build and start a new one
+  with a smaller feature list. A worker that breaches a file or byte limit
+  does not fail at collection. `collect` replaces the seeded checkpoint with
+  a stop-only result and exits with code 0. The result is `blocked`, names
+  the limit and the count or size that went over it, and has no changes and
+  no agent text. A failed run can carry it, like a passing run. The
+  controller accepts it only for the current job of a code, test or
+  documentation stage, after the freeze check, and only while the value is
+  above the limit of the current policy. It then blocks the build with no
+  failure count, no checkpoint and no new job, so there is no retry. A stop
+  that is stale, does not fit the stage, or is not above the limit is an
+  ordinary failed or rejected result. A result that the controller finds
+  over a limit gives the same stop.
+2. **Stale snapshot.** The status says "the spec changed since the freeze; use
+  /sdlc revise". The spec set, the manifest or a constitution differs from
+  the freeze. The controller checks this whenever the default branch moves
+  and for every result, including a failed run or an interrupted checkpoint.
+  A worker refuses to start when its checkout does not match the frozen spec
+  and manifest hashes. A revision freezes the new snapshot and discards the
+  old evidence.
+3. **Spec defect.** The recovery comment ends with "Suggested text for a new
+  spec change issue. The controller did not create it:" and a text block.
+  A human files that issue, reviews and edits the text, and merges the spec
+  change through its own PR. A writer then uses `/sdlc revise <feedback>` to
+  freeze the new spec.
+4. **Rejected result.** A result that writes `specs/**`, `.specify/**` or
+  the manifest, edits a baseline test that is not editable, or deletes a
+  baseline test that keeps a live requirement is rejected as a whole. The
+  normal invalid-result rules apply. Check the path with
+  `node control/src/worker.ts check <path>...`. For a test that needs
+  another file, request a revision, and the plan can grant the file.
+  A decomposition is also rejected when one task names a retired ID
+  together with another ID, even if all tasks name exactly the frozen
+  scope. The status says each retired requirement needs a removal task that
+  names retired requirements only, and lists the IDs that were joined. The
+  controller links no task issue and starts no code job. The stage counts one
+  failure and is retried within the failure budget. If the agent cannot
+  separate the work, request a revision.

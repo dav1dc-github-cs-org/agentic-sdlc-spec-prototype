@@ -5,14 +5,15 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { assessChanges, changeAuthority, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges,
+import { checkedSpecInputs } from './build.ts';
+import { assessChanges, changeAuthority, changeLimits, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges,
   type Capabilities, type ChangeContext } from './changes.ts';
 import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, specPolicySchema, workerReportSchema, type Blocker, type Change,
   type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { feedbackFixes } from './feedback.ts';
 import { GitHub } from './github.ts';
-import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
+import { activeDecisions, assertJobAuthorization, BudgetExceeded, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
   type TargetRef } from './lifecycle.ts';
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, requireFrozenBuild,
@@ -66,6 +67,9 @@ export function collectChanges(source: string, sha: string, stage: Stage, policy
   ]);
   const changes: Change[] = [];
   const unsupported = 'Only bounded regular text files can be collected';
+  const limits = changeLimits(policy, kind);
+  // The first file over the byte limit. A build reports it after the scan, so a path or content error elsewhere wins in any order.
+  let oversize: number | undefined;
   for (const path of paths) {
     validateChanges([{ path, content: '' }], stage, policy, kind, context);
     const absolute = resolve(directory, path);
@@ -78,7 +82,12 @@ export function collectChanges(source: string, sha: string, stage: Stage, policy
       // O_NOFOLLOW rejects a swapped symlink, and the descriptor is then the only path-independent view.
       handle = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
       const info = fstatSync(handle);
-      if (!info.isFile() || info.size > policy.maxChangeBytes) throw new Error(unsupported);
+      if (!info.isFile()) throw new Error(unsupported);
+      if (info.size > limits.maxChangeBytes) {
+        if (kind !== 'build') throw new Error(unsupported);
+        oversize ??= info.size;
+        continue;
+      }
       if (kind === 'spec_change' && (info.mode & 0o111)) throw new Error(`Invalid spec file mode: ${path}`);
       changes.push({ path, content: new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(handle)) });
     } catch (error) {
@@ -90,6 +99,7 @@ export function collectChanges(source: string, sha: string, stage: Stage, policy
       if (handle !== undefined) closeSync(handle);
     }
   }
+  if (oversize !== undefined) throw new BudgetExceeded('Change-size budget exceeded', { limit: 'bytes', observed: oversize });
   validateChanges(changes, stage, policy, kind, context);
   return changes.sort((first, second) => first.path.localeCompare(second.path));
 }
@@ -135,6 +145,11 @@ export function writeDraft(source: string, changes: Change[]): void {
       writeFileSync(handle, change.content, 'utf8');
     } finally { closeSync(handle); }
   }
+}
+
+// The context lists the editable and the immutable baseline tests apart. Authority needs both to apply the deletion rule.
+function allBaselineTests(capabilities?: Capabilities): string[] | undefined {
+  return capabilities && [...capabilities.immutableTests, ...capabilities.mutableBaselineTests];
 }
 
 function workerInput() {
@@ -193,6 +208,12 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
       (profile.kind === 'spec_change' && job.specHash ? `spec_hash=${job.specHash}\n` : ''));
   }
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
+  // A build job reads the frozen in-scope spec and the constitution as bounded untrusted data. An input that no longer
+  // matches the freeze fails before any agent runs, and no part of it is cut to fit.
+  const specInputs = record.state.kind === 'build' && !isCheck(job.stage) ? (() => {
+    if (!policy.spec) throw new Error('Spec policy is required for build jobs');
+    return checkedSpecInputs(requireFrozenBuild(record.state), readSpecFiles(join(workspace, 'source'), policy.spec), policy.spec);
+  })() : undefined;
   if (!isCheck(job.stage)) {
     writeFileSync(join(workspace, '.sdlc-persona.md'), readPersona(join(root, '.github/agents'), job.stage, profile.kind));
   }
@@ -209,6 +230,7 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     state, policy, capabilities,
     ...('constitutionHash' in metadata ? { sourceSpec: { specPaths: metadata.specPaths,
       constitutionPaths: metadata.constitutionPaths, constitutionHash: metadata.constitutionHash } } : {}),
+    ...(specInputs ? { specInputs } : {}),
     ...(state.kind === 'spec_change' && job.stage === 'code' ?
       { requirementBlocks: renderProposal(state.plan!.specProposal!, state.spec!.allocation) } : {}),
     decisions: job.purpose && job.purpose !== 'pr_feedback' ? [] : activeDecisions(record.state),
@@ -242,8 +264,22 @@ function collect(): void {
   };
   const job = context.state.job!;
   const raw = workerReportSchema.parse(JSON.parse(readFileSync(join(workspace, '.sdlc-output/report.json'), 'utf8')));
-  const changes = collectChanges(join(workspace, 'source'), job.inputSha, job.stage, context.policy,
-    ...changeAuthority(context.state, context.capabilities?.immutableTests));
+  let changes: Change[];
+  try {
+    changes = collectChanges(join(workspace, 'source'), job.inputSha, job.stage, context.policy,
+      ...changeAuthority(context.state, allBaselineTests(context.capabilities)));
+  } catch (error) {
+    if (context.state.kind !== 'build' || !(error instanceof BudgetExceeded) || !error.budget) throw error;
+    // The prepared checkpoint would otherwise stay as the result, and the controller would retry it. A build over its file or
+    // byte budget returns this stop and nothing else: no changes, and no text from the agent's report.
+    writeFileSync(join(workspace, '.sdlc-output/result.json'), JSON.stringify(reportSchema.parse({
+      jobId: job.id, inputSha: job.inputSha, outcome: 'blocked', budget: error.budget, changes: [],
+      summary: `Build stopped: ${error.message}. The build budget in policy.spec.build is exhausted. No changes were collected.`,
+    })));
+    console.error(`Build stopped: ${error.message}. The controller stops this build and never truncates the scope. ` +
+      'Do not shorten, split or retry the work to fit the budget.');
+    return;
+  }
   const report = reportSchema.parse({ ...raw, jobId: job.id, inputSha: job.inputSha, changes,
     ...(context.state.kind === 'spec_change' && job.stage === 'review' ? { kind: context.state.kind, specHash: job.specHash } : {}),
     ...(job.purpose === 'pr_feedback' ? { findingsHash: job.findingsHash } : {}) });
@@ -259,7 +295,7 @@ function checkPermissions(): void {
   const paths = process.argv.slice(3);
   if (!paths.length) throw new Error('Provide at least one proposed path');
   const result = assessChanges(paths.map(path => ({ path, content: '' })), context.state.job!.stage,
-    context.policy, ...changeAuthority(context.state, context.capabilities.immutableTests));
+    context.policy, ...changeAuthority(context.state, allBaselineTests(context.capabilities)));
   console.log(JSON.stringify(result));
   if (!result.allowed) process.exitCode = 1;
 }

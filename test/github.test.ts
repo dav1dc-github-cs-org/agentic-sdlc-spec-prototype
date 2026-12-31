@@ -994,6 +994,43 @@ test('publisher preserves baseline tests and refuses symlink ancestors', async (
   }
 });
 
+test('publication revalidates a build against its frozen test lists, and deletes only a removable baseline test', async () => {
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  const tests = ['test/editable.test.ts', 'test/granted.test.ts', 'test/immutable.test.ts', 'test/retired.test.ts'];
+  const tree = tests.map(path => ({ path, type: 'blob', mode: '100644', sha: digest(path).slice(0, 40) }));
+  const publish = async (path: string, content: string | null) => {
+    const state = createLifecycle(123, 'maintainer', 'Build', baseSha, 'main', baseSha, undefined, { requestedBy: 'maintainer', grants: [] });
+    state.plan = makePlan('Approved plan', 0);
+    state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1, authorized: true, actor: 'maintainer',
+      commentId: 1, at: '2026-09-08T12:00:00Z' });
+    registerFrozenBuild(state, ['test/granted.test.ts'],
+      { automatic: ['test/editable.test.ts', 'test/retired.test.ts'], removable: ['test/retired.test.ts'] });
+    state.phase = 'coding';
+    state.tasks = [{ id: 'implement', title: 'Implement', description: 'Implement', requirementIds: ['REQ-012-001'], acceptance: ['Works'],
+      completed: false, dependsOn: [] }];
+    const job = startJob(state, 'code', '2026-09-08T12:00:00Z');
+    const writes: { path: string; body: Record<string, unknown> }[] = [];
+    const github = new GitHub('owner/repo', enabled, 'sdlc[bot]', api((method, route, body) => {
+      if (method !== 'GET') writes.push({ path: route, body });
+      if (route.includes('/git/ref/')) return { object: { sha: baseSha } };
+      if (route.includes('/git/commits/') && method === 'GET') return { tree: { sha: 'c'.repeat(40) } };
+      if (method === 'GET') return { truncated: false, tree };
+      return { sha: newSha };
+    }));
+    const sha = await github.applyChanges(state, job, [{ path, content }]);
+    return { sha, written: writes.find(write => write.path.endsWith('/git/trees'))!.body.tree };
+  };
+  const deletion = /deleted only when all its requirements are retired/;
+  // The automatic list, the grant and a new file make a test editable. Only a file with every requirement retired is deletable.
+  for (const path of ['test/editable.test.ts', 'test/granted.test.ts', 'test/retired.test.ts', 'test/new.test.ts']) {
+    assert.deepEqual(await publish(path, 'changed'), { sha: newSha, written: [{ path, mode: '100644', type: 'blob', content: 'changed' }] }, path);
+  }
+  assert.deepEqual(await publish('test/retired.test.ts', null),
+    { sha: newSha, written: [{ path: 'test/retired.test.ts', mode: '100644', type: 'blob', sha: null }] });
+  for (const path of ['test/editable.test.ts', 'test/granted.test.ts']) await assert.rejects(publish(path, null), deletion, path);
+  for (const content of ['changed', null]) await assert.rejects(publish('test/immutable.test.ts', content), /immutable/, `${content}`);
+});
+
 test('publisher rejects additions whose ancestor casing differs from the source tree', async () => {
   const { state, job } = active();
   const github = new GitHub('owner/repo', policy, 'sdlc[bot]', api((method, route) => {

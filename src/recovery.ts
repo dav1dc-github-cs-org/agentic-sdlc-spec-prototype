@@ -1,7 +1,7 @@
 import { assessChanges, changeAuthority, isImmutableTest, isProtectedPath, isReservedForSpec, isSafePath, maintenanceForbidden,
   validateChanges } from './changes.ts';
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
-import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
+import { approvePlan, digest, hasFrozenInputs, type Approval, type Plan } from './domain.ts';
 import { assertApproved, branchFor, nextTask, previousPlanVersion, resolvedRequirements, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
 import { isCheck, profileFor } from './profiles.ts';
 
@@ -269,6 +269,19 @@ export function validateRequirementCoverage(tasks: Task[], state: Lifecycle): vo
   if (required.size !== requirements.length || assigned.size !== required.size || [...assigned].some(id => !required.has(id))) {
     throw new Error('Task breakdown must cover the approved requirement identifiers exactly');
   }
+  // A build removes what the frozen scope retires. A task that names a live requirement cannot also stand for a removal, so
+  // each retired identifier has a task of retired identifiers only. The frozen scope decides this, never a title or text.
+  if (state.kind === 'build' && hasFrozenInputs(state.build)) {
+    const retired = new Set(state.build.scope.retired);
+    const joined = new Set<string>();
+    for (const { requirementIds = [] } of tasks) {
+      if (requirementIds.some(id => !retired.has(id))) requirementIds.filter(id => retired.has(id)).forEach(id => joined.add(id));
+    }
+    if (joined.size) {
+      throw new Error('Task breakdown must give each retired requirement a removal task that names retired requirements only: ' +
+        `${[...joined].sort().join(', ')}`);
+    }
+  }
 }
 
 export function resolveBlocker(blocker: Blocker, policy: Policy, state: Lifecycle, baselineTests: readonly string[]): Blocker {
@@ -344,6 +357,35 @@ export function recoveryGuidance(state: Lifecycle, recovery: Recovery, policy: P
     default:
       return `Automatic recovery stopped. Check the remaining budgets. ${revise}`;
   }
+}
+
+// A build never edits a spec and never opens an issue. This text is for a human to file as a spec change, so it states
+// the frozen snapshot and the exact defect. The untrusted blocker text stays inside one fence that it cannot close.
+export function specDefectIssue(state: Lifecycle, recovery: Recovery): string {
+  const { blocker, job } = recovery;
+  const build = state.build && 'scope' in state.build ? state.build : undefined;
+  const ids = state.tasks.find(task => task.id === job.taskId)?.requirementIds ?? [];
+  const list = (items: readonly string[]) => items.length ? items.join(', ') : 'none';
+  const body = [
+    `Title: Spec defect found by the build of issue #${state.issueNumber}`,
+    '',
+    'A build stopped because the frozen spec cannot be implemented as written. The controller changed no spec file and opened no issue.',
+    '',
+    `Build issue: #${state.issueNumber}. Release: ${build?.name ?? 'unnamed'}.`,
+    `Spec snapshot: ${build?.specSha ?? 'unknown'}. Spec hash: ${build?.specHash ?? 'unknown'}.`,
+    `Stage: ${job.stage}. Job: ${job.id}. Task: ${job.taskId ?? 'none'}. Requirements: ${list(ids)}.`,
+    `Paths: ${list(blocker.paths)}.`,
+    '',
+    `Defect: ${blocker.constraint}`,
+    ...blocker.diagnostics.slice(0, 5).map(item => `Diagnostic (${item.tool}${item.path ? ` ${item.path}` : ''}): ${item.message}`),
+    '',
+    'Proposed remedies:',
+    ...blocker.remedies.map(remedy => `- ${remedy}`),
+    '',
+    `After this spec change merges, a writer can use \`/sdlc revise <feedback>\` on issue #${state.issueNumber}.`,
+  ].join('\n').slice(0, 6000);
+  const fence = '`'.repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map(match => match[0].length + 1)));
+  return `Suggested text for a new spec change issue. The controller did not create it:\n\n${fence}text\n${body}\n${fence}`;
 }
 
 export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy: Policy,

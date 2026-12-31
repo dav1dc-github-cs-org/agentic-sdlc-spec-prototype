@@ -88,10 +88,14 @@ export type SpecState = z.infer<typeof specStateSchema>;
 const scopeIds = z.array(finalIdSchema).max(maxPlanRequirements);
 const buildReference = z.object({ id: requirementIdSchema.build, hash: hashSchema }).strict();
 const testGrants = z.array(text.max(240)).max(60).refine(sortedUnique);
+// Whole baseline test files that a build may edit or delete without a grant, frozen with the scope.
+export const maxAutomaticTests = 200;
+const automaticTests = z.array(text.max(240)).max(maxAutomaticTests).refine(sortedUnique);
 export const buildStateSchema = z.object({
   specSha: shaSchema, specHash: hashSchema, manifestHash: hashSchema.nullable(), constitutionHash: hashSchema,
   controlConstitutionHash: hashSchema.optional(), requirements: z.array(buildReference).max(maxPlanRequirements).optional(),
-  conflicts: testGrants.optional(), planChanges: features.optional(),
+  conflicts: testGrants.optional(), automatic: automaticTests.optional(), removable: automaticTests.optional(),
+  planChanges: features.optional(),
   scope: z.object({ added: scopeIds, modified: scopeIds, retired: scopeIds, rework: features }).strict()
     .refine(scope => Object.values(scope).every(sortedUnique), 'Build scope lists must be sorted and unique'),
   features: features.min(1).optional(), name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(),
@@ -346,6 +350,9 @@ const traceSchema = z.record(finalIdSchema, z.object({ code: paths, tests: paths
     'Trace budget exceeded');
 const convergenceSchema = z.union([z.literal('converged'),
   z.array(z.object({ id: finalIdSchema, gap: text.max(2000) }).strict()).min(1).max(maxPlanRequirements)]);
+// Only the worker's collector can name a build budget breach, and a breach is a result of its own.
+const budgetStopSchema = z.object({ limit: z.enum(['files', 'bytes']), observed: numberSchema }).strict();
+const stopOnlyFields = new Set(['jobId', 'inputSha', 'outcome', 'summary', 'budget', 'changes']);
 const reportObjectSchema = z.object({
   jobId: jobIdSchema,
   inputSha: shaSchema,
@@ -373,11 +380,14 @@ const reportObjectSchema = z.object({
   verdicts: z.array(verdictSchema).min(1).max(maxFindings).optional(),
   maintenanceChanges: z.array(changeSchema).min(1).max(30).optional(),
   tasks: z.array(taskSchema).max(12).optional(),
+  budget: budgetStopSchema.optional(),
   changes: z.array(changeSchema).max(60).default([]),
 }).strict();
-// Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors.
+// Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors. The agent's own
+// report never carries a budget stop either: the collector adds it.
 export const workerReportSchema = reportObjectSchema.omit({
   jobId: true, inputSha: true, kind: true, specHash: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
+  budget: true,
 });
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
@@ -388,7 +398,10 @@ export const reportSchema = reportObjectSchema.refine(report => report.outcome !
     report.outcome === 'blocked' && report.blocker?.category === 'decision_required',
   'Delegated decisions require a blocked report with a decision-required blocker')
   .refine(report => report.decision === undefined || report.changes.length === 0,
-    'Delegated decisions cannot include code or test changes');
+    'Delegated decisions cannot include code or test changes')
+  .refine(report => report.budget === undefined || report.outcome === 'blocked' && report.changes.length === 0 &&
+    Object.entries(report).every(([key, value]) => value === undefined || stopOnlyFields.has(key)),
+  'A budget stop is a blocked result with no changes and no other proposal');
 export type Report = z.infer<typeof reportSchema>;
 
 function requirementsMatch(kind: LifecycleKind, policy?: PlanPolicy, tasks?: Report['tasks']): boolean {
