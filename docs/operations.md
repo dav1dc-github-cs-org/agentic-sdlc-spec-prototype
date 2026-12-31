@@ -584,9 +584,10 @@ wanted label again. In spec mode, the build label alone registers a
 label `agentic-SDLC-build`. If the configured name differs, a writer must
 apply the configured label instead.
 
-In the spec-enabled control repository, a writer can instead post
-`/sdlc build [name]` in a new, unedited comment on an open issue with no
-lifecycle. Leave the build label off. The command sets the optional release
+In the spec-enabled control repository, or on a spec-enabled
+[registered target](#registered-targets) with the version 2 caller, a writer
+can instead post `/sdlc build [name]` in a new, unedited comment on an open
+issue with no lifecycle. Leave the build label off. The command sets the optional release
 name and requests the default build scope. It ignores the form's feature
 list. Use the label route for a partial build. The name follows the
 [release name rule](spec-driven.md#layout-and-names). The controller rejects
