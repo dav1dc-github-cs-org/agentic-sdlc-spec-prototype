@@ -156,10 +156,10 @@ test('the intake template renders a pinned, label-filtered, secret-free caller',
 
 test('the unmodified single-label caller authenticates only the original label', async () => {
   const caller = rendered.replace(" || github.event.label.name == 'agentic-SDLC-build'", '');
-  const context = fixture({ caller, runs: [run(101), run(102)], archives: {
+  const context = fixture({ caller, policy: policySchema.parse({ ...policy, spec: {} }), runs: [run(101), run(102)], archives: {
     102: archive(receipt({ label: 'agentic-SDLC-build' })),
   } });
-  const outcomes = await pollReceipts(context.github, context.controller, target(), template, now);
+  const outcomes = await pollReceipts(context.github, context.controller, target({ spec: true }), template, now);
   assert.deepEqual(outcomes.map(item => item.outcome), ['accepted', 'rejected']);
   assert.match(outcomes[1]!.reason, /legacy caller/);
   assert.equal(context.ticks.length, 1);
@@ -304,6 +304,7 @@ test('a receipt follows the label mapping: the build label needs spec mode in th
     const name = `${label} with ${configured.spec ? 'spec policy' : 'no spec policy'} and ${JSON.stringify(entry)}`;
     assert.deepEqual(outcomes.map(item => [item.outcome, item.reason]), [[outcome, reason]], name);
     assert.equal(context.ticks.length, outcome === 'accepted' ? 1 : 0, name);
+    if (outcome === 'accepted' && label === buildLabel) assert.equal(context.ticks[0]?.intake?.label, label);
   }
 });
 

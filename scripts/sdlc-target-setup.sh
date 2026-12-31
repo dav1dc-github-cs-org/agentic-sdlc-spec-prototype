@@ -29,7 +29,7 @@ Options:
   -h, --help            show this help
 
 Changes made with --apply: the Actions access level of a private or internal control repository, the
-target's App installation selection, the intake label, a branch and pull request in the target with the
+target's App installation selection, the intake labels (build only in spec mode), a branch and pull request with the
 rendered intake caller, and the local registry file. Registry edits take effect only when merged into the
 control repository's default branch.
 

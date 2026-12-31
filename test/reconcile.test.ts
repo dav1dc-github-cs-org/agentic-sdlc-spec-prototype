@@ -49,6 +49,10 @@ interface Fixture {
   controlVisibility?: string;
   targetIdentity?: Record<number, Record<string, unknown>>;
   openTargetIssues?: boolean;
+  buildLabel?: string;
+  receiptLabel?: string;
+  liveLabel?: string;
+  targetPermission?: string;
 }
 
 function fixture(options: Fixture = {}) {
@@ -57,6 +61,7 @@ function fixture(options: Fixture = {}) {
   const errors: string[] = [];
   const minted: number[] = [];
   const states: Record<string, unknown>[] = [];
+  const comments: string[] = [];
   const listing = (numbers: number[]) => numbers.length ? numbers.map(number => ({ name: `${number}.json`, type: 'file' })) : status(404);
   const control = api('control', requests, (method, path, _query, body) => {
     if (path === '/repos/owner/control') {
@@ -69,6 +74,14 @@ function fixture(options: Fixture = {}) {
     if (path === '/repos/owner/control/issues') return [];
     const active = /^\/repos\/owner\/control\/contents\/targets\/(\d+)\/issues$/.exec(path);
     if (active) return listing(options.targetActive?.[Number(active[1])] ?? []);
+    if (path === '/repos/owner/control/contents/targets/42/locks/build.json') {
+      if (method === 'GET') return status(404);
+      assert.equal(method, 'PUT');
+      assert.equal(body.sha, undefined);
+      assert.deepEqual(JSON.parse(Buffer.from(String(body.content), 'base64').toString('utf8')),
+        { owner: { kind: 'build', issueNumber: 7, intake: 'label' } });
+      return { content: { sha: 'lock-version' } };
+    }
     if (/^\/repos\/owner\/control\/contents\/(targets\/\d+\/)?issues\/\d+\.json$/.test(path)) {
       if (method !== 'PUT') return status(404);
       states.push(JSON.parse(Buffer.from(String(body.content), 'base64').toString('utf8')));
@@ -86,23 +99,30 @@ function fixture(options: Fixture = {}) {
     minted.push(target.id);
     if (options.brokenTargets?.includes(target.id)) throw new Error('The target installation did not grant contents: write');
     const repository = target.repository;
-    return api(repository, requests, (_method, path) => {
+    return api(repository, requests, (method, path, _query, body) => {
       if (path === `/repos/${repository}`) {
         return { id: target.id, full_name: repository, default_branch: 'main', visibility: 'private', ...options.targetIdentity?.[target.id] };
       }
       const found = new RegExp(`^/repos/${repository}/issues/(\\d+)$`).exec(path);
       if (found) {
         if (options.issueFailures?.includes(`${repository}#${found[1]}`)) return status(502);
-        return issue(Number(found[1]), options.openTargetIssues ? 'open' : 'closed');
+        return { ...issue(Number(found[1]), options.openTargetIssues ? 'open' : 'closed'),
+          labels: [{ name: options.liveLabel ?? policy.label }] };
       }
-      if (new RegExp(`^/repos/${repository}/collaborators/[^/]+/permission$`).test(path)) return { permission: 'write' };
+      if (path === `/repos/${repository}/issues/7/comments` && options.buildLabel) {
+        if (method === 'POST') comments.push(String(body.body));
+        return [];
+      }
+      if (new RegExp(`^/repos/${repository}/collaborators/[^/]+/permission$`).test(path)) {
+        return { permission: options.targetPermission ?? 'write' };
+      }
       if (path === `/repos/${repository}/git/ref/heads/main`) return { object: { sha: 'a'.repeat(40) } };
       if (path === `/repos/${repository}/actions/workflows/sdlc-intake.yml/runs`) {
         const runs = options.runs?.[target.id] ?? [];
         return runs instanceof Response ? runs : { total_count: runs.length, workflow_runs: runs };
       }
       if (path === `/repos/${repository}/contents/${intakeWorkflow}`) {
-        const content = renderIntakeWorkflow(template, 'owner/control', receiptRef, policy.label);
+        const content = renderIntakeWorkflow(template, 'owner/control', receiptRef, policy.label, options.buildLabel);
         return { type: 'file', sha: 'blob', size: content.length, content: Buffer.from(content).toString('base64') };
       }
       const artifacts = new RegExp(`^/repos/${repository}/actions/runs/(\\d+)/artifacts$`).exec(path);
@@ -110,7 +130,7 @@ function fixture(options: Fixture = {}) {
       const download = new RegExp(`^/repos/${repository}/actions/artifacts/(\\d+)/zip$`).exec(path);
       if (download) {
         const number = Number(download[1]) % 100;
-        const receipt = { schemaVersion: 1, action: 'labeled', label: policy.label, repository: { id: target.id, fullName: repository },
+        const receipt = { schemaVersion: 1, action: 'labeled', label: options.receiptLabel ?? policy.label, repository: { id: target.id, fullName: repository },
           issue: { number, title: 'Feature', body: '', author: 'requester' }, sender: { login: 'maintainer', type: 'User' } };
         return new Response(Buffer.from(zipSync({ 'receipt.json': strToU8(JSON.stringify(receipt)) })),
           { status: 200, headers: { 'content-type': 'application/zip' } });
@@ -123,7 +143,7 @@ function fixture(options: Fixture = {}) {
     event: {}, targetApi, template: () => template, clock: () => now,
     log: line => logs.push(line), error: line => errors.push(line), ...options,
   });
-  return { run, requests, logs, errors, minted, states };
+  return { run, requests, logs, errors, minted, states, comments };
 }
 
 const receiptRun = (id: number, overrides: Record<string, unknown> = {}) => ({
@@ -253,6 +273,35 @@ test('intake starts the kind that the policy and the target entry select', async
   const unconfigured = fixture({ openTargetIssues: true, runs: { 42: [receiptRun(907)] } });
   await unconfigured.run({ policy, target: '42', registry: { schemaVersion: 1, targets: [{ ...entry(42, 'octo/app'), spec: true }] } });
   assert.equal(unconfigured.states[0]?.kind, undefined);
+});
+
+test('a target build binds the authenticated label and current target writer before the first lock intent', async () => {
+  const buildLabel = 'Build release';
+  const configured = policySchema.parse({ ...policy, spec: { build: { label: buildLabel } } });
+  const target = { ...entry(42, 'octo/app'), spec: true };
+  const options = { policy: configured, target: '42', registry: { schemaVersion: 1 as const, targets: [target] } };
+  const inputs = { buildLabel, liveLabel: buildLabel, receiptLabel: buildLabel, openTargetIssues: true, runs: { 42: [receiptRun(907)] } };
+  for (const change of [{ targetPermission: 'read' }, { liveLabel: policy.label }, { receiptLabel: policy.label }]) {
+    const denied = fixture({ ...inputs, ...change });
+    assert.equal(await denied.run(options), true, denied.errors.join('\n'));
+    assert.deepEqual(denied.states, []);
+    assert.deepEqual(denied.comments, []);
+    assert.equal(denied.requests.some(request => request.includes('/locks/')), false);
+  }
+  const allowed = fixture(inputs);
+  assert.equal(await allowed.run(options), true, allowed.errors.join('\n'));
+  assert.ok(allowed.requests.includes('octo/app GET /repos/octo/app/collaborators/maintainer/permission'));
+  const path = 'targets/42/locks/build.json';
+  assert.deepEqual(allowed.states.map(state => state.locks), [
+    { desired: [path], acquired: [] }, { desired: [path], acquired: [path] },
+  ]);
+  const state = allowed.states.at(-1)!;
+  assert.deepEqual(state.build, { requestedBy: 'maintainer', grants: [] });
+  assert.deepEqual(state.target, { id: 42, repository: 'octo/app' });
+  assert.equal(state.controlSha, controlSha);
+  assert.equal(state.phase, 'blocked');
+  assert.equal(state.branch, 'agentic/build-7-v1');
+  assert.match(allowed.comments[0]!, /Build not yet supported/);
 });
 
 test('a target whose identity drifted or whose content would widen its audience is never read', async () => {

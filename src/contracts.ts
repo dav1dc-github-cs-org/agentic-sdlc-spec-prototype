@@ -443,6 +443,8 @@ const intakeEventSchema = z.object({
 
 export interface Intake {
   issueNumber: number;
+  // Legacy intake snapshots always represent the delivery label.
+  label?: string;
   actor: string;
   requester: string;
   title: string;
@@ -470,6 +472,7 @@ export function parseIntakeEvent(input: unknown, labels: string | Policy, specMo
   }
   return {
     issueNumber: issue.number,
+    ...(typeof labels !== 'string' && label.name !== labels.label ? { label: label.name } : {}),
     actor: sender.login,
     requester: issue.user.login,
     title: issue.title,

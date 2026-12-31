@@ -43,7 +43,8 @@ With `--apply` it can:
 - set the Actions access level of this repository so the target may call its
   receipt workflow;
 - add the target to an existing Controller App or Reader App installation;
-- create the intake label in the target, or fix its letter case;
+- create the intake label in the target, or fix its letter case. In spec
+  mode, do the same for the configured build label;
 - commit the rendered caller to a branch in the target and open a pull request;
 - edit the local registry file, `.github/sdlc/targets.json`.
 
@@ -269,7 +270,7 @@ repository cannot inherit the registration.
 
 The script adds no `spec` field. A missing flag means `false`, so the target
 starts only delivery lifecycles. A reviewed registry change can add
-`"spec": true`. The target then starts `spec_change` lifecycles, but only while
+`"spec": true`. The target then accepts spec changes and build requests, but only while
 the policy has a `policy.spec` section. The committed policy has none. Existing
 lifecycles keep their kind when the flag changes.
 
@@ -356,8 +357,8 @@ scripts/sdlc-target-setup.sh --target octo-org/app --apply
 
 Review the dry run before you use `--apply`. Merge the caller PR unchanged.
 Then run `scripts/sdlc-target-verify.sh --target octo-org/app`.
-The setup script manages the original label only. Before a build pilot,
-check that the configured build label exists with the exact spelling.
+For an opted-in target in spec mode, setup also manages the build label.
+Verification checks its exact spelling after the caller upgrade.
 The caller alone does not enable builds. The control policy needs `spec`,
 and the target entry needs `spec: true`. Build intake currently stops before
 preflight. The receipt workflow and its pin do not need to change.

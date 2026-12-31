@@ -568,7 +568,11 @@ policy until the spec writing lifecycle exists. The controller records the kind
 once, at intake, and later policy changes do not alter it. When the policy
 defines a build label, an issue that carries both labels gets one refusal
 comment and no lifecycle. Remove one label, and then have a writer apply the
-wanted label again. The build label alone starts nothing.
+wanted label again. In spec mode, the build label alone registers a
+[build request](spec-driven.md#build) and stops before preflight. The
+[issue form](../.github/ISSUE_TEMPLATE/agentic-build.yml) uses the default
+label `agentic-SDLC-build`. If the configured name differs, a writer must
+apply the configured label instead.
 
 ## 5. Run a Bounded Pilot
 
@@ -1178,8 +1182,9 @@ Build limits cannot exceed 100 requirements in scope, 12 tasks, 100 jobs,
 `agentic-SDLC`. A target without `spec: true` does not opt in. Spec mode
 changes only what a new intake starts: with `policy.spec`, the intake label of
 the control repository starts a `spec_change` lifecycle, and a target needs its
-flag as well. The controller keeps the kind of every existing record. The build
-label starts no lifecycle in this release.
+flag as well. The controller keeps the kind of every existing record.
+Older readers require snapshot hashes on builds. Do not roll back to
+these readers after recording a build request without a frozen snapshot.
 
 The controller writes `schemaVersion: 2`. Its shared loader accepts valid
 version-1 records with or without `spend`, validates their complete structure,
@@ -1412,7 +1417,8 @@ be run manually from the Actions tab, optionally for one issue, one
 
 `SDLC_ENABLED=false` prevents new controller transitions and worker starts.
 For an immediate emergency stop, also cancel in-progress controller and worker
-runs in Actions. Removing the label or closing the issue cancels that lifecycle.
+runs in Actions. Closing the issue cancels the lifecycle. Removing the
+matching label cancels only a lifecycle that started by label.
 
 Logs and artifacts are retained according to Actions policy; worker evidence
 artifacts request 14-day retention. Durable state and issue/PR summaries retain

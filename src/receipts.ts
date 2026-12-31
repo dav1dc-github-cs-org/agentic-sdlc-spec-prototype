@@ -201,6 +201,7 @@ async function inspect(github: GitHub, target: Target, run: ReceiptRun, callers:
     return { kind: 'ignore', reason: 'the build label needs spec mode, which this target has not enabled' };
   }
   return { kind: 'accept', intake: { issueNumber: receipt.issue.number, actor: receipt.sender.login,
+    ...(present.build ? { label: receipt.label } : {}),
     requester: receipt.issue.author, title: receipt.issue.title, body: receipt.issue.body } };
 }
 

@@ -60,12 +60,16 @@ test('local events use the mapping: only an intake label that the mapping does n
         const intakeLabel = labelPresence([label], policy);
         const result = parseIntakeEvent(event(label, labels), policy, specMode);
         const reaches = (intakeLabel.delivery || intakeLabel.build) && expected[name].action !== 'ignore';
-        assert.deepEqual(result, reaches ? intake : undefined, `${label} on ${labels.join('+')} with ${name}`);
+        const snapshot = intakeLabel.build ? { ...intake, label } : intake;
+        assert.deepEqual(result, reaches ? snapshot : undefined, `${label} on ${labels.join('+')} with ${name}`);
       }
     }
   }
   // A label that is not an intake label never starts anything, whatever else the issue carries.
   assert.equal(parseIntakeEvent(event('unrelated', [delivery, 'unrelated']), withSpec, true), undefined);
+  const request = event(build, [build]);
+  assert.equal(parseIntakeEvent({ ...request, sender: { login: 'maintainer', type: 'Bot' } }, withSpec, true), undefined);
+  assert.equal(parseIntakeEvent({ ...request, action: 'unlabeled' }, withSpec, true), undefined);
   // The tolerant label list never rejects an event that the earlier parse accepted.
   const bare = { ...event(delivery, []), issue: { ...event(delivery, []).issue, labels: undefined } };
   assert.deepEqual(parseIntakeEvent(bare, withSpec, true), intake);

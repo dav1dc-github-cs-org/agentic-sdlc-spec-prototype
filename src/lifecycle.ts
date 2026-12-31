@@ -1,5 +1,5 @@
 import { digest, planHash, type Approval, type Phase, type Plan } from './domain.ts';
-import type { Advisories, Amendment, AmendmentDecision, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
+import type { Advisories, Amendment, AmendmentDecision, BuildRequest, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
 import { profileFor, stageForPhase, stagePhases, usagePersona, type Stage } from './profiles.ts';
 
@@ -178,22 +178,26 @@ export function validBranch(state: Lifecycle, checkVersion = true): boolean {
 }
 
 export function createLifecycle(issueNumber: number, requester: string, request: string, baseSha: string, baseBranch = 'main',
-  controlSha = baseSha, target?: TargetRef, kind: 'delivery' | 'spec_change' = 'delivery'): Lifecycle {
+  controlSha = baseSha, target?: TargetRef, initial: 'delivery' | 'spec_change' | BuildRequest = 'delivery'): Lifecycle {
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || !/^[a-f0-9]{40}$/.test(baseSha) ||
       !/^[a-f0-9]{40}$/.test(controlSha)) {
     throw new Error('Lifecycle requires an issue number and immutable commit SHA');
   }
-  return {
+  const kind = typeof initial === 'string' ? initial : 'build';
+  const state: Lifecycle = {
     schemaVersion: 2,
     // The kind is fixed here; a later policy or label change never rewrites it. The spec state is a placeholder that
     // the spec-change research stage replaces with the real classification.
-    ...(kind === 'spec_change' ? { kind, spec: { changeType: 'feature' as const, features: [], allocation: {} } } : {}),
+    ...(kind === 'spec_change' ? { kind, intake: 'label', spec: { changeType: 'feature' as const, features: [], allocation: {} } } : {}),
     issueNumber, ...(target ? { target: { id: target.id, repository: target.repository } } : {}),
     requester, request, phase: 'researching',
     baseSha, headSha: baseSha, baseBranch, controlSha, branch: branchFor(kind, issueNumber, 1),
     tasks: [], retiredTasks: [], evidence: [], processedEvents: [], sequence: 0, repairs: 0, failures: 0, feedback: '',
     spend: { runs: 0, runnerMs: 0, credits: 0, nearLimit: 0, preempted: 0, historyComplete: true },
   };
+  if (typeof initial === 'string') return state;
+  return { ...state, kind: 'build', intake: 'label', requester: initial.requestedBy, build: initial,
+    phase: 'blocked', error: 'Build not yet supported.' };
 }
 
 export function deferCost(state: Lifecycle, job: Job, expiresAt: string, observed?: PendingCost['observed']): PendingCost | undefined {

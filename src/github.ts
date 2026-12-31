@@ -136,13 +136,14 @@ export class GitHub implements Platform {
     this.model = model || 'auto';
   }
 
-  async issue(number: number): Promise<Issue> {
+  async issue(number: number, kind?: Lifecycle['kind']): Promise<Issue> {
     const { data } = await this.api.issues.get({ ...this.scope, issue_number: number });
     if (data.pull_request) throw new Error('Pull request comments are not issue commands');
     if (!data.user?.login) throw new Error('Issue author is unavailable');
     const present = labelPresence(data.labels.map(label => typeof label === 'string' ? label : label.name ?? ''), this.policy);
     return { number, title: data.title, body: data.body ?? '', author: data.user.login,
-      open: data.state === 'open', labeled: present.delivery, ...this.policy.spec ? { buildLabeled: present.build } : {} };
+      open: data.state === 'open', labeled: kind === 'build' ? present.build : present.delivery,
+      ...this.policy.spec ? { buildLabeled: present.build } : {} };
   }
 
   private async fetchComments(number: number) {

@@ -144,12 +144,13 @@ separate Actions jobs, not additional Copilot agents.
 
 This diagram shows `delivery`, the profile that the committed policy starts. Its
 baseline preflight follows `policy.preflight`, which the committed policy turns
-on. In spec mode, intake starts `spec_change` instead. A spec change always runs
+on. In spec mode, the delivery label starts `spec_change` instead. A spec change always runs
 its baseline preflight, even when `policy.preflight` is off or omitted, and that
 preflight is the spec check, not the scan (see
 [Security and Testing](#security-and-testing)).
 The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
-which has no intake yet. The registered lifecycle selects the profile. An
+which stops at [build lock acquisition](#spec-and-build-locks) before preflight.
+The registered lifecycle selects the profile. An
 omitted kind means `delivery`. Changing the policy cannot change an existing
 profile.
 
@@ -1376,6 +1377,7 @@ flowchart TD
   `/sdlc revise`. A full revision always starts again from the same check.
 - **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel
   a delivery or spec change. A build requires a writer for all three.
+  A build without a frozen snapshot permits cancellation only.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
   budgets, and rejects unresolved structured decisions or exhausted recoveries
@@ -1575,8 +1577,8 @@ A lifecycle for a registered foreign target is stored as
 adapter rejects a record loaded from, saved to, or dispatched under another target's
 path. That branch is initialized with an isolated root commit, separate from feature
 history. Delivery uses `agentic/epic-<number>-v<version>`. A `spec_change`
-lifecycle uses `agentic/spec-<number>-v<version>` from intake, and the state
-contract reserves `agentic/build-<number>-v<version>` for `build`. The controller checks the
+lifecycle uses `agentic/spec-<number>-v<version>` from intake. A build request
+uses `agentic/build-<number>-v1`. The controller checks the
 kind and issue number even during a revision. A revision can select the next
 version before the new plan exists. An amendment keeps the current branch
 until approval. The controller creates a branch only when it publishes an
@@ -2085,7 +2087,7 @@ sequenceDiagram
       end
       opt Receipt authenticated
       CriControl->>CriTarget: Recheck issue state, author, event label, and writer access
-        alt Both intake labels are present
+        alt Authorized request with both intake labels present
         CriControl->>CriTarget: Post one refusal comment and create no lifecycle
         else Eligible build request in spec mode
         CriControl->>CriState: Acquire the target build lock or refuse if busy

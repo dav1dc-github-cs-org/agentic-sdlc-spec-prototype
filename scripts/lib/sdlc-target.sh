@@ -111,6 +111,7 @@ load_control() {
   [[ $LABEL =~ $LABEL_PATTERN ]] || abort "The policy label '$LABEL' cannot be rendered safely into a workflow"
   BUILD_LABEL=$(decode_content "$SDLC_WORK/policy.json" | jq -r '.spec.build.label // "agentic-SDLC-build"')
   [[ $BUILD_LABEL =~ $LABEL_PATTERN ]] || abort 'The build label cannot be rendered safely into a workflow'
+  [ "$(lower "$BUILD_LABEL")" != "$(lower "$LABEL")" ] || abort 'Build and delivery labels must differ'
   api_get "repos/$CONTROL/contents/$INTAKE_TEMPLATE?ref=$CONTROL_HEAD" "$SDLC_WORK/template.json" || abort "Cannot read $INTAKE_TEMPLATE at $CONTROL_HEAD: $API_ERROR"
   decode_content "$SDLC_WORK/template.json" >"$SDLC_WORK/template.yml"
 }
@@ -358,23 +359,24 @@ check_apps() {
   check_app Reader "$READER_APP_ID" "$READER_PERMISSIONS" 1
 }
 
-check_label() {
-  local rc=0 name file=$SDLC_WORK/label.json body
+check_label() { # [LABEL DESCRIPTION]
+  local rc=0 name file=$SDLC_WORK/label.json body label=${1:-$LABEL}
   section 'Intake label'
-  api_get "repos/$TARGET/labels/$(uri "$LABEL")" "$file" || rc=$?
+  api_get "repos/$TARGET/labels/$(uri "$label")" "$file" || rc=$?
   case $rc in
     0)
       name=$(jq -r .name "$file")
       # Receipts compare the label name exactly, though GitHub matches label names without case.
-      if [ "$name" = "$LABEL" ]; then
-        ok "Label '$LABEL' exists"
-      elif needs_change "Rename label '$name' to '$LABEL' in $TARGET"; then
-        body=$(jq -cn --arg name "$LABEL" '{new_name: $name}')
+      if [ "$name" = "$label" ]; then
+        ok "Label '$label' exists"
+      elif needs_change "Rename label '$name' to '$label' in $TARGET"; then
+        body=$(jq -cn --arg name "$label" '{new_name: $name}')
         api_send PATCH "repos/$TARGET/labels/$(uri "$name")" "$body" || fail "Could not rename the label: $API_ERROR"
       fi ;;
     4)
-      if needs_change "Create label '$LABEL' in $TARGET"; then
-        body=$(jq -cn --arg name "$LABEL" '{name: $name, color: "5319e7", description: "Request agentic SDLC delivery"}')
+      if needs_change "Create label '$label' in $TARGET"; then
+        body=$(jq -cn --arg name "$label" --arg description "${2:-Request agentic SDLC delivery}" \
+          '{name: $name, color: "5319e7", description: $description}')
         api_send POST "repos/$TARGET/labels" "$body" || fail "Could not create the label: $API_ERROR"
       fi ;;
     *) fail "Cannot read labels of $TARGET: $API_ERROR" ;;
@@ -398,6 +400,7 @@ render_caller() { # REF OUT [legacy]
 check_caller() { # REF
   local ref=$1 rc=0 branch expected=$SDLC_WORK/caller.yml current=$SDLC_WORK/current.yml
   local base sha body message
+  LEGACY_CALLER=0
   section "Intake caller in $TARGET"
   render_caller "$ref" "$expected"
   api_get "repos/$TARGET/contents/$INTAKE_WORKFLOW?ref=$(uri "$TARGET_BRANCH")" "$SDLC_WORK/current.json" || rc=$?
@@ -412,6 +415,7 @@ check_caller() { # REF
       if cmp -s "$SDLC_WORK/legacy.yml" "$current"; then
         message="$INTAKE_WORKFLOW on $TARGET_BRANCH matches the legacy single-label caller; upgrade available"
         if [ "$SDLC_MODE" = verify ]; then
+          LEGACY_CALLER=1
           note "$message"
           return
         fi
@@ -549,6 +553,10 @@ run_checks() { # REF
   check_apps
   check_label
   check_caller "$1"
+  if [ "$LEGACY_CALLER" = 0 ] && [ -n "$ENTRY" ] && jq -e '.spec == true' <<<"$ENTRY" >/dev/null &&
+    decode_content "$SDLC_WORK/policy.json" | jq -e '.spec != null' >/dev/null; then
+    check_label "$BUILD_LABEL" 'Request an agentic SDLC build'
+  fi
 }
 
 parse_common() { # NAME VALUE: sets shared options and returns 1 for an unknown option
