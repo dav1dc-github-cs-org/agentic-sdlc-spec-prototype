@@ -1789,8 +1789,8 @@ A lifecycle for a registered foreign target is stored as
 adapter rejects a record loaded from, saved to, or dispatched under another target's
 path. That branch is initialized with an isolated root commit, separate from feature
 history. Delivery uses `agentic/epic-<number>-v<version>`. A `spec_change`
-lifecycle uses `agentic/spec-<number>-v<version>` from intake. A build request
-uses `agentic/build-<number>-v1`. The controller checks the
+lifecycle uses `agentic/spec-<number>-v<version>` from intake. A build uses
+`agentic/build-<number>-v<version>`, starting at v1 at intake. The controller checks the
 kind and issue number even during a revision. A revision can select the next
 version before the new plan exists. An amendment keeps the current branch
 until approval. The controller creates a branch only when it publishes an
@@ -2259,14 +2259,14 @@ a gate; being near the cap alone must not invalidate a completed review.
 
 | Control | Current value |
 | --- | --- |
-| Tasks per plan | 6 |
+| Tasks per plan | 6 for delivery and spec changes; builds use `policy.spec.build.maxTasks` (default 12, maximum 12) |
 | Automatic gate repairs | 2 |
 | Optional PR feedback | 1 to 10 rounds by policy; at most one automatic round at PR creation |
 | Findings per round | 30 entries including separate thread references, within 24,000 serialized characters |
 | Feedback source wait | 60 minutes by default, configurable from 1 to 1,440 minutes |
 | Dispatch attempts per job | 2 |
 | Consecutive infrastructure failures before blocking | 2 |
-| Total registered jobs per lifecycle | 40 |
+| Total registered jobs per lifecycle | 40 for delivery and spec changes; builds use `policy.spec.build.maxJobs` (default 80, maximum 100) |
 | Approved execution steps per split task | 2 to 12; original acceptance criteria retained |
 | Automatic attempts per recovery fingerprint | 2; coding repairs also consume the shared repair budget; a check stage reruns an identical input once |
 | Recovery records and amendment decisions | Up to 40 of each |
@@ -2276,8 +2276,8 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Recovery transition and persisted state size | 900,000-byte transition check; 1,000,000-byte write limit |
 | Deferred cost collection window | 90 minutes from first deferral |
 | Retained usage history | Up to 100 registered jobs; up to 20 models per receipt |
-| Changed files per proposal | 30 |
-| Total proposed text bytes | 512,000 |
+| Changed files per proposal | 30 for delivery and spec changes; builds use `policy.spec.build.maxFiles` (default 60, maximum 60) |
+| Total proposed text bytes | 512,000 for delivery and spec changes; builds use `policy.spec.build.maxChangeBytes` (default 1,000,000, maximum 1,000,000) |
 | AI credits per inference job | `SDLC_AIC_CREDIT_LIMIT`, default 250 |
 | Agent execution timeout | 30 minutes |
 | Agent job timeout | 45 minutes |
