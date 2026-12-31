@@ -291,6 +291,7 @@ compiler upgrades require deliberate review and validation.
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
 | [Worker](src/worker.ts) | Validate registered jobs and package bounded proposals |
 | [Validation](src/validate.ts) | Actual tests, coverage comparison, coverage-ignore hint check, baseline coverage measurement, scanner-result enforcement, proven-failure diagnostics |
+| [Spec model](src/spec.ts) | In-memory spec validation, requirement hashes, change detection and leaf test annotations. Not connected to delivery. |
 | [Sandbox](src/sandbox.ts) | Test runs as an unprivileged user in a probed, read-only systemd unit, and safe collection of their output |
 | [Policy](.github/sdlc/policy.json) | File restrictions, test discovery, thresholds, and execution budgets |
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
