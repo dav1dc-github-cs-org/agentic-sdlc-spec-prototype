@@ -10,6 +10,7 @@ export const intakeTemplate = '.github/sdlc/templates/sdlc-intake.yml';
 
 export const targetSchema = targetRefSchema.extend({
   enabled: z.boolean(),
+  spec: z.boolean().optional(),
   // Receipts from runs created before activation are never accepted, so re-enabling cannot replay old labels.
   activatedAt: z.iso.datetime(),
   intake: z.object({ workflow: z.literal(intakeWorkflow), receiptRef: shaSchema }).strict(),
@@ -33,6 +34,10 @@ export const registrySchema = z.object({
 
 export type Target = z.infer<typeof targetSchema>;
 export type Registry = z.infer<typeof registrySchema>;
+
+export function targetSpecEnabled(target: Target): boolean {
+  return target.spec ?? false;
+}
 
 export function sameRepository(first: string, second: string): boolean {
   return first.toLowerCase() === second.toLowerCase();

@@ -5,10 +5,10 @@ import { digest } from './domain.ts';
 import { isProtectedPath, isTestPath, mergeSnapshots, validateChanges } from './changes.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
-import { costSchema, lifecycleSchema, migrateLifecycle, reportSchema, targetRefSchema, type Change, type Cost,
+import { costSchema, lifecycleSchema, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
   type FeedbackThread, type Policy, type Report } from './contracts.ts';
 import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
-import { activeDecisions, assertPublishable, formatObservedModels, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
+import { activeDecisions, assertPublishable, formatObservedModels, validBranch, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
 import { RetryablePlatformError, type Baseline, type Comment, type Issue, type Platform, type RecordState, type Run } from './controller.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 
@@ -345,9 +345,7 @@ export class GitHub implements Platform {
       if (Array.isArray(data) || data.type !== 'file' || data.size > 1_000_000) throw new Error('Invalid state file');
       const stored = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
       const state = migrateLifecycle(stored);
-      if (state.issueNumber !== number || !this.ownsState(state) ||
-          state.branch !== `agentic/epic-${number}-v${state.plan?.version ?? 1}` &&
-          !['researching', 'preflighting', 'maintaining', 'paused', 'blocked', 'cancelled'].includes(state.phase)) {
+      if (state.issueNumber !== number || !this.ownsState(state) || !validBranch(state)) {
         throw new Error('State identity mismatch');
       }
       return { state, version: data.sha, needsMigration: stored.schemaVersion !== state.schemaVersion };
@@ -356,7 +354,8 @@ export class GitHub implements Platform {
 
   async save(record: RecordState): Promise<void> {
     lifecycleSchema.parse(record.state);
-    if (!this.ownsState(record.state)) throw new Error('State identity mismatch');
+    if (!this.ownsState(record.state) || !validBranch(record.state)) throw new Error('State identity mismatch');
+    if (this.policy.spec && !withinSpecBudget(record.state, this.policy.spec)) throw new Error('Spec state budget exceeded');
     const content = JSON.stringify(record.state, null, 2) + '\n';
     if (Buffer.byteLength(content) > 1_000_000) throw new Error('Lifecycle storage budget exceeded');
     await this.ensureStateBranch();

@@ -1088,6 +1088,20 @@ this change adds no new required state fields or permissions.
 
 ## State Upgrades
 
+Drain older runs before you deploy the controller, workers, and workflows
+together. Older strict readers cannot read the optional version-2 fields
+`kind`, `intake`, `spec`, `build`, `locks`, `publishIntent`, `plan.specProposal`,
+`job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
+these records during rollback. Version 1 cannot contain these fields.
+An omitted `kind` means delivery. An omitted `intake` means label intake.
+The controller does not add either field to existing records.
+
+The optional `policy.spec` section does not change the delivery limits.
+Build limits cannot exceed 100 requirements in scope, 12 tasks, 100 jobs,
+60 files, or 1,000,000 bytes of changes. The build label must differ from
+`agentic-SDLC`. A target without `spec: true` does not opt in. These settings
+do not enable new intake events in this release.
+
 The controller writes `schemaVersion: 2`. Its shared loader accepts valid
 version-1 records with or without `spend`, validates their complete structure,
 and upgrades them in memory. Workers only read; the controller persists upgrades

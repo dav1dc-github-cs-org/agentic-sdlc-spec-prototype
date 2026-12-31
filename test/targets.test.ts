@@ -9,7 +9,7 @@ import { lifecycleSchema, migrateLifecycle, policySchema } from '../src/contract
 import { createLifecycle, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, makePlan } from '../src/domain.ts';
 import {
-  intakeWorkflow, loadRegistry, parseRegistry, parseRunTitle, receiptWorkflow, registryPath, runTitle, targetBindingChanged,
+  intakeWorkflow, loadRegistry, parseRegistry, parseRunTitle, receiptWorkflow, registryPath, runTitle, targetBindingChanged, targetSpecEnabled,
 } from '../src/targets.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
@@ -80,6 +80,18 @@ test('the registry accepts unique foreign targets and rejects duplicates, self r
     assert.throws(() => parseRegistry({ schemaVersion: 1, targets: [invalid] }));
   }
   assert.throws(() => parseRegistry({ schemaVersion: 2, targets: [] }));
+});
+
+test('spec mode defaults off without adding a flag to existing target records', () => {
+  const original = entry(42, 'octo/app');
+  for (const fields of [{}, { spec: false }, { spec: true }]) {
+    const configured = { ...original, ...fields };
+    const parsed = parseRegistry(registry(configured)).targets[0]!;
+    assert.deepEqual(parsed, configured);
+    assert.equal(targetSpecEnabled(parsed), fields.spec === true);
+  }
+  const invalid = { ...original, spec: 'true' };
+  assert.throws(() => parseRegistry(registry(invalid)));
 });
 
 test('the committed registry parses and a missing registry means no foreign targets', () => {

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { Lifecycle } from './lifecycle.ts';
+import { validBranch, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 
 export const shaSchema = z.string().regex(/^[a-f0-9]{40}$/);
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -13,6 +13,81 @@ const modelSchema = modelSelectorSchema.refine(model => !['auto', 'unknown'].inc
 // Validation must never rewrite stored text: persisted plan hashes are computed over the exact body.
 const text = z.string().min(1).regex(/\S/);
 const taskIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
+const featureSchema = z.string().regex(/^(?:\d{3}|[1-9]\d{3,15})$/)
+  .refine(value => numberSchema.safeParse(Number(value)).success);
+const placeholderSchema = z.string().regex(/^NEW-[1-9]\d{0,15}$/).refine(id => Number.isSafeInteger(Number(id.slice(4))));
+const finalIdSchema = z.string().regex(/^REQ-\d+-(?!000)\d{3}$/).refine(id => featureSchema.safeParse(id.split('-')[1]).success);
+export const requirementIdSchema = {
+  delivery: z.string().regex(/^REQ-\d{3}$/),
+  spec_change: z.union([placeholderSchema, finalIdSchema]),
+  build: finalIdSchema,
+};
+const anyRequirementId = z.union([requirementIdSchema.delivery, requirementIdSchema.spec_change]);
+const maxPlanRequirements = 100;
+const buildLimits = {
+  maxTasks: numberSchema.max(12), maxJobs: numberSchema.max(100),
+  maxFiles: numberSchema.max(60), maxChangeBytes: numberSchema.max(1_000_000),
+};
+const paths = z.array(text.max(240)).min(1).max(60);
+export const specPolicySchema = z.object({
+  specPaths: paths.default(['specs/**']),
+  derivedPaths: paths.default(['specs/*/requirements.json', 'specs/changes/**', '.sdlc/build-manifest.json']),
+  constitutionPaths: paths.default(['.specify/**']),
+  maxFeatures: numberSchema.default(50), maxRequirements: numberSchema.default(400), maxSpecBytes: numberSchema.default(400_000),
+  maxRequirementChars: numberSchema.max(2000).default(2000), maxProposalChars: numberSchema.max(48_000).default(48_000),
+  build: z.object({
+    label: text.max(50).default('agentic-SDLC-build'),
+    maxScopeRequirements: numberSchema.max(maxPlanRequirements).default(maxPlanRequirements),
+    maxTasks: buildLimits.maxTasks.default(12), maxJobs: buildLimits.maxJobs.default(80),
+    maxFiles: buildLimits.maxFiles.default(60), maxChangeBytes: buildLimits.maxChangeBytes.default(1_000_000),
+    tag: z.boolean().default(false), statusIssue: numberSchema.nullable().optional(),
+  }).strict().prefault({}),
+}).strict();
+export type SpecPolicy = z.infer<typeof specPolicySchema>;
+const specDefaults = specPolicySchema.parse({});
+const changeTypeSchema = z.enum(['feature', 'fix']);
+const fixSchema = z.object({
+  symptom: text.max(2000), classification: z.enum(['spec_gap', 'spec_defect', 'implementation_defect']),
+  requirementIds: z.array(requirementIdSchema.spec_change).min(1).max(maxPlanRequirements),
+}).strict();
+const scenarioField = text.max(specDefaults.maxRequirementChars);
+const deltaEntrySchema = z.object({
+  feature: featureSchema, op: z.enum(['add', 'modify', 'retire']), id: requirementIdSchema.spec_change,
+  text: scenarioField, scenarios: z.array(z.object({ given: scenarioField, when: scenarioField, then: scenarioField }).strict()).min(1).max(100),
+}).strict();
+const proposalEntrySchema = deltaEntrySchema.extend({ contentHash: hashSchema.nullable(), baseHash: hashSchema.nullable() });
+function matchesOperation(entry: z.infer<typeof deltaEntrySchema>): boolean {
+  return entry.op === 'add' ? entry.id.startsWith('NEW-') : entry.id.startsWith(`REQ-${entry.feature}-`);
+}
+function withinProposalBudget(entries: z.infer<typeof deltaEntrySchema>[], limits: SpecPolicy = specDefaults): boolean {
+  return JSON.stringify(entries).length <= limits.maxProposalChars &&
+    entries.every(entry => entry.text.length <= limits.maxRequirementChars);
+}
+export const specProposalSchema = z.array(proposalEntrySchema.refine(entry =>
+  matchesOperation(entry) && (entry.op === 'add') === (entry.baseHash === null) &&
+    (entry.op === 'retire') === (entry.contentHash === null), 'Invalid operation or requirement hashes'))
+  .max(maxPlanRequirements).refine(entries => withinProposalBudget(entries), 'Spec proposal budget exceeded');
+export type SpecProposal = z.infer<typeof specProposalSchema>;
+
+const features = z.array(featureSchema).max(50);
+const sortedUnique = (ids: string[]) => ids.every((id, index) => index === 0 || ids[index - 1]! < id);
+const specStateSchema = z.object({
+  changeType: changeTypeSchema, features, allocation: z.record(placeholderSchema, finalIdSchema),
+  fix: fixSchema.optional(),
+}).strict().refine(spec => (spec.changeType === 'fix') === !!spec.fix, 'Only fixes require a classification')
+  .refine(spec => new Set(Object.values(spec.allocation)).size === Object.keys(spec.allocation).length,
+    'Each placeholder needs a distinct requirement ID');
+export type SpecState = z.infer<typeof specStateSchema>;
+const scopeIds = z.array(finalIdSchema).max(maxPlanRequirements);
+const buildStateSchema = z.object({
+  specSha: shaSchema, specHash: hashSchema, manifestHash: hashSchema.nullable(), constitutionHash: hashSchema,
+  scope: z.object({ added: scopeIds, modified: scopeIds, retired: scopeIds, rework: features }).strict()
+    .refine(scope => Object.values(scope).every(sortedUnique), 'Build scope lists must be sorted and unique'),
+  features: features.min(1).optional(), name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(),
+  requestedBy: text.max(100), grants: z.array(text.max(240)).max(60),
+}).strict();
+export type BuildState = z.infer<typeof buildStateSchema>;
+
 const dependencyFileSchema = z.object({
   path: text.max(240), archivePath: text.max(240), sha256: hashSchema,
   role: z.enum(['runtime', 'types', 'license']),
@@ -36,13 +111,17 @@ export const planPolicySchema = z.object({
   allowTaskSplits: z.boolean(),
   vendorSecurityPatches: z.array(text.max(240)).max(30),
   dependencies: z.array(dependencySchema).max(6),
-  requirements: z.array(z.object({ id: z.string().regex(/^REQ-\d{3}$/), text: text.max(1000) }).strict()).max(100).optional(),
+  requirements: z.array(z.union([
+    z.object({ id: requirementIdSchema.delivery, text: text.max(1000) }).strict(),
+    z.object({ id: requirementIdSchema.spec_change }).strict(),
+    z.object({ id: requirementIdSchema.build, hash: hashSchema }).strict(),
+  ])).max(maxPlanRequirements).optional(),
   decisionGrants: z.array(z.object({
     id: z.string().regex(/^DEC-\d{3}$/),
     question: text.max(1000),
     options: z.array(z.object({ id: taskIdSchema, description: text.max(1000) }).strict()).min(2).max(6),
     selectionCriteria: z.array(text.max(500)).min(1).max(6),
-    requirementIds: z.array(z.string().regex(/^REQ-\d{3}$/)).max(20).optional(),
+    requirementIds: z.array(anyRequirementId).max(20).optional(),
   }).strict()).max(10).optional(),
   integrationResolutions: z.array(integrationResolutionSchema).max(10).optional(),
 }).strict().superRefine((policy, context) => {
@@ -68,7 +147,7 @@ export const planPolicySchema = z.object({
 });
 export type PlanPolicy = z.infer<typeof planPolicySchema>;
 export const planSchema = z.object({ version: numberSchema, body: text.max(24000), hash: hashSchema,
-  policy: planPolicySchema.optional() }).strict();
+  policy: planPolicySchema.optional(), specProposal: specProposalSchema.optional() }).strict();
 export const stepSchema = z.object({ id: taskIdSchema, description: text.max(2000),
   acceptanceIndexes: z.array(z.number().int().min(0).max(11)).min(1).max(12) }).strict();
 export const stageSchema = z.enum(['research', 'decompose', 'code', 'scan', 'security', 'test', 'validate', 'document', 'review', 'integrate', 'maintain']);
@@ -85,7 +164,7 @@ export const taskSchema = z.object({
   title: text.max(160), description: text.max(6000),
   acceptance: z.array(text.max(1000)).min(1).max(12),
   dependsOn: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,39}$/)).max(12),
-  requirementIds: z.array(z.string().regex(/^REQ-\d{3}$/)).max(100).optional(),
+  requirementIds: z.array(anyRequirementId).max(maxPlanRequirements).optional(),
 }).strict();
 
 export const changeSchema = z.object({
@@ -121,7 +200,7 @@ export type Cost = z.infer<typeof costSchema>;
 
 export const blockerSchema = z.object({
   category: z.enum(['transient', 'candidate_defect', 'incomplete_work', 'approval_conflict', 'decision_required',
-    'capability_gap', 'baseline_defect', 'unsafe_output']),
+    'capability_gap', 'baseline_defect', 'unsafe_output', 'spec_defect', 'spec_conflict', 'spec_baseline_defect']),
   scope: z.enum(['task', 'repository']),
   paths: z.array(text.max(240)).max(30),
   constraint: text.max(2000),
@@ -209,6 +288,14 @@ const prFeedbackSchema = z.object({
 }).strict();
 export type PrFeedback = z.infer<typeof prFeedbackSchema>;
 
+const reviewFindingSchema = z.object({
+  requirementIds: scopeIds, target: z.enum(['bound_text', 'prose', 'plan']), text: text.max(2000),
+}).strict();
+const traceSchema = z.record(finalIdSchema, z.object({ code: paths, tests: paths }).strict())
+  .refine(trace => Object.keys(trace).length <= maxPlanRequirements && JSON.stringify(trace).length <= maxFindingChars,
+    'Trace budget exceeded');
+const convergenceSchema = z.union([z.literal('converged'),
+  z.array(z.object({ id: finalIdSchema, gap: text.max(2000) }).strict()).min(1).max(maxPlanRequirements)]);
 const reportObjectSchema = z.object({
   jobId: jobIdSchema,
   inputSha: shaSchema,
@@ -218,6 +305,13 @@ const reportObjectSchema = z.object({
   decision: delegatedDecisionSchema.optional(),
   plan: text.max(24000).optional(),
   planPolicy: planPolicySchema.optional(),
+  changeType: changeTypeSchema.optional(),
+  fix: fixSchema.optional(),
+  specDelta: z.array(deltaEntrySchema.refine(matchesOperation)).max(maxPlanRequirements)
+    .refine(entries => withinProposalBudget(entries), 'Spec proposal budget exceeded').optional(),
+  findings: z.array(reviewFindingSchema).max(maxFindings).optional(),
+  trace: traceSchema.optional(),
+  convergence: convergenceSchema.optional(),
   split: z.array(stepSchema).min(2).max(12).optional(),
   integrationHash: hashSchema.optional(),
   baselineCoverage: coverageNumbersSchema.optional(),
@@ -244,13 +338,35 @@ export const reportSchema = reportObjectSchema.refine(report => report.outcome !
     'Delegated decisions cannot include code or test changes');
 export type Report = z.infer<typeof reportSchema>;
 
+function requirementsMatch(kind: LifecycleKind, policy?: PlanPolicy, tasks?: Report['tasks']): boolean {
+  const validId = (id: string) => requirementIdSchema[kind].safeParse(id).success;
+  return (policy?.requirements ?? []).every(item => validId(item.id) &&
+    (kind === 'delivery' ? 'text' in item : kind === 'build' ? 'hash' in item : !('text' in item || 'hash' in item))) &&
+    (policy?.decisionGrants ?? []).every(grant => grant.requirementIds?.every(validId) ?? true) &&
+    (tasks ?? []).every(task => task.requirementIds?.every(validId) ?? true);
+}
+
+// The registered lifecycle and job supply the context, never the report.
+export function assertReportFor(kind: LifecycleKind | undefined, stage: Stage, report: Report, limits = specDefaults): void {
+  if (!requirementsMatch(kind ?? 'delivery', report.planPolicy, report.tasks)) throw new Error('Wrong requirement kind');
+  if ((report.specDelta || report.fix || report.changeType) && (kind !== 'spec_change' || stage !== 'research') ||
+      report.findings && (kind !== 'spec_change' || stage !== 'review') ||
+      (report.trace || report.convergence) && (kind !== 'build' || stage !== 'review') ||
+      (!kind || kind === 'delivery') && report.blocker?.category.startsWith('spec_')) {
+    throw new Error('Report fields do not match lifecycle kind and stage');
+  }
+  if ((report.changeType === 'fix') !== !!report.fix) throw new Error('Only fixes require a classification');
+  if (report.specDelta && !withinProposalBudget(report.specDelta, limits)) throw new Error('Spec proposal budget exceeded');
+}
+
 export const policySchema = z.object({
   label: z.literal('agentic-SDLC'),
+  spec: specPolicySchema.optional(),
   stateBranch: z.literal('sdlc-state'),
-  maxTasks: numberSchema.max(12), maxRepairs: z.number().int().min(0).max(5),
-  maxJobAttempts: numberSchema.max(3), maxJobs: numberSchema.max(100),
+  maxTasks: buildLimits.maxTasks, maxRepairs: z.number().int().min(0).max(5),
+  maxJobAttempts: numberSchema.max(3), maxJobs: buildLimits.maxJobs,
   jobTimeoutMinutes: numberSchema.max(180), dispatchGraceMinutes: numberSchema.max(30),
-  maxFiles: numberSchema.max(60), maxChangeBytes: numberSchema.max(1_000_000),
+  maxFiles: buildLimits.maxFiles, maxChangeBytes: buildLimits.maxChangeBytes,
   maxJobCredits: numberSchema.max(10_000),
   preflight: z.boolean().optional(),
   prFeedback: prFeedbackPolicySchema.optional(),
@@ -260,7 +376,8 @@ export const policySchema = z.object({
     lines: z.number().min(1).max(100), branches: z.number().min(1).max(100),
     maxDrop: z.number().min(0).max(5),
   }).strict(),
-}).strict();
+}).strict().refine(policy => policy.spec?.build.label.trim().toLowerCase() !== policy.label.toLowerCase(),
+  { path: ['spec', 'build', 'label'], message: 'Build and delivery labels must differ' });
 export type Policy = z.infer<typeof policySchema>;
 
 export function resolvePolicy(input: unknown, creditLimit?: string): Policy {
@@ -306,6 +423,7 @@ export function parseIntakeEvent(input: unknown, label: string): Intake | undefi
 const jobSchema = z.object({
   id: jobIdSchema, stage: stageSchema,
   inputSha: shaSchema, controlSha: shaSchema, planHash: hashSchema.nullable(),
+  specSha: shaSchema.optional(), specHash: hashSchema.optional(),
   taskId: z.string().nullable(), feedback: z.string().max(24000),
   attempt: numberSchema.max(3), createdAt: z.iso.datetime(),
   dispatchedAt: z.iso.datetime().optional(), runId: numberSchema.optional(),
@@ -367,11 +485,16 @@ const delegatedDecisionRecordSchema = z.object({
   job: jobIdentitySchema, decidedAt: z.iso.datetime(),
 }).strict().refine(record => record.job.planHash !== null, 'Delegated decisions require an approved plan binding');
 
-export const lifecycleSchema = z.object({
+const lifecycleObjectSchema = z.object({
   schemaVersion: z.literal(2), issueNumber: numberSchema, target: targetRefSchema.optional(),
+  kind: z.enum(['spec_change', 'build']).optional(),
+  intake: z.enum(['label', 'comment']).optional(),
+  spec: specStateSchema.optional(), build: buildStateSchema.optional(),
+  locks: z.object({ desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50) }).strict().optional(),
+  publishIntent: z.object({ branch: text.max(200), headSha: shaSchema }).strict().optional(),
   requester: text.max(100), request: text.max(60000), phase: phaseSchema,
   baseSha: shaSchema, headSha: shaSchema, controlSha: shaSchema,
-  baseBranch: text.max(200), branch: z.string().regex(/^agentic\/epic-\d+-v\d+$/),
+  baseBranch: text.max(200), branch: text.max(200),
   plan: planSchema.optional(),
   approval: approvalSchema.optional(),
   tasks: z.array(stateTaskSchema).max(12),
@@ -380,6 +503,7 @@ export const lifecycleSchema = z.object({
   job: jobSchema.optional(),
   evidence: z.array(z.object({
     stage: stageSchema, sha: shaSchema, jobId: text, runId: numberSchema, summary: text.max(12000),
+    specHash: hashSchema.optional(),
     advisories: advisoriesSchema.optional(),
   }).strict()).max(100),
   processedEvents: z.array(z.string()).max(10000),
@@ -435,26 +559,69 @@ export const lifecycleSchema = z.object({
   quiescent: z.literal(true).optional(),
 }).strict() satisfies z.ZodType<Lifecycle>;
 
-const storedLifecycleSchema = z.discriminatedUnion('schemaVersion', [
-  lifecycleSchema,
-  lifecycleSchema.extend({ schemaVersion: z.literal(1), target: z.never().optional(), spend: spendSchema.optional(), pendingCosts: z.never().optional(),
+export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan'>, limits = specDefaults): boolean {
+  const { spec, build, plan } = state;
+  if (!spec && !build && !plan?.specProposal) return true;
+  if (spec && (spec.features.length > limits.maxFeatures || Object.keys(spec.allocation).length > limits.maxRequirements)) return false;
+  if (build) {
+    const { added, modified, retired, rework } = build.scope;
+    const ids = [...added, ...modified, ...retired];
+    if (ids.length > Math.min(limits.maxRequirements, limits.build.maxScopeRequirements) || new Set(ids).size !== ids.length ||
+        rework.length > limits.maxFeatures || (build.features?.length ?? 0) > limits.maxFeatures) return false;
+  }
+  const specProposal = plan?.specProposal;
+  return (!specProposal || withinProposalBudget(specProposal, limits)) &&
+    Buffer.byteLength(JSON.stringify({ spec, build, specProposal }, null, 2)) <= limits.maxSpecBytes;
+}
+
+function matchesLifecycleKind(state: Lifecycle): boolean {
+  const kind = state.kind ?? 'delivery';
+  if ((kind === 'spec_change') !== !!state.spec || (kind === 'build') !== !!state.build ||
+      state.intake === 'comment' && kind !== 'build') return false;
+  if (kind === 'delivery' && (state.locks || state.publishIntent || state.job?.specSha || state.job?.specHash ||
+      state.evidence.some(item => item.specHash))) return false;
+  const build = state.build;
+  if (build && (state.job?.specSha && state.job.specSha !== build.specSha ||
+      state.job?.specHash && state.job.specHash !== build.specHash ||
+      state.evidence.some(item => item.specHash && item.specHash !== build.specHash))) return false;
+  const plans = [state.plan, state.amendment?.previousPlan, state.amendment?.plan];
+  return plans.every(plan => (!plan?.specProposal || kind === 'spec_change') && requirementsMatch(kind, plan?.policy)) &&
+    requirementsMatch(kind, undefined, state.tasks) && requirementsMatch(kind, undefined, state.amendment?.tasks);
+}
+
+export const lifecycleSchema = lifecycleObjectSchema
+  .refine(state => validBranch(state, false), 'State identity mismatch')
+  .refine(matchesLifecycleKind, 'Lifecycle fields do not match kind')
+  .refine(state => withinSpecBudget(state), 'Spec state budget exceeded');
+
+const legacyLifecycleSchema = lifecycleObjectSchema.extend({
+    schemaVersion: z.literal(1), target: z.never().optional(), spend: spendSchema.optional(), pendingCosts: z.never().optional(),
+    kind: z.never().optional(), intake: z.never().optional(), spec: z.never().optional(), build: z.never().optional(),
+    locks: z.never().optional(), publishIntent: z.never().optional(),
     usageHistory: z.never().optional(), recoveries: z.never().optional(), retryAt: z.never().optional(),
     dependencyChoices: z.never().optional(), dependencyPatches: z.never().optional(),
     amendment: z.never().optional(), amendmentHistory: z.never().optional(), retention: z.never().optional(), revisions: z.never().optional(),
     decisionHistory: z.never().optional(),
     preflight: z.never().optional(), baselineCoverage: z.never().optional(), vendorRepair: z.never().optional(),
     maintenanceRecovery: z.never().optional(), planVersion: z.never().optional(), quiescent: z.never().optional(),
-    prFeedback: z.never().optional() }),
-]);
+    prFeedback: z.never().optional() });
+
+function assertLifecycle(input: unknown): asserts input is Lifecycle {
+  lifecycleSchema.parse(input);
+}
 
 export function migrateLifecycle(input: unknown): Lifecycle {
-  const state = storedLifecycleSchema.parse(input);
-  if (state.schemaVersion === 2) return state;
-  return {
+  if (input && typeof input === 'object' && 'schemaVersion' in input && input.schemaVersion === 2) {
+    // Zod emits keys in schema order. Preserve the original JSON order of already current records.
+    assertLifecycle(input);
+    return structuredClone(input);
+  }
+  const state = legacyLifecycleSchema.parse(input);
+  return lifecycleSchema.parse({
     ...state,
     schemaVersion: 2,
     spend: state.spend ? { ...state.spend, historyComplete: true } : {
       runs: 0, runnerMs: 0, credits: 0, nearLimit: 0, preempted: 0, historyComplete: false,
     },
-  };
+  });
 }
