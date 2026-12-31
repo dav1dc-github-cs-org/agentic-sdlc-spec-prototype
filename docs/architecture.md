@@ -1317,6 +1317,11 @@ cost status can progress even after merge.
 These are modules within Actions jobs, not separately deployed services.
 `Platform` is the controller's boundary for GitHub effects and local test fakes.
 
+The standalone `src/spec.ts` module is not part of the delivery flow below.
+It accepts file contents in memory. It does not fetch files or run tests.
+Its test scanner uses the TypeScript tokenizer and accepts only static test
+registrations. Unsupported syntax cannot make a file fully annotated.
+
 <!-- mermaid-checked: safe quoted labels, unique IDs, closed subgraphs -->
 ```mermaid
 flowchart LR
