@@ -2419,7 +2419,8 @@ the pass fails after a refusal, the controller saves the decisions and
 watermarks of that pass in one compare-and-swap write that does not move the
 window, then fails the pass. A pass that completes writes the cursor once at the
 end. Residual risk: if the runner stops abruptly during a pass, for example when
-it is killed, the refusals of that pass are lost. If the author gets write
+it is killed, or if that one cursor write fails, the refusals of that pass are
+lost. If the author gets write
 access before the next pass, those commands are checked again and can be
 accepted.
 Comment receipts from one author are decided
