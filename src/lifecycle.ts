@@ -86,6 +86,8 @@ export interface Evidence {
   summary: string;
   specHash?: string;
   advisories?: Advisories;
+  traceability?: Report['traceability'];
+  trace?: Report['trace'];
 }
 
 export interface TargetRef { id: number; repository: string }
@@ -538,12 +540,14 @@ export function recordChange(state: Lifecycle, sha: string): void {
   }
 }
 
-type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha' | 'build' | 'spec'>;
+type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha' | 'build' | 'spec' | 'plan'>;
 
 export function hasEvidence(state: GateState, stage: Stage): boolean {
   return state.evidence.some(item => item.stage === stage && item.sha === state.headSha && item.kind === state.kind &&
     (state.kind !== 'spec_change' || !!state.spec?.specHash && item.specHash === state.spec.specHash) &&
-    (state.kind !== 'build' || state.build && 'scope' in state.build && item.specHash === state.build.specHash));
+    (state.kind !== 'build' || state.build && 'scope' in state.build && item.specHash === state.build.specHash &&
+      (stage !== 'validate' || !!item.traceability && item.traceability.buildHash === buildHash(state.build) &&
+        item.traceability.planHash === state.plan?.hash) && (stage !== 'review' || !!item.trace)));
 }
 
 function missingGate(state: GateState) {

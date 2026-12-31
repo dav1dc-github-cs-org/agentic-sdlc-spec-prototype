@@ -1114,6 +1114,14 @@ visual accessibility remain unverified by Node or DOM-mock tests. Later human
 checks explicitly assigned by the approved plan stay pending; they cannot
 silently replace required automated validation.
 
+A build also requires traceability. The Node parent reporter sends per-test
+results over the existing sandbox output pipe; the traceability job does not
+read results from the writable TAP directory. A hostile test still influences
+the runner and its reported results, and it can trivially pass without checking
+the requirement. Traceability does not prove test quality or implementation
+correctness. Human review of tests remains required. The build review checks
+convergence separately. In-scope gaps enter the bounded repair loop.
+
 This is guidance for test design and honest reporting. The report schema does
 not independently prove the coverage map is complete. Test-only permissions,
 immutable baseline tests, deterministic validation, and coverage gates remain
@@ -2004,7 +2012,9 @@ every gate runs again.
   `tests` and whose paths a coding repair may change. Other output falls back to
   the generic failed-check blocker.
 7. Repair the code or add tests. Do not lower thresholds, change the coverage
-  policy, add coverage-ignore hints, or remove existing tests.
+  policy, or add coverage-ignore hints. Only a build with removable baseline
+  tests may delete those files. For traceability failures, use the reported
+  requirement IDs and test paths. No test source is in those diagnostics.
 
 ### Blocked Spec Candidate
 

@@ -126,7 +126,7 @@ test('agents use the repository model with an auto fallback for inference and me
 
 test('checks cannot pass by silently skipping a required stage', () => {
   const workflow = read('sdlc-checks.yml');
-  assert.deepEqual(workflow.jobs.result.needs, ['source', 'prepare', 'codeql', 'security', 'coverage', 'tests', 'integration']);
+  assert.deepEqual(workflow.jobs.result.needs, ['source', 'prepare', 'codeql', 'security', 'coverage', 'tests', 'traceability', 'integration']);
   assert.match(workflow.jobs.result.if, /always\(\)/);
   assert.equal(workflow.permissions.contents, 'read');
   assert.equal(workflow.jobs.tests.permissions, undefined);
@@ -159,6 +159,12 @@ test('checks cannot pass by silently skipping a required stage', () => {
   assert.equal(workflow.jobs.tests.steps.find((step: { with?: { name?: string } }) => step.with?.name === 'sdlc-coverage').with.path,
     suite.env.SDLC_COVERAGE_DIR);
   assert.equal(suite['continue-on-error'], undefined);
+  const trace = workflow.jobs.traceability;
+  assert.deepEqual(trace.needs, ['prepare', 'tests']);
+  assert.match(trace.if, /needs\.tests\.result == 'success'[\s\S]+inputs\.stage == 'validate' && needs\.prepare\.outputs\.kind == 'build'/);
+  assert.equal(trace.permissions, undefined);
+  assert.equal(JSON.stringify(trace).includes('secrets.'), false);
+  assert.equal(trace.steps.find((step: { id?: string }) => step.id === 'trace').run, 'node src/worker.ts traceability');
   assert.deepEqual(workflow.jobs.security.outputs, {
     diagnostics: '${{ steps.audit.outputs.diagnostics || steps.secrets.outputs.diagnostics }}',
     blocker: '${{ steps.audit.outputs.blocker || steps.secrets.outputs.blocker }}' });

@@ -69,7 +69,7 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
     if (kind !== 'delivery') state.kind = kind;
     if (kind === 'spec_change') state.spec = { changeType: 'feature', features: ['012'], allocation: {}, specHash: digest('spec') };
     state.plan = makePlan('Approved plan', 0);
-    if (kind === 'build') registerFrozenBuild(state);
+    const build = kind === 'build' ? registerFrozenBuild(state) : undefined;
     state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1, authorized: true,
       actor: 'writer', commentId: 1, at: '2026-09-08T12:00:00Z' });
     state.headSha = 'b'.repeat(40);
@@ -81,10 +81,21 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
       assert.throws(() => assertPublishable(state), new RegExp(`Missing current ${gate}`));
       const id = state.evidence.length + 1;
       state.evidence.push({ kind: state.kind, stage: gate, jobId: `123-${id}`, runId: id, sha: state.headSha, summary: 'Passed',
+        ...(build && gate === 'validate' ? { traceability: { buildHash: state.plan.buildHash!, planHash: state.plan.hash,
+          tests: { 'REQ-012-001': [{ path: 'test/notes.test.ts', name: ['REQ-012-001'] }] } } } : {}),
+        ...(build && gate === 'review' ? { trace: { 'REQ-012-001': { code: ['src/notes.ts'], tests: ['test/notes.test.ts'] } } } : {}),
         ...(kind !== 'delivery' ? { specHash: digest('spec') } : {}) });
       assert.equal(afterGate(profile, gate, false, false), nextPublicationPhase(state));
     }
     assert.doesNotThrow(() => assertPublishable(state));
+    if (build) {
+      const { traceability } = state.evidence[3]!;
+      delete state.evidence[3]!.traceability;
+      assert.throws(() => assertPublishable(state), /Missing current validate/);
+      state.evidence[3]!.traceability = traceability;
+      delete state.evidence[5]!.trace;
+      assert.throws(() => assertPublishable(state), /Missing current review/);
+    }
     if (kind === 'spec_change') {
       for (const specHash of [undefined, digest('old')]) {
         state.evidence[1]!.specHash = specHash;

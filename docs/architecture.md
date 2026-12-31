@@ -60,7 +60,7 @@ flowchart TD
     subgraph ArchExecution["Separate hosted worker jobs"]
       ArchBudget["Validate and snapshot repository AI credit limit"]
         ArchAgent["Fresh Copilot role worker in sdlc-agent"]
-        ArchChecks["Scanner, spec check, sandboxed test and integration jobs without App credentials"]
+        ArchChecks["Scanner, spec check, sandboxed test, build traceability and integration jobs without App credentials"]
         ArchInference["Copilot inference service"]
         ArchContext["Repository and allowlisted documentation"]
     end
@@ -151,8 +151,8 @@ preflight is the spec check, not the scan (see
 The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
 which requires a [build lock and freeze](#spec-and-build-locks) before any job.
 After approval, a build runs these stages with its own task, job, file and
-byte budgets, read-only specs, and whole-file test authority. A build cannot
-pass `validate` until its planned traceability gate exists. See
+byte budgets, read-only specs, and whole-file test authority. Its validation
+also requires traceability, and its final review checks convergence. See
 [Worker Handoff](#worker-handoff) and the [build rules](spec-driven.md#build).
 The registered lifecycle selects the profile. An
 omitted kind means `delivery`. Changing the policy cannot change an existing
@@ -734,6 +734,9 @@ sequenceDiagram
         HwControl->>HwState: Clear old gate evidence and resume the same stage
         HwControl->>HwIssue: Publish the auditable decision and evidence
         else Accepted pass result
+          opt Build validation or convergence review
+        HwControl->>HwControl: Check the traceability receipt against the approved plan and freeze, or verify the review trace against the head tree
+          end
           opt PR feedback triage
         HwControl->>HwState: Record one verdict per finding, not publication evidence
           end
@@ -871,10 +874,11 @@ flowchart TD
         GateSources["Confirm each measured file keeps the bytes that the hint check read"]
         GateCoverage["Compare measured coverage to fixed policy"]
     end
+    GateTrace["Build only: match annotated leaves to passing results and bind the bounded trace to the frozen build and plan"]
     GateResult["Separate result job checks required job conclusions"]
     GateIntegration["This repository: read exact three-way trees and approved conflict resolutions"]
     GatePass["Return pass report"]
-    GateFail["Return structured blocker with failed jobs and CodeQL, security, spec or test diagnostics"]
+    GateFail["Return failed jobs and bounded diagnostics or a structured blocker"]
     GateController["Controller authenticates result and chooses next phase"]
 
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
@@ -899,6 +903,8 @@ flowchart TD
     GateBaseline --> GateCandidate --> GateSources --> GateCoverage
     GateSources -->|"Failure with each changed or missing file"| GateResult
     GateCoverage -->|"Conclusion and any uncovered locations"| GateResult
+    GateCoverage -->|"Build tests passed: Node reporter results"| GateTrace
+    GateTrace -->|"Required conclusion and trace receipt or ID and path diagnostics"| GateResult
     GateBaseline -->|"Failure with no structured cause"| GateResult
     GateCandidate -->|"Failure and any proven cause"| GateResult
     GateStage -->|"integrate for this repository"| GateIntegration --> GateResult

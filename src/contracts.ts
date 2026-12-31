@@ -345,11 +345,21 @@ const reviewFindingSchema = z.object({
   path: location.path, line: numberSchema,
   requirementIds: scopeIds, target: z.enum(['bound_text', 'prose', 'plan']), text: text.max(2000),
 }).strict();
-const traceSchema = z.record(finalIdSchema, z.object({ code: paths, tests: paths }).strict())
+const tracePaths = z.array(text.max(240)).max(60);
+const traceSchema = z.record(finalIdSchema, z.object({ code: tracePaths, tests: tracePaths }).strict())
   .refine(trace => Object.keys(trace).length <= maxPlanRequirements && JSON.stringify(trace).length <= maxFindingChars,
     'Trace budget exceeded');
 const convergenceSchema = z.union([z.literal('converged'),
-  z.array(z.object({ id: finalIdSchema, gap: text.max(2000) }).strict()).min(1).max(maxPlanRequirements)]);
+  z.array(z.object({ id: finalIdSchema, gap: text.max(2000) }).strict()).min(1).max(maxPlanRequirements)
+    .refine(gaps => JSON.stringify(gaps).length <= 10_000, 'Convergence feedback budget exceeded')]);
+export const traceabilitySchema = z.object({
+  buildHash: hashSchema, planHash: hashSchema,
+  tests: z.record(finalIdSchema, z.array(z.object({
+    path: text.max(240), name: z.array(text.max(1000)).min(1).max(100),
+  }).strict()).min(1).max(100)),
+}).strict().refine(receipt => Object.keys(receipt.tests).length <= maxPlanRequirements &&
+  Buffer.byteLength(JSON.stringify(receipt)) <= maxFindingChars, 'Traceability evidence budget exceeded');
+export type Traceability = z.infer<typeof traceabilitySchema>;
 // Only the worker's collector can name a build budget breach, and a breach is a result of its own.
 const budgetStopSchema = z.object({ limit: z.enum(['files', 'bytes']), observed: numberSchema }).strict();
 const stopOnlyFields = new Set(['jobId', 'inputSha', 'outcome', 'summary', 'budget', 'changes']);
@@ -372,6 +382,7 @@ const reportObjectSchema = z.object({
     .refine(items => JSON.stringify(items).length <= maxFindingChars, 'Review finding budget exceeded').optional(),
   trace: traceSchema.optional(),
   convergence: convergenceSchema.optional(),
+  traceability: traceabilitySchema.optional(),
   split: z.array(stepSchema).min(2).max(12).optional(),
   integrationHash: hashSchema.optional(),
   baselineCoverage: coverageNumbersSchema.optional(),
@@ -387,7 +398,7 @@ const reportObjectSchema = z.object({
 // report never carries a budget stop either: the collector adds it.
 export const workerReportSchema = reportObjectSchema.omit({
   jobId: true, inputSha: true, kind: true, specHash: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
-  budget: true,
+  budget: true, traceability: true,
 });
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
@@ -423,6 +434,7 @@ export function assertReportFor(kind: LifecycleKind | undefined, stage: Stage, r
       (report.specDelta || report.fix || report.changeType) && (kind !== 'spec_change' || stage !== 'research') ||
       report.findings && (kind !== 'spec_change' || stage !== 'review') ||
       (report.trace || report.convergence) && (kind !== 'build' || stage !== 'review') ||
+      report.traceability && (kind !== 'build' || stage !== 'validate' || report.outcome !== 'pass') ||
       (!kind || kind === 'delivery') && report.blocker?.category.startsWith('spec_')) {
     throw new Error('Report fields do not match lifecycle kind and stage');
   }
@@ -600,6 +612,8 @@ const lifecycleObjectSchema = z.object({
     kind: storedKind,
     specHash: hashSchema.optional(),
     advisories: advisoriesSchema.optional(),
+    traceability: traceabilitySchema.optional(),
+    trace: traceSchema.optional(),
   }).strict()).max(100),
   processedEvents: z.array(z.string()).max(10000),
   sequence: z.number().int().min(0), repairs: z.number().int().min(0), failures: z.number().int().min(0),
