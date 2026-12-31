@@ -346,7 +346,7 @@ export function currentBaselineCoverage(state: Lifecycle, controlSha = state.con
 }
 
 export function executionHash(state: Lifecycle): string {
-  return digest({ ...(state.kind === 'spec_change' ? { specBinding: specBinding(state) } : {}),
+  return digest({ ...(state.kind === 'spec_change' ? { specBinding: specBinding(state), integratedSha: state.spec?.integratedSha } : {}),
   build: state.build && 'scope' in state.build ? buildHash(state.build) : undefined,
   tasks: state.tasks.map(task => ({ id: task.id, description: task.description,
     acceptance: task.acceptance, dependsOn: task.dependsOn, requirementIds: task.requirementIds,

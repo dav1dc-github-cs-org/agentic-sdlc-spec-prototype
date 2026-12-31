@@ -444,24 +444,29 @@ This check is deliberately absent on unprocessed commits. Requiring it for all
 PRs also blocks manually authored maintenance PRs; handle those through an
 explicit human governance policy, never an automatic App bypass.
 
-Restrict updates to `agentic/epic-*` branches to the controller where practical.
+Restrict creation and updates of `agentic/epic-*`, `agentic/spec-*` and
+`agentic/build-*` branches to the controller. An administrator must add the
+two new patterns to an existing ruleset. The controller does not change
+repository settings. All three patterns use `SDLC / Complete`.
 Changes made outside a registered job stop automatic integration. Changes after
 the final PR is published do not inherit evidence from its old head commit.
 
 ```sh
 gh api -X POST "/repos/$repo/rulesets" --input - <<JSON
 {
-  "name": "agentic epic branches",
+  "name": "agentic working branches",
   "target": "branch",
   "enforcement": "active",
   "bypass_actors": [{ "actor_id": $app, "actor_type": "Integration", "bypass_mode": "always" }],
-  "conditions": { "ref_name": { "include": ["refs/heads/agentic/epic-*"], "exclude": [] } },
+  "conditions": { "ref_name": { "include": [
+    "refs/heads/agentic/epic-*", "refs/heads/agentic/spec-*", "refs/heads/agentic/build-*"
+  ], "exclude": [] } },
   "rules": [{ "type": "creation" }, { "type": "update" }]
 }
 JSON
 ```
 
-Do not lock deletions on that pattern. A new plan version starts a new branch and
+Do not lock deletions on these patterns. A new plan version starts a new branch and
 preserves the previous one, so superseded branches accumulate and need cleanup.
 
 Confirm the result with `gh api "/repos/$repo/rulesets"`. On an organization-owned
@@ -564,7 +569,7 @@ The same label starts a `spec_change` lifecycle instead of delivery only in
 spec mode: the policy has a `policy.spec` section and, for a target, the
 registry entry has `spec: true`. The committed policy has no `policy.spec`
 section, so every intake starts delivery. Do not add the section to the live
-policy while spec review, publication and build execution are incomplete.
+policy until the separate build flow is complete.
 The controller records the kind at intake. Later policy changes do not
 alter it. When the policy
 defines a build label, an issue that carries both labels gets one refusal
@@ -648,8 +653,13 @@ access can post this new, unedited comment:
 
 Use `r1` for a manual first round. The command requires `pr_open`, the next
 number within the limit, no active round or job, and the controller's head
-commit. PR comments are not commands. No other `/sdlc` command works in
-`pr_open`. For work outside the plan, open a separate issue, not an amendment.
+commit. PR comments are not commands. In a spec PR, a repair can change
+prose and `plan.md`, but not approved blocks. To change a requirement,
+the requester or a writer must post `/sdlc revise <feedback>` on the issue.
+This works even with feedback disabled. The controller checks ownership and
+the head, closes the old PR, and posts a supersession notice. Do not reopen
+that PR. Review and approve the next plan version before work continues.
+Delivery and build PRs accept only the feedback command in `pr_open`.
 
 ### What to Expect
 
@@ -1412,6 +1422,10 @@ be run manually from the Actions tab, optionally for one issue, one
   Check the bot, PR marker, base, branch, and commit against the saved plan
   and intent. Correct any mismatch before retrying. Do not create a second PR.
   See [Spec and build locks](architecture.md#spec-and-build-locks).
+- The schedule checks stored owners even after label removal or issue closure.
+  An interrupted spec revision keeps `spec.superseding` and the feature locks
+  until the controller confirms closure and starts the next plan. A normal
+  closure or merge releases the locks. Do not clear state to repeat a command.
 - A lost dispatch is rediscovered by job identity, actor, and workflow revision,
   then retried within policy if no run appears.
 - A transient `404`, `408`, `429`, rate-limited `403`, or `5xx` while retrieving
@@ -1534,6 +1548,14 @@ If the status names a `bound_text` finding or an approved requirement, use
 `/sdlc revise <feedback>`. A retry cannot authorize a text change. For prose
 or plan findings, the writer can make a repair within `maxRepairs`. The
 controller repeats all three gates after the repair.
+
+Check the issue record at `specs/changes/issue-<N>.md` and each affected
+`requirements.json` in the reviewed commit. The PR shows the plan, delta,
+cost and evidence. If another change touched the same feature or `.specify/`,
+use `/sdlc revise <feedback>`. Changes to unrelated features cause a three-way
+merge and a new scan, validation and review. Do not push to the working branch.
+Only a verified merge of the gated head records `spec.mergeSha` and reports
+**Spec merged. Not yet built.** A different head gets no merge credit.
 
 For delivery, only an approved plan with no pending amendment, a current
 trusted head and no ready work qualifies for an automatic amendment.

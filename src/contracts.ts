@@ -78,6 +78,9 @@ export const sortedUnique = (ids: string[]) => ids.every((id, index) => index ==
 const specStateSchema = z.object({
   changeType: changeTypeSchema, features, allocation: z.record(placeholderSchema, finalIdSchema),
   fix: fixSchema.optional(), proposalRepair: z.literal(true).optional(), specHash: hashSchema.optional(),
+  integratedSha: shaSchema.optional(),
+  pendingIntegration: z.object({ targetSha: shaSchema, headSha: shaSchema }).strict().optional(),
+  superseding: numberSchema.optional(), mergeSha: shaSchema.optional(),
 }).strict().refine(spec => (spec.changeType === 'fix') === !!spec.fix, 'Only fixes require a classification')
   .refine(spec => new Set(Object.values(spec.allocation)).size === Object.keys(spec.allocation).length,
     'Each placeholder needs a distinct requirement ID');
@@ -656,6 +659,8 @@ export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan
 
 function matchesLifecycleKind(state: Lifecycle): boolean {
   const kind = state.kind ?? 'delivery';
+  if (state.spec?.mergeSha && (state.phase !== 'merged' || !state.prNumber) ||
+      state.spec?.superseding && (state.spec.superseding !== state.prNumber || !state.revisions?.length)) return false;
   if (state.approval?.specBinding && kind !== 'spec_change') return false;
   if (state.evidence.some(item => item.kind && item.kind !== state.kind)) return false;
   if ((kind === 'spec_change') !== !!state.spec || (kind === 'build') !== !!state.build ||

@@ -76,7 +76,7 @@ export async function sourceMetadata(state: Lifecycle, policy: Policy, specEnabl
 export function sourceCommits(state: Lifecycle): Commits {
   const job = state.job;
   if (!job) throw new Error('No registered job');
-  return commitsSchema.parse({ source: job.inputSha, base: state.baseSha, scan: job.probeSha ?? job.inputSha });
+  return commitsSchema.parse({ source: job.inputSha, base: state.spec?.integratedSha ?? state.baseSha, scan: job.probeSha ?? job.inputSha });
 }
 
 type Protocol = 'https' | 'file';

@@ -197,12 +197,16 @@ the source changed or the approved text needs correction.
 After approval, the controller creates one `update-specs` task. It does not
 call a decomposition agent or create sub-issues. The writer supplies prose
 and `plan.md`. The controller checks every requirement block and the complete
-delta before it commits the changes with the derived `requirements.json` files.
+delta before it commits the changes with the derived `requirements.json` files
+and one `specs/changes/issue-<N>.md` record.
 The candidate must pass a secret scan, the deterministic `spec-check`, and
 an independent read-only review, in that order. All three results must match
 the same commit and `specHash`. A prose or plan repair repeats all three
 checks. A finding on approved text stops the lifecycle. Use
-`/sdlc revise <feedback>` to request a new plan and approval.
+`/sdlc revise <feedback>` to request a new plan and approval. A concurrent
+change to the same feature also needs a revision. For other spec changes,
+the controller integrates the new baseline and repeats all three checks.
+After it verifies the merge, the issue status says **Spec merged. Not yet built.**
 
 | Command | Who | Effect |
 | --- | --- | --- |
@@ -220,9 +224,12 @@ checks. A finding on approved text stops the lifecycle. Use
 
 Closing the issue cancels execution. Removing the matching label cancels
 only a lifecycle that started by label.
-In `pr_open`, the only possible command is `/sdlc address rN`. Use normal PR
-review for human feedback. Open a separate issue for work outside the approved
-plan. Neither `/sdlc amend` nor `/sdlc revise` can change the published plan.
+In `pr_open`, use `/sdlc address rN` for an enabled feedback round. For a
+spec PR this can change prose and `plan.md`, not approved requirements.
+The requester or a writer can also use `/sdlc revise <feedback>` on the
+parent issue to supersede an open spec PR. The controller closes that PR,
+keeps the feature locks, and starts the next plan version. Delivery and
+build PRs do not support this command.
 
 ## PR Feedback Rounds
 
@@ -421,8 +428,8 @@ flag. In spec mode, the intake label starts a `spec_change` lifecycle, and the
 controller records that kind once: a later policy change cannot change it.
 Without the policy section, intake and delivery behave as before. The committed
 policy has no `policy.spec` section, so it still starts only delivery.
-Spec writing and build approval are available for local tests. Independent
-spec review, spec publication and build execution are not complete.
+Spec review, publication and build approval are available for local tests.
+Keep spec mode off until the separate build flow is complete.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their

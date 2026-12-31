@@ -4,6 +4,7 @@ import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { policySchema } from '../src/contracts.ts';
+import { createLifecycle } from '../src/lifecycle.ts';
 import { reconcile, type ReconcileOptions } from '../src/reconcile.ts';
 import { receiptArtifact, renderIntakeWorkflow } from '../src/receipts.ts';
 import { intakeTemplate, intakeWorkflow, receiptWorkflow, runTitle, type Target } from '../src/targets.ts';
@@ -197,6 +198,51 @@ test('a scheduled reconciliation succeeds when every target is healthy', async (
   const context = fixture({ selfActive: [3], targetActive: { 42: [5] } });
   assert.equal(await context.run({ registry: { schemaVersion: 1, targets: [entry(42, 'octo/app')] } }), true);
   assert.deepEqual(context.errors, []);
+});
+
+test('the scheduled scan reaps an interrupted merged owner before status settles, without requiring a labeled issue', async () => {
+  const context = fixture();
+  const path = 'locks/feature/012.json';
+  let state = createLifecycle(7, 'requester', 'Update notes', controlSha, 'main', controlSha, undefined, 'spec_change');
+  state.phase = 'merged';
+  state.prNumber = 9;
+  state.spec!.mergeSha = controlSha;
+  state.locks = { acquired: [path], desired: [path] };
+  let version = 1;
+  let deletes = 0;
+  let attempts = 0;
+  const file = (value: unknown, sha: string) => ({ type: 'file', sha, size: 100, content: Buffer.from(JSON.stringify(value)).toString('base64') });
+  const controlApi = api('control', context.requests, (method, url, _query, body) => {
+    if (url.endsWith('/contents/issues')) return [{ name: '7.json' }];
+    if (url.endsWith('/issues')) return [];
+    if (url.endsWith('/contents/issues/7.json')) {
+      if (method === 'GET') return file(state, String(version));
+      assert.equal(body.sha, String(version));
+      state = JSON.parse(Buffer.from(String(body.content), 'base64').toString());
+      return { content: { sha: String(++version) } };
+    }
+    if (url.endsWith(`/contents/${path}`)) {
+      if (method === 'GET') return file({ owner: { kind: 'spec_change', issueNumber: 7, intake: 'label' } }, 'lock-sha');
+      assert.equal(method, 'DELETE');
+      assert.equal(body.sha, 'lock-sha');
+      deletes++;
+      return {};
+    }
+    if (url.endsWith(`/git/ref/heads/${policy.stateBranch}`)) return { object: { sha: 'state' } };
+    if (url.endsWith('/issues/7/comments')) {
+      if (method === 'GET') return [];
+      assert.match(String(body.body), /Spec merged\. Not yet built\./);
+      return ++attempts === 1 ? status(500) : { id: 1 };
+    }
+  });
+  const run = () => context.run({ sha: undefined, policy: policySchema.parse({ ...policy, spec: {} }), controlApi,
+    registry: { schemaVersion: 1, targets: [] } });
+  assert.equal(await run(), false);
+  assert.deepEqual(state.locks, { acquired: [], desired: [] });
+  assert.equal(state.quiescent, undefined);
+  assert.equal(await run(), true);
+  assert.equal(await run(), true);
+  assert.deepEqual([deletes, attempts, state.quiescent], [1, 2, true]);
 });
 
 test('manual dispatch selects a target and optionally one of its issues', async () => {

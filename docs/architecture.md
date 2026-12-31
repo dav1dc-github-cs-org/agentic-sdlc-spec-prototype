@@ -311,8 +311,8 @@ Important details behind the diagram:
 
 ## PR Feedback Rounds
 
-Without `prFeedback` in the trusted policy, `pr_open` only monitors the PR
-and pending costs. With the [optional policy](operations.md#pr-feedback-rounds),
+Without `prFeedback` in the trusted policy, `pr_open` monitors the PR
+and pending costs and permits revision of a spec PR. With the [optional policy](operations.md#pr-feedback-rounds),
 the controller can register round 1 in the same state write as initial
 publication. A poll of an existing PR cannot grant that authority. Every
 other round needs the requester's or a writer's exact `/sdlc address rN` on
@@ -433,6 +433,10 @@ sequenceDiagram
     alt Human requests a different approach
     ApHuman->>ApIssue: New /sdlc revise feedback comment
     ApIssue-)ApControl: New comment event
+      opt Open spec PR at the owned head
+    ApControl->>ApState: Save feedback and supersession intent with the command
+    ApControl->>ApIssue: Confirm PR closure and mark it superseded without releasing locks
+      end
     ApControl->>ApState: Retain unsettled cost identity and revision feedback, clear approval and active job, snapshot scope
       opt Spec change
     ApControl->>ApState: Drop allocation and retain feature locks
@@ -566,11 +570,11 @@ The writer inserts `requirementBlocks` without editing them. The controller
 checks the resulting `spec.md` and `plan.md` for each approved feature at
 the job input commit plus the proposed edits. It verifies the exact blocks
 and recomputes the delta against `baseSha`, even for a plan-only repair.
-It passes generated `requirements.json` files separately from the agent
+It passes generated `requirements.json` files and `specs/changes/issue-<N>.md` separately from the agent
 changes. Both sets of bytes count toward the commit budget and replay checks.
 
 The GitHub adapter compares the complete spec change source trees at
-`baseSha` and `headSha` before it dispatches a candidate `scan`, `validate` or
+`spec.integratedSha` (initially `baseSha`) and `headSha` before it dispatches a candidate `scan`, `validate` or
 `review` job and again before PR publication. The comparison checks both sides
 of each change, including deletions and mode changes. It repeats the approved
 delta and exact block checks, verifies each generated record byte for byte,
@@ -714,7 +718,7 @@ sequenceDiagram
             opt Coding, testing, or documentation stage proposes text changes
               opt Spec change writer
         HwControl->>HwControl: Verify cumulative blocks, operations, IDs and hashes against approval
-        HwControl->>HwControl: Validate generated requirements separately and include them in the commit and replay checks
+        HwControl->>HwControl: Validate generated requirements and issue record separately and include both in the commit and replay checks
               end
               opt Feedback repair on an existing PR
         HwControl->>HwState: Persist the job and exact proposed commit before the ref update
@@ -1266,7 +1270,10 @@ flowchart TD
     RecoveryRollback -->|"Retry after interruption"| RecoveryRollback
     RecoveryRollback -->|"Rollback complete"| RecoveryInvalidate
     RecoveryActive -->|"Feedback policy removed or PR no longer controller-owned"| RecoveryInvalidate
-    RecoveryInvalidate -->|"Merged PR"| RecoveryMerged["merged: close child tasks"]
+    RecoveryInvalidate -->|"Merged PR, verified for spec changes"| RecoveryMerged["merged: close child tasks and release locks"]
+    RecoveryInvalidate -->|"Unverified spec merge"| RecoveryCancelled
+    RecoveryActive -->|"Unrelated spec movement before publication"| RecoverySpecMerge["Merge snapshots and repeat all spec gates"] --> RecoveryActive
+    RecoveryActive -->|"Affected feature moved"| RecoveryBlocked
     RecoveryInvalidate -->|"Outside push: discard findings"| RecoveryPR["pr_open: leave review to humans"]
     RecoveryInvalidate -->|"Pause"| RecoveryPaused
     RecoveryInvalidate -->|"Cancel"| RecoveryCancelled
@@ -1331,6 +1338,8 @@ flowchart TD
     RecoveryBlocked -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryPaused -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryActive -->|"Before PR: authorized revision command"| RecoveryRevise
+    RecoveryPR -->|"Authorized spec revision"| RecoverySupersede["Save intent, close owned PR, retain locks"] --> RecoveryRevise
+    RecoveryBlocked -->|"Authorized revision of an open spec PR"| RecoverySupersede
     RecoveryRevise -->|"Spec change, or delivery with policy.preflight on"| RecoveryPreflight -->|"Pass"| RecoveryResearch --> RecoveryActive
     RecoveryRevise -->|"Delivery with policy.preflight off"| RecoveryResearch
     RecoveryRevise -->|"Build"| RecoveryFreeze["Validate the complete snapshot and recompute scope and conflicts"]
@@ -1483,8 +1492,11 @@ still requires a live authorized label event. Manual dispatch can reconcile one
 issue or all known lifecycles. Turning `SDLC_ENABLED` off prevents new starts and transitions, but
 already-running jobs must also be cancelled for an immediate emergency stop.
 
-In `pr_open`, the only possible command is `/sdlc address rN` for an eligible
-[feedback round](#pr-feedback-rounds). A round resumes from its stored status
+In `pr_open`, use `/sdlc address rN` for an eligible
+[feedback round](#pr-feedback-rounds). For a spec change, this can repair
+prose and `plan.md` only. The requester or a writer can instead issue
+`/sdlc revise <feedback>` to replace an open spec PR, including during a
+round. A round resumes from its stored status
 after interruption. The first feedback repair uses a round, not `maxRepairs`.
 Further gate repairs use the existing repair budget. If that budget runs out,
 the PR stays a draft without a completion check on the new head. A writer can
@@ -1716,7 +1728,19 @@ plan marker, base, branch, and head. A mismatch stops recovery. An empty
 result permits a new attempt. An open PR can still need its review and check.
 Cancellation does not release a lock while the PR is open or uncertain.
 Each tick releases locks after closure or merge, or for a terminal lifecycle
-with no PR. It finishes cleanup before it marks the record quiescent.
+with no PR. A scheduled scan includes all stored owners, not only labeled
+issues. It finishes cleanup before it marks the record quiescent.
+
+For a spec revision, `spec.superseding` records the old PR number with the
+accepted command before closure. Recovery verifies the same owned PR and
+head, confirms closure and posts one notice keyed by the old plan hash.
+It retains the locks, drops the allocation and approval, and starts baseline
+preflight for the next branch version. If the PR merged first, the controller
+checks the merge instead. It requires the expected repository, bot, marker,
+branch, base, PR number, current gate evidence and exact head. It verifies
+the reported merge commit in the source repository before it stores
+`spec.mergeSha` and reports **Spec merged. Not yet built.** An unverified
+merge ends the lifecycle without credit.
 
 ### Schema Migration
 
@@ -1801,8 +1825,8 @@ Optional `quiescent: true` is stored. The controller sets it once a `merged`
 lifecycle, or a `cancelled` lifecycle without a feature PR, has no pending costs
 and its final status write succeeds. Later reconciliations stop after the state
 read and any migration write, so a finished record costs one read and no issue,
-comment, or PR request. A `cancelled` lifecycle with a feature PR never becomes
-quiescent, because a reopened PR can still merge. The stored record still blocks
+comment, or PR request. A `cancelled` lifecycle with a PR stays active except
+after confirmed closure or merge of a spec PR and lock cleanup. The stored record still blocks
 a second lifecycle for the same issue.
 
 The migration does not authorize new work or relax trusted-revision checks.
@@ -1814,6 +1838,8 @@ Deploy only after older controller and worker runs are idle, following
 | Binding | Purpose |
 | --- | --- |
 | `baseSha` | Baseline source and tests for this plan's implementation |
+| `spec.integratedSha` | Latest target integrated into the spec head; workers use it for the candidate diff, not the approval binding |
+| `spec.pendingIntegration` | Exact target and commit saved before updating the working branch; replay checks parents, message and full tree |
 | `controlSha` | Trusted workflow and automation revision |
 | `headSha` | Latest controller-accepted feature commit |
 | `plan.hash` | Immutable plan content and version fingerprint |
@@ -1913,6 +1939,14 @@ Before publishing either the original PR or a feedback repair, the controller re
 6. The working branch still pointing to that reviewed commit.
 7. For feedback, the original open draft PR, a bound triage and repair job,
    at least one `fix`, a new head, and no pending push.
+
+Before spec publication, movement in an affected feature or the same issue
+record requires revision. A constitution change also requires a new plan.
+For unrelated spec movement the controller merges the base, candidate and
+target snapshots. It clears the old evidence and `specHash`, then repeats
+scan, validation and review. The approved delta still uses `baseSha`.
+The spec PR contains the approved plan, ordered delta, cost and evidence
+within the 60,000-byte limit.
 
 Publication creates or reuses the feature PR, posts the reviewer's report as an
 advisory `COMMENT`, and publishes `SDLC / Complete` on the reviewed SHA. The App
@@ -2265,6 +2299,7 @@ sequenceDiagram
     end
   TeControl->>TeArtifacts: Authenticate the run and check any build freeze before accepting the result
     opt Spec change publication
+    TeControl->>TeTarget: Check base movement, require revision on overlap or trusted drift, integrate unrelated specs and repeat gates
     TeControl->>TeTarget: Recheck the complete candidate and the snapshot hash against the gated head
     end
   TeControl->>TeTarget: Publish accepted commits, final PR, and check with the per-target token

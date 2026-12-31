@@ -53,7 +53,8 @@ export function usageRefusal(state: Lifecycle, command: Extract<Command, { kind:
   const { operation, reason } = command;
   const unavailable = state.kind && operation && unsupported(operation);
   if (unavailable) return unavailable;
-  if (state.publishIntent || state.phase === 'pr_open' && !(policy.prFeedback && operation === 'address')) {
+  if (state.publishIntent || state.phase === 'pr_open' && !(policy.prFeedback && operation === 'address') &&
+      !(state.spec && operation === 'revise')) {
     return refusal;
   }
   if (state.kind && !operation) return `Unknown \`/sdlc\` command. ${controls(state, policy)}`;
@@ -74,9 +75,13 @@ export function commandRefusal(state: Lifecycle, command: Operation, role: Role,
   const unavailable = !profile.amendments && unsupported(command);
   if (unavailable) return unavailable;
   if (state.publishIntent && command !== 'cancel') return 'Publication is incomplete. Wait for the controller to finish the pull request.';
+  if (state.spec && state.prNumber && command === 'revise' && allowed) {
+    if (pull && (!pull.owned || pull.headSha !== state.headSha || pull.disposition !== 'open')) {
+      return 'Revision requires the original open spec PR at the controller head.';
+    }
+    return;
+  }
   if (state.phase === 'pr_open' && command !== 'address') {
-    // Replanning cannot reuse an open PR. Spec publication must supersede it first.
-    if (allowed) return 'The open spec pull request must be superseded before revision.';
     return `The feature pull request #${state.prNumber} is open; manage this change through PR review.`;
   }
   if (command === 'address') {

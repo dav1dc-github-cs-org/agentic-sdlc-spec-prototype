@@ -3,11 +3,11 @@ import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
 import { assertSourceConstitution, baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath,
-  maintenanceForbidden, mergeSnapshots, SpecGateError, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
+  maintenanceForbidden, mergeSnapshots, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
 import { BuildRefusal, SpecBaselineDefect, type BuildBaseline } from './build.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
-import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
+import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, shaSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
   type FeedbackThread, type Policy, type Report } from './contracts.ts';
 import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { intakeDecision, labelPresence, resolveSpecMode } from './intake.ts';
@@ -17,7 +17,7 @@ import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwn
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 import { checkJobs, isCheck, profileFor } from './profiles.ts';
 import { buildManifestPath, constitutionPath, maxSpecFiles, requirementsSchema, specFeature, specHash } from './spec.ts';
-import { ProposalError, verifySpecWrite, type ProposalSnapshot } from './spec-proposal.ts';
+import { changeRecord, deltaTable, ProposalError, verifySpecWrite, type ProposalSnapshot } from './spec-proposal.ts';
 
 function blobSha(content: string) {
   return createHash('sha1').update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest('hex');
@@ -113,6 +113,7 @@ export class GitHub implements Platform {
   // Issues, Git data, pull requests, and checks live in the target; state, dispatch, and run evidence stay in the control plane.
   readonly api: Octokit;
   readonly scope: Scope;
+  readonly repository: string;
   readonly controlApi: Octokit;
   readonly control: Scope;
   readonly target?: TargetRef;
@@ -139,6 +140,7 @@ export class GitHub implements Platform {
       this.api = api;
     }
     this.policy = policy;
+    this.repository = `${this.scope.owner}/${this.scope.repo}`;
     this.botLogin = botLogin;
     this.model = model || 'auto';
   }
@@ -448,16 +450,53 @@ export class GitHub implements Platform {
     if (digest(entries) !== expectedHash || state.job?.id !== job.id || job.inputSha !== state.headSha) {
       throw new Error('Integration authority changed');
     }
-    const parents = [...new Set([job.inputSha, state.amendment!.targetSha])];
-    const message = `SDLC integration ${job.id} ${expectedHash}`;
+    return this.writeIntegration(state, entries, state.amendment!.targetSha, job.id);
+  }
+
+  async integrateSpec(state: Lifecycle, targetSha: string, beforePush: (sha: string) => Promise<void>) {
+    assertPublishable(state);
+    if (!state.spec || !this.ownsState(state) || !validBranch(state) || state.publishIntent ||
+        state.spec.pendingIntegration && state.spec.pendingIntegration.targetSha !== targetSha) {
+      throw new Error('Invalid spec integration');
+    }
+    const baseSha = state.spec.integratedSha ?? state.baseSha;
+    const [base, target] = await Promise.all([this.sourceFiles(baseSha), this.sourceFiles(targetSha)]);
+    try { assertSourceConstitution(base, target, this.policy); }
+    catch (error) {
+      if (!(error instanceof SourceConstitutionChanged)) throw error;
+      throw new SpecGateError('trusted-revision-changed', '.specify/');
+    }
+    let moved = false;
+    for (const path of new Set([...base.keys(), ...target.keys()])) {
+      if (!path.startsWith('specs/')) continue;
+      const from = base.get(path), to = target.get(path);
+      if (from?.sha === to?.sha && from?.mode === to?.mode && from?.type === to?.type) continue;
+      const feature = /^specs\/(\d+)-/.exec(path)?.[1];
+      if (feature && state.spec.features.includes(feature) || path === `specs/changes/issue-${state.issueNumber}.md`) {
+        throw new SpecGateError('spec_conflict', path);
+      }
+      moved = true;
+    }
+    if (!moved) return;
+    await this.specCandidate(state);
+    const entries = mergeSnapshots(base, await this.sourceFiles(state.headSha), target);
+    return this.writeIntegration(state, entries, targetSha, `spec ${state.plan!.hash}`, beforePush);
+  }
+
+  private async writeIntegration(state: Lifecycle, entries: ReturnType<typeof mergeSnapshots>, targetSha: string,
+    identity: string, beforePush?: (sha: string) => Promise<void>) {
+    const parents = [...new Set([state.headSha, targetSha])];
+    const expectedHash = digest(entries);
+    const message = `SDLC integration ${identity} ${expectedHash}`;
     let head: string;
     try { head = await this.head(state.branch); }
     catch (error) {
-      if (!missing(error)) throw error;
-      await this.api.git.createRef({ ...this.scope, ref: `refs/heads/${state.branch}`, sha: job.inputSha });
-      head = job.inputSha;
+      if (state.spec || !missing(error)) throw error;
+      await this.api.git.createRef({ ...this.scope, ref: `refs/heads/${state.branch}`, sha: state.headSha });
+      head = state.headSha;
     }
-    if (head !== job.inputSha) {
+    if (head !== state.headSha) {
+      if (state.spec && state.spec.pendingIntegration?.headSha !== head) throw new Error('Unregistered spec integration head');
       const { data: commit } = await this.api.git.getCommit({ ...this.scope, commit_sha: head });
       const existing = [...(await this.tree(head)).files].filter(([, entry]) => entry.type !== 'tree')
         .map(([path, entry]) => ({ path, sha: entry.sha, mode: entry.mode, type: entry.type }))
@@ -466,7 +505,7 @@ export class GitHub implements Platform {
           digest(existing) === expectedHash) return head;
       throw new Error('Integration branch changed outside the registered job');
     }
-    for (const resolution of state.amendment!.plan?.policy?.integrationResolutions ?? []) if (resolution.content !== null) {
+    for (const resolution of state.amendment?.plan?.policy?.integrationResolutions ?? []) if (resolution.content !== null) {
       const { data: blob } = await this.api.git.createBlob({ ...this.scope,
         content: Buffer.from(resolution.content).toString('base64'), encoding: 'base64' });
       if (entries.find(entry => entry.path === resolution.path)?.sha !== blob.sha) throw new Error('Integration resolution blob did not match its approved content');
@@ -475,7 +514,11 @@ export class GitHub implements Platform {
       path: entry.path, sha: entry.sha, mode: entry.mode as '100644', type: entry.type as 'blob',
     })) });
     const { data: commit } = await this.api.git.createCommit({ ...this.scope, message, tree: tree.sha, parents });
-    if (await this.head(state.branch) !== job.inputSha) throw new Error('Integration branch moved before publication');
+    if (beforePush) {
+      await beforePush(commit.sha);
+      if (state.prNumber) await this.requireDraft(state);
+    }
+    if (await this.head(state.branch) !== state.headSha) throw new Error('Integration branch moved before publication');
     await this.api.git.updateRef({ ...this.scope, ref: `heads/${state.branch}`, sha: commit.sha, force: false });
     return commit.sha;
   }
@@ -755,16 +798,19 @@ export class GitHub implements Platform {
   }
 
   async specCandidate(state: Lifecycle): Promise<string> {
-    const [base, head] = await Promise.all([this.sourceFiles(state.baseSha), this.sourceFiles(state.headSha)]);
+    const [base, head] = await Promise.all([this.sourceFiles(state.spec?.integratedSha ?? state.baseSha), this.sourceFiles(state.headSha)]);
     const [, context] = changeAuthority(state);
     validateSpecCandidate(base, head, this.policy, context);
     const proposal = state.plan?.specProposal;
     if (!state.spec || !proposal?.length || !context.features?.length || !this.policy.spec) throw new SpecGateError('candidate-plan');
     try {
       const { features, allocation } = state.spec;
-      const approved = await this.readProposal(base, features);
+      const approved = await this.readProposal(state.spec.integratedSha ? await this.sourceFiles(state.baseSha) : base, features);
       const candidate = await this.readProposal(head, features, true);
       const derived = verifySpecWrite(approved, candidate.documents, proposal, allocation, this.policy.spec);
+      const record = changeRecord(state, this.repository);
+      if (base.has(record.path)) throw new SpecGateError('existing-change-record', record.path);
+      derived.push(record);
       for (const { path, content } of derived) {
         if (content === null || head.get(path)?.sha !== blobSha(content)) throw new SpecGateError('candidate-derived', path);
       }
@@ -810,6 +856,7 @@ export class GitHub implements Platform {
     const source = await this.tree(job.inputSha);
     const sourceTree = source.files;
     const baselineTree = state.baseSha === job.inputSha ? sourceTree : (await this.tree(state.baseSha)).files;
+    if (state.spec && baselineTree.has(`specs/changes/issue-${state.issueNumber}.md`)) throw new Error('Change record already exists');
     validateChanges(agentChanges, job.stage, this.policy,
       ...changeAuthority(state, baselineTestPaths(baselineTree, this.policy)));
     const caseFolded = new Map<string, string[]>();
@@ -868,14 +915,18 @@ export class GitHub implements Platform {
     if (state.prNumber) {
       if (!beforePush) throw new Error('Missing feedback publication intent');
       await beforePush(commit.sha);
-      const pull = await this.feedbackPull(state);
-      if (pull.disposition !== 'open' || !pull.owned || !pull.draft || pull.headSha !== job.inputSha) {
-        throw new Error('The draft PR changed before the feedback push');
-      }
+      await this.requireDraft(state);
     }
     if (await this.head(state.branch) !== job.inputSha) throw new Error('Working branch moved before publication');
     await this.api.git.updateRef({ ...this.scope, ref: `heads/${state.branch}`, sha: commit.sha, force: false });
     return commit.sha;
+  }
+
+  private async requireDraft(state: Lifecycle) {
+    const pull = await this.feedbackPull(state);
+    if (pull.disposition !== 'open' || !pull.owned || !pull.draft || pull.headSha !== state.headSha) {
+      throw new Error('The draft PR changed before the feedback push');
+    }
   }
 
   async findPublication(state: Lifecycle): Promise<number | undefined> {
@@ -894,7 +945,7 @@ export class GitHub implements Platform {
     return pull.number;
   }
 
-  async publish(state: Lifecycle): Promise<number> {
+  async publish(state: Lifecycle, expectedBase?: string): Promise<number> {
     assertPublishable(state);
     if (await this.head(state.branch) !== state.headSha) throw new Error('Final branch differs from reviewed commit');
     if (state.kind === 'spec_change') await this.specCandidate(state);
@@ -911,6 +962,9 @@ export class GitHub implements Platform {
     if (state.prNumber && (open?.number !== state.prNumber || !open.draft || open.head.sha !== state.headSha)) {
       throw new Error('Feedback publication requires the original draft PR at the gated head');
     }
+    if (state.spec && state.prNumber && await this.head(state.baseBranch) !== expectedBase) {
+      throw new Error('Spec base changed before feedback publication');
+    }
     let pullNumber = open?.number;
     if (!pullNumber && mine.length) throw new Error('The feature pull request for this plan was already closed');
     const issueUrl = `https://github.com/${this.scope.owner}/${this.scope.repo}/issues/${state.issueNumber}`;
@@ -921,7 +975,7 @@ export class GitHub implements Platform {
       1400, `[Full report and evidence](${runUrl(item.runId)})`,
     )).join('\n');
     const active = activeDecisions(state);
-    const decisionSummaryBudget = active.length ? Math.floor(22_000 / active.length) : 1400;
+    const decisionSummaryBudget = active.length ? Math.floor((state.spec ? 10_000 : 22_000) / active.length) : 1400;
     const decisions = active.map(item => {
       const grant = state.plan!.policy?.decisionGrants?.find(candidate => candidate.id === item.grantId);
       const option = grant?.options.find(candidate => candidate.id === item.optionId);
@@ -939,10 +993,11 @@ export class GitHub implements Platform {
         SDLC_MODEL: this.model,
         SDLC_AIC_CREDIT_LIMIT: this.policy.maxJobCredits,
       }, null, 2));
-      const plan = boundedMarkdown(neutralizeClosingKeywords(state.plan!.body), 18_000,
+      const plan = boundedMarkdown(neutralizeClosingKeywords(state.plan!.body), state.spec ? 14_000 : 18_000,
         `[Full approved plan and approval record](${issueUrl})`);
+      const delta = state.spec ? `## Delta\n\n${deltaTable(state)}\n\n` : '';
       const body = `${marker}\nCloses #${state.issueNumber}\n\n## Approved plan\n\n${plan}\n\n` +
-        `Approved by @${state.approval!.actor}. Plan hash: \`${state.plan!.hash}\`.\n\n` +
+        `Approved by @${state.approval!.actor}. Plan hash: \`${state.plan!.hash}\`.\n\n${delta}` +
         `## Delegated decisions\n\n${decisions || 'None'}\n\n` +
         `Full decision rationale and evidence are recorded in the [issue timeline](${issueUrl}).\n\n` +
         `Reviewed commit${this.policy.prFeedback ? ' at PR creation' : ''}: \`${state.headSha}\`.\n\n## Cost\n\n` +
@@ -966,9 +1021,12 @@ export class GitHub implements Platform {
       if (Buffer.byteLength(body, 'utf8') > 60_000) {
         throw new Error('Rendered pull request body exceeds its safe publication budget');
       }
+      const title = `[Agentic SDLC] ${(await this.issue(state.issueNumber)).title}`.slice(0, 200);
+      if (state.spec && (!state.publishIntent || state.publishIntent.branch !== state.branch ||
+          state.publishIntent.headSha !== state.headSha || await this.head(state.baseBranch) !== expectedBase ||
+          await this.head(state.branch) !== state.headSha)) throw new Error('Spec publication intent or branch changed');
       pullNumber = (await this.api.pulls.create({ ...this.scope, head: state.branch, base: state.baseBranch, draft: false,
-        title: `[Agentic SDLC] ${(await this.issue(state.issueNumber)).title}`.slice(0, 200),
-        body,
+        title, body,
       })).data.number;
     }
     const reviewMarker = `<!-- sdlc:review:${state.headSha} -->`;
@@ -1001,9 +1059,37 @@ export class GitHub implements Platform {
     const { data } = await this.api.pulls.get({ ...this.scope, pull_number: state.prNumber! });
     const disposition = data.merged ? 'merged' : data.state === 'closed' ? 'closed' : 'open';
     const owned = data.user?.login === this.botLogin && data.body?.startsWith(featureMarker(state)) === true &&
-      data.head.ref === state.branch && data.base.ref === state.baseBranch && typeof data.draft === 'boolean';
+      data.head.ref === state.branch && data.base.ref === state.baseBranch && typeof data.draft === 'boolean' &&
+      (!state.spec || this.ownsState(state) && data.number === state.prNumber &&
+        sameRepository(data.head.repo?.full_name ?? '', this.repository));
+    let mergeSha: string | undefined;
+    if (state.spec && owned && data.merged && data.state === 'closed' && data.head.sha === state.headSha &&
+        data.merge_commit_sha && shaSchema.safeParse(data.merge_commit_sha).success) {
+      const { data: commit } = await this.api.git.getCommit({ ...this.scope, commit_sha: data.merge_commit_sha });
+      if (commit.sha === data.merge_commit_sha) mergeSha = commit.sha;
+    }
     return { disposition, id: data.node_id, headSha: data.head.sha, draft: data.draft === true, owned,
+      ...(mergeSha ? { mergeSha } : {}),
       reviewPending: data.requested_reviewers?.some(copilotBot) ?? false };
+  }
+
+  async supersedeSpec(state: Lifecycle): Promise<void> {
+    if (!state.prNumber || state.spec?.superseding !== state.prNumber || !validBranch(state)) {
+      throw new Error('Missing spec revision intent');
+    }
+    const check = async () => {
+      const pull = await this.feedbackPull(state);
+      if (!pull.owned || pull.headSha !== state.headSha || pull.disposition === 'merged') {
+        throw new Error('The spec PR changed before supersession');
+      }
+      return pull.disposition;
+    };
+    if (await check() === 'open') {
+      await this.api.pulls.update({ ...this.scope, pull_number: state.prNumber, state: 'closed' });
+      if (await check() !== 'closed') throw new Error('Spec PR closure was not confirmed');
+    }
+    await this.comment(state.prNumber, `superseded:${state.plan!.hash}`,
+      `Superseded by /sdlc revise on #${state.issueNumber}. Plan v${state.plan!.version + 1} requires new approval. Do not reopen this PR.`);
   }
 
   async copilotReview(state: Lifecycle, request: boolean): Promise<'complete' | 'waiting' | 'pending' | 'unavailable'> {
