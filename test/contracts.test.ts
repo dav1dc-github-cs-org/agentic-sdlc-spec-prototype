@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { assertReportFor, costSchema, lifecycleSchema, migrateLifecycle, parseBuildRequest, parseIntakeEvent, planPolicySchema, policySchema,
+import { assertReportFor, costSchema, lifecycleSchema, migrateLifecycle, parseBuildCommentEvent, parseBuildRequest, parseIntakeEvent, planPolicySchema, policySchema,
   reportSchema, requirementIdSchema, resolvePolicy, withinSpecBudget, workerReportSchema, type SpecProposal } from '../src/contracts.ts';
 import { assessChanges, describeCapabilities, mergeSnapshots, validateChanges } from '../src/changes.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
@@ -58,9 +58,10 @@ test('build intake parses form fields, not free text or notes, and never truncat
     assert.match(String(parse(form(invalid))), /Build refused: use 1 to 50/);
   }
   assert.match(String(parse(form('1, 2'), 1)), /Build refused: use 1 to 1/);
-  for (const name of ['', 'bad name', 'a/b', 'x'.repeat(41), '_No response_']) {
-    assert.match(String(parse(`### Release name\n${name}`)), /Build refused: .*release name/);
+  for (const name of ['', 'bad name', 'a/b', 'x'.repeat(41), '_No response_', '..', 'x.lock', '.hidden', 'trailing.']) {
+    assert.equal(parse(`### Release name\n${name}`), parse('### Release name\n'));
   }
+  assert.match(String(parse('### Release name\n')), /Build refused: the release name must be .*no `\.lock` suffix/);
   assert.match(String(parse('### Feature list\n12\n### Feature list\n13')), /only once/);
 });
 
@@ -421,6 +422,28 @@ test('intake is bound to an immutable human label-event snapshot', () => {
   assert.equal(parseIntakeEvent({ ...event, action: 'edited' }, policy.label), undefined);
   assert.equal(parseIntakeEvent({ ...event, label: { name: 'other' } }, policy.label), undefined);
   assert.equal(parseIntakeEvent({ ...event, sender: { login: 'app[bot]', type: 'Bot' } }, policy.label), undefined);
+});
+
+test('build comment intake needs a new, unedited human comment in the control repository', () => {
+  const user = { login: 'maintainer', type: 'User' };
+  const at = '2026-09-10T12:00:00Z';
+  const event = {
+    action: 'created', repository: { full_name: 'owner/control' }, sender: user,
+    issue: { number: 123, title: 'Build', body: 'Original request', state: 'open', user: { login: 'requester' } },
+    comment: { id: 17, body: '/sdlc build Release-1', user, created_at: at, updated_at: at },
+  };
+  assert.deepEqual(parseBuildCommentEvent(event, 'Owner/Control'), {
+    issueNumber: 123, open: true, title: 'Build', body: 'Original request', actor: 'maintainer',
+    commentId: 17, commentBody: '/sdlc build Release-1', createdAt: at, command: { kind: 'build', name: 'Release-1' },
+  });
+  for (const invalid of [
+    { ...event, action: 'edited' },
+    { ...event, repository: { full_name: 'owner/target' } },
+    { ...event, sender: { login: 'another-writer', type: 'User' } },
+    { ...event, issue: { ...event.issue, pull_request: {} } },
+    { ...event, comment: { ...event.comment, user: { ...user, type: 'Bot' } } },
+    { ...event, comment: { ...event.comment, updated_at: '2026-09-10T12:00:01Z' } },
+  ]) assert.equal(parseBuildCommentEvent(invalid, 'owner/control'), undefined);
 });
 
 test('publisher rejects traversal, protected configuration, and case collisions', () => {

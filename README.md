@@ -122,7 +122,7 @@ empty values default to `250`; accepted values are whole numbers from 1 to
 10,000. The limit is validated and captured once per agent workflow, so changing
 the variable affects subsequent runs without editing or recompiling workflows.
 
-Initial state is created only from that authorized human `labeled` event. The
+Label intake requires that authorized human `labeled` event. The
 controller binds the request to the event's title and body; scheduled and manual
 reconciliation cannot authorize an issue that was already labeled. If the label
 was applied while automation was disabled, remove it and have a writer reapply
@@ -171,12 +171,14 @@ Ordinary discussion does not grant approval. An approval binds to the stored
 plan hash, not an editable issue comment. Editing the original issue after
 planning stops execution until the request is replanned.
 
-The table below applies to delivery. The [command rules](src/commands.ts)
+Except for the build intake row, the table below applies to delivery. The [command rules](src/commands.ts)
 also generate the controls for registered spec changes and builds. A spec
 change does not support amendments or maintenance. A build has the same
 restrictions and requires a current repository writer for **every** command.
 Issue authorship does not grant build access. `/sdlc build [name]` cannot
-start or resume work on an existing record. Comment intake is not available.
+start or resume work on an existing record. In the spec-enabled control
+repository, a writer can post it on a new open issue without a build label.
+Registered targets still use label intake.
 See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 
 In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)
@@ -221,6 +223,7 @@ After it verifies the merge, the issue status says **Spec merged. Not yet built.
 
 | Command | Who | Effect |
 | --- | --- | --- |
+| `/sdlc build [name]` | Repository writer | Start a build on a new open issue in the spec-enabled control repository |
 | `/sdlc approve vN` | Requester or writer | Approve the current plan |
 | `/sdlc revise <feedback>` | Requester or writer | Replan; require approval |
 | `/sdlc amend <feedback>` | Requester or writer; writer for trusted-baseline changes or unresolved maintainer prerequisites | Propose a source-preserving amendment to an already approved plan |
@@ -400,8 +403,8 @@ Authoritative JSON state is stored on `sdlc-state`. Writes use the previous
 content SHA to reject conflicting updates. The controller is serialized;
 scheduled reconciliation recovers established lifecycles after events are
 coalesced by Actions concurrency or callbacks are missed. Initial intake still
-requires a live authorized label event, or for a registered target an
-authenticated receipt of one. Jobs are persisted before dispatch and accepted only from the
+requires an authorized label event, an authenticated target label receipt, or
+a fresh build command event in the spec-enabled control repository. Jobs are persisted before dispatch and accepted only from the
 configured App, trusted workflow revision, expected job, and exact source SHA.
 
 Spec changes and builds use [create-only locks](docs/architecture.md#spec-and-build-locks)

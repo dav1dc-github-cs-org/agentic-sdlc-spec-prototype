@@ -2,7 +2,7 @@ import { approvePlan, buildHash, digest, makePlan, parseCommand, type Phase } fr
 import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild, initialBuildWrite,
   manifestHash, SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
-import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
+import { assertReportFor, parseBuildRequest, reportSchema, type BuildCommentIntake, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
 import { acceptBudgetStop, changeAuthority, changeLimits, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges,
@@ -138,8 +138,42 @@ export class Controller {
     this.specMode = resolveSpecMode(policy, specRepository);
   }
 
-  async tick(number: number, intake?: Intake): Promise<void> {
+  async tick(number: number, intake?: Intake, buildComment?: BuildCommentIntake): Promise<void> {
     let record = await this.platform.load(number);
+    let issue: Issue | undefined;
+    if (buildComment) {
+      if (this.platform.target || buildComment.issueNumber !== number ||
+          !record && (!this.specMode || !buildComment.open)) return;
+      const { actor, commentId, commentBody, createdAt, command } = buildComment;
+      const live = (await this.platform.comments(number)).find(comment => comment.id === commentId);
+      if (!live?.human || live.actor.toLowerCase() !== actor.toLowerCase() ||
+          live.body !== commentBody || live.createdAt !== createdAt || !await this.platform.canWrite(actor)) return;
+      const key = `comment:${commentId}`;
+      if (!record?.state.processedEvents.includes(key)) {
+        if (!record) {
+          issue = await this.platform.issue(number);
+          if (!issue.open) return;
+        }
+        if (command.kind === 'invalid' || record) {
+          const reason = command.kind === 'invalid' ?
+            `${command.reason} Edited comments are not read, so post the corrected command in a new comment.` :
+            commandRefusal(record!.state, 'build', 'maintainer', this.policy);
+          await this.platform.comment(number, key, `Command rejected: ${reason}`);
+          if (record) {
+            record.state.processedEvents.push(key);
+            await this.platform.save(record);
+          }
+          return;
+        }
+        const baseline = await this.platform.baseline();
+        const state = createLifecycle(number, actor, this.requestText(buildComment.title, buildComment.body),
+          baseline.sha, baseline.branch, controlRevision(baseline), undefined,
+          { requestedBy: actor, grants: [], ...(command.name ? { name: command.name } : {}) });
+        state.intake = 'comment';
+        state.processedEvents.push(key);
+        record = { state };
+      }
+    }
     if (record?.state.kind === 'build' && !this.specMode) return;
     if (record?.needsMigration) await this.platform.save(record);
     // Returning here still finds the stored record, so a relabel or a new receipt cannot start a second lifecycle.
@@ -158,7 +192,7 @@ export class Controller {
       await this.syncLocks(record, state.phase === 'merged' ? 'merged' : 'none');
       return this.finalStatus(record);
     }
-    const issue = await this.platform.issue(number, record?.state.kind);
+    issue ??= await this.platform.issue(number, record?.state.kind);
     if (!record) {
       if (!intake || intake.issueNumber !== number || !issue.open) return;
       const decision = intakeDecision({ delivery: issue.labeled, build: this.policy.spec !== undefined && issue.buildLabeled === true },
@@ -209,7 +243,7 @@ export class Controller {
       }
     }
     if (state.kind === 'build' && (!record.version || provisionalBuild(state)) && !terminalPhases.includes(state.phase)) {
-      if (await acquireBuildLock(this.platform, record)) return;
+      if (!(state.intake === 'comment' && intakeCancelled) && await acquireBuildLock(this.platform, record)) return;
     } else if (state.locks && (!state.prNumber || state.phase === 'merged')) {
       await this.syncLocks(record, state.phase === 'merged' && state.prNumber ? 'merged' : publication);
     }

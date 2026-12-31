@@ -1,6 +1,6 @@
 import type { Octokit } from '@octokit/rest';
 import { Controller } from './controller.ts';
-import { parseIntakeEvent, type Intake, type Policy } from './contracts.ts';
+import { parseBuildCommentEvent, parseIntakeEvent, type BuildCommentIntake, type Intake, type Policy } from './contracts.ts';
 import { GitHub } from './github.ts';
 import { pollReceipts } from './receipts.ts';
 import { parseRunTitle, targetSpecEnabled, type Registry, type Target } from './targets.ts';
@@ -42,16 +42,19 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
   if (options.sha && (await self.controlRevision()).sha !== options.sha) {
     throw new Error('Controller revision is stale; the next reconciliation must run on the current default branch');
   }
-  const event = options.event as { issue?: { number?: number; pull_request?: unknown }; workflow_run?: { display_title?: string } };
+  const event = options.event as { issue?: { number?: number; pull_request?: unknown }; comment?: unknown;
+    repository?: { full_name?: unknown }; workflow_run?: { display_title?: string } };
   if (event.issue?.pull_request) return true;
+  const source = event.repository?.full_name;
+  if (event.comment && (typeof source !== 'string' || source.toLowerCase() !== repository.toLowerCase())) return true;
   const run = parseRunTitle(event.workflow_run?.display_title ?? '');
   const requested = options.target ? selection(options.target, 'target ID') : undefined;
   const targetId = requested ?? run?.targetId;
 
-  const tick = async (controller: Controller, number: number, target?: Target, intake?: Intake) => {
+  const tick = async (controller: Controller, number: number, target?: Target, intake?: Intake, buildComment?: BuildCommentIntake) => {
     const name = target ? `${target.repository}#${number}` : `issue #${number}`;
     try {
-      await controller.tick(number, intake);
+      await controller.tick(number, intake, buildComment);
       log(`Reconciled ${name}`);
       return true;
     } catch (failure) {
@@ -122,10 +125,12 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
 
   const controller = new Controller(self, policy, options.clock);
   const intake = parseIntakeEvent(event, policy, controller.specMode);
+  const buildComment = parseBuildCommentEvent(event, repository);
   const selected = options.issue || intake?.issueNumber || event.issue?.number || run?.issue;
   if (selected) {
     const number = selection(selected, 'issue number');
-    return tick(controller, number, undefined, intake?.issueNumber === number ? intake : undefined);
+    return tick(controller, number, undefined, intake?.issueNumber === number ? intake : undefined,
+      buildComment?.issueNumber === number ? buildComment : undefined);
   }
   let ok = await scan(self, controller);
   for (const target of options.registry.targets.filter(item => item.enabled)) ok = await reconcileTarget(target) && ok;

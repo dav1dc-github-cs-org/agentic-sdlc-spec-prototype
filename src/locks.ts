@@ -185,7 +185,16 @@ export async function acquireBuildLock(store: LockStore, record: RecordState): P
   }
   if (refusal) {
     await store.comment(state.issueNumber, 'build-busy', `Build refused: ${refusal}`);
-    if (record.version) await store.discardBuildIntent(record);
+    if (record.version) {
+      if (state.intake !== 'comment') await store.discardBuildIntent(record);
+      else {
+        // A competing lock cannot erase a comment intake that already committed.
+        state.phase = 'cancelled';
+        state.error = `Build refused: ${refusal}`;
+        await store.save(record);
+        await keepOnly(store, record, []);
+      }
+    }
   }
   return refusal;
 }

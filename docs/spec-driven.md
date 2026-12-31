@@ -152,8 +152,10 @@ write different files.
   selects `012` and `015`. Empty elements, ranges, and slugs are invalid.
   Omit the list to consider all features.
 - An optional release tag is `build/<name>`. The name after `build/` must
-  match `^[A-Za-z0-9._-]{1,40}$` and be valid in a Git ref. The same
-  character limit applies to `/sdlc build [name]`.
+  match `^[A-Za-z0-9._-]{1,40}$`. It must not contain `..`, start or end
+  with `.`, or end with `.lock`. The form field, `/sdlc build [name]` and
+  the tag step use this one rule, so intake refuses a name that cannot be
+  tagged, before the lock. A revision keeps the name of a comment build.
 
 ### Spec and plan sections
 
@@ -559,7 +561,9 @@ when `policy.spec` exists. A registered target is in spec mode when
 `policy.spec` exists and its registry entry has `spec: true`. A missing flag
 means `false`. Without `policy.spec`, the policy defines no build label, so a
 label of that name is an ordinary label and the intake label starts `delivery`.
-The `build` row starts the [freeze and approval process](#build).
+The `build` row starts the [freeze and approval process](#build). A writer can
+also post `/sdlc build [name]` on a new open issue in the spec-enabled control
+repository. This route needs no label. It uses the same lock and freeze.
 
 Register the kind at intake. A later policy change or a worker input cannot
 change it. Delivery keeps its original record format without `kind` or
@@ -580,7 +584,12 @@ Discovery lists open issues that have the intake label or, when `policy.spec`
 exists, the build label. This keeps lifecycles moving, but it cannot start one,
 because only a live event or an authenticated receipt shows who applied the
 label. After a missed label event, remove the label and apply it again.
-Comment intake is not available yet.
+Discovery does not scan comments for `/sdlc build`. After a missed comment
+event, the writer posts the command again in a new comment. In the
+spec-enabled control repository, a new build command is the comment route.
+Registered targets use the label route. Reconciliation can recover a missed
+authenticated label receipt, and the pinned target caller does not forward
+comments.
 
 ### Spec change
 
@@ -761,15 +770,19 @@ list. The controller reads the [form fields](#layout-and-names) from the
 label event or authenticated receipt, not from a later edit. An invalid
 field results in a refusal before lock acquisition. Notes do not set scope.
 
-The controller records `intake: label`, `kind: build`, the writer as
-`build.requestedBy`, and branch name `agentic/build-<N>-v1`. It acquires the
+The controller records `intake: label` or `intake: comment`, `kind: build`,
+the writer as `build.requestedBy`, and branch name `agentic/build-<N>-v1`.
+For comment intake, it also records the command comment as processed and saves
+the intake before it acquires the lock. It acquires the
 build lock before reading the spec. It checks the entire published tree
 even if `policy.preflight` is off. That switch controls only the code scan,
 coverage measurement and dependency preflight. Only a writer can approve,
 revise or cancel. A successful approval hands off to decomposition. The
 controller then runs the execution stages, as the paragraphs below describe.
 Build validation, convergence review, and manifest publication are
-implemented. Comment intake is planned.
+implemented. Comment intake is available in the spec-enabled control
+repository. A comment build stays active without a label; closing the issue
+cancels it.
 
 ```mermaid
 flowchart TD

@@ -208,10 +208,13 @@ test('concurrent label and comment build starts have one holder, independent of 
   const results = await Promise.all(requests.map(record => acquireBuildLock(store, record)));
   assert.equal(results.filter(result => !result).length, 1);
   const winner = requests[results.indexOf(undefined)]!;
+  const loser = requests.find(record => record !== winner)!;
   const holder = store.files.get(build)!.owner;
   assert.equal(holder.issueNumber, winner.state.issueNumber);
   assert.match(results.find(Boolean)!, new RegExp(`build #${holder.issueNumber} .${holder.intake}`));
-  assert.equal(store.records.size, 1003);
+  const refused = store.records.get(loser.state.issueNumber)?.state;
+  assert.equal(refused?.phase, loser.state.intake === 'comment' ? 'cancelled' : undefined);
+  if (refused) assert.deepEqual(refused.locks, { desired: [], acquired: [] });
   assert.equal(store.comments.size, 1);
   assert.match([...store.comments.values()][0]!, new RegExp(`build #${holder.issueNumber}`));
   winner.state.phase = 'cancelled';
