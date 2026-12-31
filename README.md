@@ -582,6 +582,8 @@ issue when the PR merges.
 ## References
 
 - [Spec-driven development](docs/spec-driven.md): design for separate spec changes and builds.
+- [Registered target spec pilot](docs/pilot-spec-driven.md): approval checklist,
+  chess fixtures, scenarios, and measurements.
 - [Experiment observations](docs/experiment-observations.md): measured learnings,
   risks, and unverified assumptions from the runs so far.
 
