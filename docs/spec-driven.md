@@ -1,0 +1,854 @@
+# Spec-driven development
+
+This is the design for the [Spec Kit variant](https://github.com/dav1dc-github-cs-org/agentic-sdlc-spec-prototype/issues/1),
+not an installation guide. A change request produces a spec PR. A separate
+BUILD produces a code PR from a fixed spec snapshot. Humans approve the plans
+and merge the PRs. A spec merge does not start a build.
+
+See the [decisions](#decision-record), [formats](#formats), [policy](#policy),
+[lifecycles](#lifecycles), and [authority](#authority). The
+[current architecture](architecture.md) describes delivery.
+
+## Vocabulary
+
+| Term | Meaning |
+| --- | --- |
+| Spec set | The human-owned constitution, the feature specifications and plans under `specs/`, and the derived files. One repository has one spec set. |
+| Spec snapshot | The set at one commit. `specSha` identifies the commit. `specHash` identifies the per-feature content. |
+| Spec mode | `policy.spec` exists and the repository is the control repository or a registered target with `spec: true`. |
+| Change lifecycle | `kind: spec_change`. A feature or fix request changes the spec set, not the application. |
+| Build lifecycle | `kind: build`. A writer requests a BUILD. It changes application code, tests, and documentation, not the spec. |
+| Delivery lifecycle | `kind` absent. The existing issue-to-code workflow applies. |
+| Delta | The differences between a proposed spec and its baseline, including requirement operations and feature changes. |
+| Build debt | Differences between the current spec and the last built state of each requirement and feature. |
+
+## Decision record
+
+All decisions are **confirmed**. D7 includes the revised retirement rule.
+The alternatives in the third column are not part of this release.
+
+| ID | Confirmed decision | Alternative | Consequence |
+| --- | --- | --- | --- |
+| D1 | **Confirmed:** maintain a living `spec.md`, retain `plan.md`, and record each change. | Keep a separate spec and `tasks.md` for each request. | The current contract is in one place. Plans and change records preserve the reasons for changes. Builds derive fresh tasks. |
+| D2 | **Confirmed:** a writer starts a Build issue by label first, or by `/sdlc build [name]` on a new open issue when supported. | Build automatically on each merge. | The writer chooses the release point. Targets use the label until authenticated comment receipts are available. |
+| D3 | **Confirmed:** keep a pinned copy of protected Spec Kit templates and prompts. Adapt them for agent roles. | Run the `specify` CLI in jobs. | Upstream updates need a reviewed PR. The controller keeps control of branches and IDs. |
+| D4 | **Confirmed:** run the pilot by label in a registered target. | Run it in the controller repository. | The pilot tests target isolation without making the controller build itself. |
+| D5 | **Confirmed:** build incrementally per requirement, with an optional feature list. Include retirements and feature rework. | Rebuild everything or compare only one snapshot hash. | A partial build leaves other work visible. No `full` rebuild in this release. |
+| D6 | **Confirmed:** allow one active build per repository or target and one active change per feature. Use create-only locks. | Scan all active issues or serialize all changes. | Unrelated changes can proceed together. Two builds cannot update one manifest concurrently. |
+| D7 | **Confirmed:** apply the whole-file test rule, explicit writer grants, and one ID per new test file. Check retirement at freeze. | Make every baseline test immutable or allow edits to any file with one changed ID. | A build can retire tests without silently changing unrelated tests. Refuse an impossible retirement before jobs start. |
+| D8 | **Confirmed:** use the creating issue number and allocate `REQ-<feature>-<NNN>` at approval. | Use a global counter or let agents choose IDs. | One new feature per issue. Allocation under the feature lock prevents collisions. Published IDs never return. |
+| D9 | **Confirmed:** commit `.sdlc/build-manifest.json` with pre-gate data only. | Add evidence after validation or keep build history only in state. | Git records what was built. The evidence still refers to the exact commit that passed. |
+| D10 | **Confirmed:** release tags are optional and off by default. Require explicit approval and policy enablement. | Tag every build. | Only verified merges can receive an approved tag. |
+| D11 | **Confirmed:** select `delivery`, `spec_change`, or `build` from registered state. Absence means delivery. | Replace the existing lifecycle. | Existing records keep their original behavior. |
+| D12 | **Confirmed:** `policy.spec` enables spec mode for the control repository. | Enable it unconditionally. | An absent field preserves delivery. |
+| D13 | **Confirmed:** the controller alone writes derived files in automation. Human changes use `spec:derive`, `CI / Spec`, and a base-aware tombstone check. | Accept agent-generated hashes or require a trusted chain of predecessors. | Direct human changes remain possible. A stale file or a reused ID fails the check. |
+| D14 | **Confirmed:** validate before approval. Block later findings on approved text and require `/sdlc revise`, including on an open spec PR. | Repair bound text automatically or amend the plan. | A new approval is necessary. Revision supersedes the previous spec PR. Neither new kind supports amendments. |
+| D15 | **Confirmed:** the controller computes all hashes and renders approved requirement blocks. | Ask an agent to supply hashes or reproduce the blocks. | The writer supplies prose and `plan.md`. The controller can compare the blocks byte for byte. |
+| D16 | **Confirmed:** a human approves the request type and, for a fix, its classification. | Let the model decide. | The approval binds the classification. A fix needs a regression scenario. |
+| D17 | **Confirmed:** a registered target also needs `spec: true` in `targets.json`. Default: `false`. | Apply the shared policy to all targets at once. | One target can opt in without changing intake for other targets. |
+
+## Spec Kit mapping
+
+The layout is compatible with [GitHub Spec Kit](https://github.com/github/spec-kit).
+The controller does not run the `specify` CLI or the upstream branch and
+numbering scripts. It uses the protected templates and prompts as references.
+`.specify/spec-kit.lock.json` records the release, source commit, upstream
+and adapted SHA-256 hashes, and adaptation notes. Retain the license and
+the upgrade procedure in `.specify/NOTICE.md` with the snapshot.
+
+| Spec Kit command or artifact | Controller equivalent |
+| --- | --- |
+| `/speckit.constitution` | Humans own `.specify/memory/constitution.md`. Agents read it. The analyze review checks compliance. |
+| `/speckit.specify` | `research` proposes requirements. The controller renders them. `code` supplies the rest of `spec.md`. |
+| `/speckit.clarify` | The plan lists open questions. A human uses `/sdlc revise` to answer them. |
+| `/speckit.plan` | The feature's `plan.md` records the technology and architecture decision. |
+| `/speckit.tasks` | Build `decompose` derives tasks. State, sub-issues, and the build PR show them. |
+| `/speckit.analyze` | Independent read-only spec `review`, with a deterministic spec check. |
+| `/speckit.checklist` | The analyze review checks testability and the Given, When, Then scenarios. |
+| `/speckit.implement` | Build `code` implements the approved tasks. |
+| `/speckit.converge` | Build `review` checks consistency. A deterministic traceability gate checks test links. Gaps start bounded repair. |
+| Bug-fix extension | A fix needs a classification and a new or changed regression scenario. |
+
+Upstream `/speckit.analyze` and `/speckit.converge` also read `tasks.md`.
+Here the analyze review covers the spec and plan only, against the constitution.
+Build `decompose` and build review check consistency between spec, tasks,
+and code. The [living spec](https://github.github.io/spec-kit/how-to/persisting-specs.html)
+can lose rationale during rewriting. Keep the plan and change records for that reason.
+
+## Formats
+
+The examples describe one repository. Issue 12 created the feature. Issue 42
+changed the behavior for blank notes. Issue 50 requests the build. The paths,
+headings, field names, and hash inputs below are the common interface for the
+validator, templates, and contracts.
+
+### Layout and names
+
+```text
+.specify/
+  memory/constitution.md
+  templates/
+  prompts/
+  spec-kit.lock.json
+specs/
+  <NNN>-<slug>/
+    spec.md
+    plan.md
+    requirements.json
+    research.md
+    data-model.md
+    quickstart.md
+    contracts/
+  changes/issue-<N>.md
+.sdlc/
+  build-manifest.json
+```
+
+Within a feature, `spec.md`, `plan.md`, and the derived `requirements.json`
+are required. Only `research.md`, `data-model.md`, `quickstart.md`, and
+`contracts/**` are optional. Only `.md`, `.json`, `.yaml`, and `.yml` text
+files are permitted under `contracts/`. No other files, executable modes,
+or symbolic links are permitted. Use regular UTF-8 text files (mode `100644`).
+There is no `tasks.md` and no global index. Changes to different features
+write different files.
+
+- Use the creating issue number as the feature number. Use decimal digits
+  with leading zeros to a minimum width of three. Never truncate: `12` becomes
+  `012`, and `1234` stays `1234`. Use a lowercase, hyphen-separated slug,
+  for example `012-read-note`. One issue can create at most one new feature.
+  Reject a prefix that already exists, even with a different slug.
+  [Spec Kit feature creation](https://github.com/github/spec-kit/blob/v1.5.1/scripts/python/create_new_feature.py)
+  accepts numeric prefixes of at least three digits. Gaps are valid.
+- `REQ-<feature>-<NNN>` uses the exact feature prefix and a positive,
+  three-digit number within that feature, starting at `001`. For example,
+  `REQ-012-001` belongs to `012-read-note`. Never wrap or reuse a published
+  number. `NEW-<n>` is a proposal placeholder, not a published ID.
+- An optional partial-build list has 1 to 50 positive decimal feature numbers
+  separated by commas. Trim spaces around each number. For example, `12, 15`
+  selects `012` and `015`. Empty elements, ranges, and slugs are invalid.
+  Omit the list to consider all features.
+- An optional release tag is `build/<name>`. The entire name must match
+  `^[A-Za-z0-9._-]{1,40}$`. The same name rule applies to `/sdlc build [name]`.
+
+### Spec and plan sections
+
+Use the following headings in order, with the exact case, level, and spacing
+shown. Start headings in column one. Replace angle brackets and their contents.
+Do not include template instructions such as `*(mandatory)*` in the headings.
+Each required section occurs once, except that user stories can repeat.
+
+| `spec.md` heading | Presence |
+| --- | --- |
+| `# Feature Specification: <title>` | Required |
+| `## User Scenarios & Testing` | Required |
+| `### User Story <n> - <title> (Priority: P<n>)` | One or more; story number and priority are independent positive integers |
+| `### Edge Cases` | Required |
+| `## Requirements` | Required |
+| `### Functional Requirements` | Required; contains the requirement blocks |
+| `### Key Entities` | Optional |
+| `## Success Criteria` | Required |
+| `### Measurable Outcomes` | Required |
+| `## Assumptions` | Optional |
+
+| `plan.md` heading | Presence |
+| --- | --- |
+| `# Implementation Plan: <title>` | Required |
+| `## Summary` | Required |
+| `## Technical Context` | Required |
+| `## Constitution Check` | Required |
+| `## Project Structure` | Required |
+| `## Complexity Tracking` | Optional |
+
+The [upstream spec template](https://github.com/github/spec-kit/blob/v1.5.1/templates/spec-template.md)
+puts acceptance scenarios under user stories. It does not link them to
+individual requirements. This adaptation replaces each functional requirement
+bullet with a level-four heading and puts the scenarios under that heading.
+The [plan template](https://github.com/github/spec-kit/blob/v1.5.1/templates/plan-template.md)
+keeps the technical decisions separate from the behavior. Each requirement ID
+in `plan.md` must exist in that feature's `spec.md`.
+
+### Requirement block
+
+Under `### Functional Requirements`, use this form. There is no indentation.
+Each separator in the scenario is literal, including the comma and space.
+
+```text
+#### REQ-<feature>-<NNN>
+
+<requirement text>
+
+- Given <given>, When <when>, Then <then>
+```
+
+The ID is the entire heading text. The requirement is one nonempty paragraph.
+Join wrapped text lines with a space. The controller renders the paragraph on
+one line. Each scenario is a separate, unwrapped list item. Split at the first
+`, When ` and the following `, Then `. All three fields must be nonempty.
+Keep one or more scenarios in source order. Each belongs only to the current
+requirement. A block ends before the next heading of level four or higher
+(levels 1 to 4), or at end of file. Include trailing blank lines in the block.
+
+Reject duplicate IDs, IDs from another feature, retired IDs, missing text,
+missing or malformed scenarios, and scenarios outside a block. A scenario
+under a user story alone is invalid. Reject NUL, bidirectional controls, and
+zero-width characters. Report clarification markers during parsing. No
+`[NEEDS CLARIFICATION]` marker may remain at approval or publication.
+
+**`specs/012-read-note/spec.md`**
+
+```markdown
+# Feature Specification: Read a note
+
+## User Scenarios & Testing
+
+### User Story 1 - Read a saved note (Priority: P1)
+
+I want to read a note after I save it.
+
+### Edge Cases
+
+A note can be empty.
+
+## Requirements
+
+### Functional Requirements
+
+#### REQ-012-001
+
+The reader must show the saved note.
+
+- Given a saved note, When I open it, Then the reader shows its text
+- Given a blank note, When I open it, Then the reader shows an empty page
+
+## Success Criteria
+
+### Measurable Outcomes
+
+The reader shows the exact saved text for all ten sample notes.
+```
+
+**`specs/012-read-note/plan.md`**
+
+```markdown
+# Implementation Plan: Read a note
+
+## Summary
+
+Render the saved text for REQ-012-001.
+
+## Technical Context
+
+Use the existing TypeScript reader.
+
+## Constitution Check
+
+Keep the test and coverage gates.
+
+## Project Structure
+
+Use src/reader.ts and test/reader.test.ts.
+```
+
+### Canonical bytes and hashes
+
+The controller uses SHA-256 over UTF-8 bytes without a byte order mark.
+Encode each digest as 64 lowercase hexadecimal digits. Use these two forms:
+
+1. **Document text:** normalize Unicode to NFC. Convert CRLF and lone CR to
+   LF. Remove trailing spaces and tabs from each line. Remove trailing empty
+   lines and finish with one LF. Keep internal blank lines and indentation.
+2. **Canonical JSON:** sort object keys recursively in ascending ordinal
+   order, not locale or numeric order. Keep array order. Use compact JSON
+   with `JSON.stringify` string escaping, no extra spaces, and no final LF.
+   Sort keys even when they look like numbers. For stored JSON files, use
+   the same key order, two-space indentation, and one final LF instead.
+
+| Value | Exact hash input |
+| --- | --- |
+| `contentHash` | Canonical JSON of `{"scenarios":[{"given":"...","then":"...","when":"..."}],"text":"..."}`. In each field, normalize to NFC, trim, and replace each run of whitespace with one ASCII space. Exclude the ID and Markdown delimiters. Preserve scenario order. |
+| `bodyHash` | Remove all requirement blocks from `spec.md`, from each `#### REQ-` heading through its trailing blank lines. Keep `### Functional Requirements` and the blank line before the first block. Hash the remaining document text. |
+| Feature `planHash` | Document text of the complete `plan.md`. This is not the approved lifecycle plan hash. |
+| `specHash` | Canonical JSON of the map from each padded feature number to its complete `requirements.json` object. Include active and retired hashes, `bodyHash`, and `planHash`. Compute on demand. Bind the constitution and manifest separately. |
+
+For the example above, the exact `contentHash` input is this single line,
+without the code fence or newline:
+
+```json
+{"scenarios":[{"given":"a saved note","then":"the reader shows its text","when":"I open it"},{"given":"a blank note","then":"the reader shows an empty page","when":"I open it"}],"text":"The reader must show the saved note."}
+```
+
+### Derived requirements
+
+**`specs/012-read-note/requirements.json`**
+
+```json
+{
+  "active": {
+    "REQ-012-001": "4263ed6e3f5dc90d1ec7dd163d01ac31984b36dc768f54f484afd5c1b7897644"
+  },
+  "bodyHash": "127e8d815088abdf6fd729c74d506e58f0a228ec27ff6463b89d587fcc08eb56",
+  "planHash": "7fbcf6ac84bad08e97b2e7df2fbad374fe69a7151731a1759569607b0f9f2a01",
+  "retired": {
+    "REQ-012-002": "c84cbfaec7d717995ef810d0723265ccddbd7704fc5a60e28749ec0cb2d27c53"
+  }
+}
+```
+
+These four keys are required. `active` and `retired` are disjoint ID-to-hash
+maps. Use `{}` for an empty map. A tombstone retains the last active hash
+without the text. Here the retired text was `The reader must show a placeholder.`
+with one scenario: `- Given a blank note, When I open it, Then the reader shows a placeholder`.
+For this single feature the snapshot hash is
+`95761c90f1464345bbdc7cdad2b8dcf7caadee0ba25283f8363b85d1c3f4a847`.
+
+Compare the active maps to find additions, modifications, and retirements.
+Retain every base tombstone. Move each removed active ID to `retired`. Reject
+a missing tombstone or a return to active status. Compare `bodyHash` and
+`planHash` separately to detect feature rework. A change to a scenario alone
+changes `contentHash`, not `bodyHash`. A story edit does the opposite.
+
+### Change record
+
+Use `specs/changes/issue-<N>.md`, with the unpadded change issue number.
+One issue is unique in its repository or target. No counter is necessary.
+Use YAML front matter with the issue URL, `changeType` (`feature` or `fix`),
+the approved plan hash, the approver login, and, for a fix only, the `fix`
+classification (`spec_gap`, `spec_defect`, or `implementation_defect`).
+Follow it with the approved rationale and a delta table in ID order.
+Use `add`, `modify`, or `retire`. Use `-` for the absent side of a change.
+The two plan approval hashes and the commit ID in these examples are sample
+external inputs, not digests of the feature files.
+
+**`specs/changes/issue-42.md`**
+
+```markdown
+---
+issue: "https://github.com/example/notes/issues/42"
+changeType: fix
+planHash: "b45e16ed585847dbad27eaee3f77d9ab94a39c4dafc3c23f006e64c87ca33709"
+approver: reviewer
+fix: spec_defect
+---
+
+# Change 42: Read blank notes
+
+## Rationale
+
+Show an empty page for a blank note. Remove the conflicting placeholder rule.
+
+## Delta
+
+| ID | Operation | Base hash | Content hash |
+| --- | --- | --- | --- |
+| REQ-012-001 | modify | b884c4a3a96d4789ee1916eb4d70a7f3e54bac905cbf1d67fac413b00cc13cb7 | 4263ed6e3f5dc90d1ec7dd163d01ac31984b36dc768f54f484afd5c1b7897644 |
+| REQ-012-002 | retire | c84cbfaec7d717995ef810d0723265ccddbd7704fc5a60e28749ec0cb2d27c53 | - |
+```
+
+### Locks and allocation
+
+On `sdlc-state` use `locks/feature/<feature>.json` and `locks/build.json`.
+Prefix both with `targets/<id>/` for a registered target. Each file holds
+one owner. Use the registered lifecycle kind, issue number, and intake
+identity. There is one lifecycle per issue in this namespace. Do not include
+the plan version, plan hash, or a mutable branch name.
+
+**`locks/feature/012.json`**
+
+```json
+{
+  "owner": {
+    "intake": "label",
+    "issueNumber": 42,
+    "kind": "spec_change"
+  }
+}
+```
+
+**`locks/build.json`**
+
+```json
+{
+  "owner": {
+    "intake": "comment",
+    "issueNumber": 50,
+    "kind": "build"
+  }
+}
+```
+
+Create only, with no file `sha` in the Contents API request. If the file
+exists, read and compare the owner. The same owner succeeds on replay.
+Another owner means busy. Never overwrite an existing lock.
+
+**`spec.allocation` in lifecycle state** for a subsequent change to `012`:
+
+```json
+{
+  "NEW-1": "REQ-012-003",
+  "NEW-2": "REQ-012-004"
+}
+```
+
+This is a map from proposal placeholders to final IDs. Use `{}` if there
+are no additions. Allocate in proposal order, starting above the highest
+active or retired number for each feature. The tombstone for `002` prevents
+its reuse. The controller saves the mapping with the approval, not in the
+feature directory.
+
+### Build manifest
+
+**`.sdlc/build-manifest.json`** for a build after issue 42, when both
+requirements had previously been built and the feature plan and body did
+not change:
+
+```json
+{
+  "built": {
+    "REQ-012-001": "4263ed6e3f5dc90d1ec7dd163d01ac31984b36dc768f54f484afd5c1b7897644"
+  },
+  "features": {
+    "012": {
+      "bodyHash": "127e8d815088abdf6fd729c74d506e58f0a228ec27ff6463b89d587fcc08eb56",
+      "planHash": "7fbcf6ac84bad08e97b2e7df2fbad374fe69a7151731a1759569607b0f9f2a01"
+    }
+  },
+  "name": "notes-1",
+  "planHash": "d65386410eb2296c297a0e252321f1aa615e24a3cc9035ee4c10dececa9d40df",
+  "scope": {
+    "added": [],
+    "modified": [
+      "REQ-012-001"
+    ],
+    "retired": [
+      "REQ-012-002"
+    ],
+    "rework": []
+  },
+  "specHash": "95761c90f1464345bbdc7cdad2b8dcf7caadee0ba25283f8363b85d1c3f4a847",
+  "specSha": "0123456789abcdef0123456789abcdef01234567",
+  "toolVersions": {
+    "node": "24.8.0",
+    "typescript": "7.0.2"
+  },
+  "trace": {
+    "REQ-012-001": [
+      "test/reader.test.ts"
+    ]
+  }
+}
+```
+
+`specSha` and `specHash` identify the requested snapshot. The top-level
+`planHash` identifies the approved build plan. Omit `name` for an unnamed
+build. `scope` lists requirement IDs by operation and feature prefixes for
+`rework`. Use sorted, unique lists. `built` maps IDs to last built content
+hashes. Remove retired entries in scope. Update `features` only for features
+in scope. Carry other build results forward. `toolVersions` maps tool names
+to version strings. `trace` maps IDs to sorted, unique annotated test paths
+in the candidate tree. It is static, not a test result. Only include data
+available before the gates run. Never include a timestamp or evidence digest.
+
+### Test annotations
+
+Put `@req REQ-<feature>-<NNN>` in a comment directly before a leaf `test`
+or `it` block. Repeat the ID in the test name. Do not insert a blank line
+or another statement between the comment and the test.
+
+```ts
+// @req REQ-012-001
+test('REQ-012-001 shows an empty page for a blank note', () => {
+  assert.equal(readNote(''), '');
+});
+```
+
+A `describe` annotation does not cover its children. A new test file names
+exactly one requirement ID, even if it contains several tests. A mixed
+file has an unannotated leaf or includes an ID outside the modified and
+retired sets. An orphan file has no linked requirement. Both stay immutable
+unless the writer grants the file in the approved build plan.
+
+## Policy
+
+`policy.spec` is an optional object. Its absence does not create a default
+object. The table gives the defaults within the object. `build` is a nested
+object with the defaults shown for `build.*`. Path lists are nonempty arrays
+of nonempty strings. Limits are positive integers.
+
+| Field in `policy.spec` | Type | Default |
+| --- | --- | --- |
+| `specPaths` | String array | `["specs/**"]` |
+| `derivedPaths` | String array | `["specs/*/requirements.json", "specs/changes/**", ".sdlc/build-manifest.json"]` |
+| `constitutionPaths` | String array | `[".specify/**"]` |
+| `maxFeatures` | Integer | `50` |
+| `maxRequirements` | Integer | `400` |
+| `maxSpecBytes` | Integer | `400000` |
+| `maxRequirementChars` | Integer | `2000` |
+| `maxProposalChars` | Integer | `48000` |
+| `build.label` | String | `"agentic-SDLC-build"` |
+| `build.maxScopeRequirements` | Integer | `100` |
+| `build.maxTasks` | Integer | `12` |
+| `build.maxJobs` | Integer | `80` |
+| `build.maxFiles` | Integer | `60` |
+| `build.maxChangeBytes` | Integer | `1000000` |
+| `build.tag` | Boolean | `false` |
+| `build.statusIssue` | Optional positive integer or `null` | `null` |
+
+Keep `policy.label` equal to `agentic-SDLC`. Reject an equal `build.label`.
+Build limits must fit the global schema maxima. Do not replace the delivery
+limits. Each target has a separate optional Boolean `spec`, default `false`.
+
+`maxSpecBytes` counts all UTF-8 content bytes under `specs/**`.
+`maxRequirements` counts active requirements across the set.
+`maxRequirementChars` limits one requirement paragraph. `maxProposalChars`
+limits the proposal, not an individual file.
+
+Keep the 16000-character serialized `planPolicy` permission limit separate
+from `maxProposalChars` for `specProposal`. A build uses only `{ id, hash }`
+references in `planPolicy.requirements`. Read the text at `specSha`. The
+controller sets those references. Do not accept an agent's replacement list.
+Keep IDs and hashes in state, not file contents, except for the bounded
+proposal. Keep the 1000000-byte state limit. Use optional version-2 records
+and [drain old runs before deployment](operations.md#state-upgrades).
+
+## Lifecycles
+
+Use the same intake rules for local events, discovery, and authenticated
+target receipts. Only a human writer can start a lifecycle by label.
+For an open issue without state, use this table:
+
+| Label | Spec mode off | Spec mode on |
+| --- | --- | --- |
+| `agentic-SDLC` alone | `delivery` | `spec_change` |
+| Configured build label alone | Ignore | `build` |
+| Both | Refuse once, no state | Refuse once, no state |
+
+Register the kind at intake. A later policy change or a worker input cannot
+change it. An absent `intake` means `label`. Closing the issue cancels either
+intake route. Removing the matching label cancels only a label-started run.
+Discovery can recover a missed label event. It cannot recover a missed build
+comment. Post `/sdlc build` again if the first comment did not start a build.
+
+### Spec change
+
+```mermaid
+flowchart TD
+  Start["Feature or fix issue: agentic-SDLC"] --> Base{"Valid spec baseline?"}
+  Base -->|No| Invalid["Blocked: human repairs the default branch"]
+  Base -->|Yes| Propose["Research proposes requirements and plan"]
+  Propose --> Preview["Controller computes hashes and renders a preview"]
+  Preview --> Valid{"Proposal valid?"}
+  Valid -->|One repair| Propose
+  Valid -->|Repair exhausted| Stop["Blocked: use /sdlc revise"]
+  Valid -->|Yes| Approval{"Requester or writer reviews the exact plan"}
+  Approval -->|Revise| Propose
+  Approval -->|Approve vN| Lock["Take feature locks and check base hashes"]
+  Lock -->|Busy or stale| Reject["Release new locks and reject approval"]
+  Lock -->|Current| Allocate["Allocate IDs and save approval"]
+  Allocate --> Write["Write prose and plan.md with controller-rendered blocks"]
+  Write --> Check["Check blocks and delta; commit derived files with changes"]
+  Check --> Gates["Secret scan and deterministic spec check"]
+  Gates --> Review["Independent analyze review"]
+  Check -->|Rejected| Repair{"Repair permitted?"}
+  Gates -->|Failure| Repair
+  Review -->|Prose or plan finding| Repair
+  Review -->|Approved text finding| Stop
+  Repair -->|Yes, within budget| Write
+  Repair -->|No| Stop
+  Review -->|Pass| Publish["Controller publishes the spec PR"]
+  Publish -->|Revise while open| Revise["Close superseded PR and retain locks"]
+  Revise --> Propose
+  Publish -->|Human review and merge| Merge["Verify merge and release locks; not yet built"]
+```
+
+**Proposal.** `research` supplies the feature, `op` (`add`, `modify`, or
+`retire`), ID or placeholder, text, and ordered scenarios. Reject agent-supplied
+hashes. The controller reads `baseHash` from `requirements.json`, computes
+`contentHash`, and validates a preview before it posts the plan. Check
+structure, characters, unresolved markers, sizes, the new feature rule, and
+the fix rule. Return bounded diagnostics for one repair. Never offer an
+invalid proposal for approval.
+
+**Fix rule.** Show `changeType` (`feature` or `fix`) in the plan. For a fix,
+show the symptom, affected IDs, and classification: missing behavior
+(`spec_gap`), incorrect specification (`spec_defect`), or failure to implement
+the specification (`implementation_defect`). Even an implementation defect
+must add or change a scenario. Reject an empty fix. The next build must
+implement the changed behavior and test it.
+
+**Approval.** The plan hash covers the proposal, request type, and fix
+classification. Under the locks, compare every base hash. On mismatch,
+reject with "the spec changed since the plan; use /sdlc revise". Resolve
+placeholders, including references in text, before hashing the final blocks.
+Reject duplicate or unmapped placeholders. Keep the approved proposal
+unchanged. Save approval and allocation together. Show the mapping in the
+confirmation. Bind execution to the mapping hash, feature, snapshot, and kind.
+Resolve grants and tasks with that mapping.
+
+**Write and review.** Synthesize one `update-specs` task for all delta IDs.
+Use `createTaskIssues: false`. The controller renders the approved blocks
+and verifies each byte. Reject a different operation, ID set, or content hash.
+The human reviews the new prose and design in the PR. Derive the files from
+the approved baseline and cumulative candidate tree, not only the last edit.
+`applyChanges` includes them in the same commit, replay digest, and expected
+tree. A retry must reproduce that tree. Check the complete diff before using
+the reduced gates and before publication.
+
+Analyze checks ambiguity, testability, conflicting features, and instructions
+addressed to agents. Findings on `prose` or `plan` can use bounded repair.
+Findings on `bound_text` require revision. `/sdlc address rN` cannot change
+bound text. `/sdlc revise` drops the allocation, not the locks. In `pr_open`
+it closes and marks the old spec PR as superseded. The new plan needs approval
+on the next version of `agentic/spec-<N>-v<K>`.
+
+Before publication, changes on the default branch in the same feature require
+revision. For changes in other features, integrate with a three-way merge
+and repeat **all** selected gates on the new head. A change to `.specify/**`
+requires a new plan. After a verified merge, report "Spec merged. Not yet built."
+
+### Build
+
+```mermaid
+flowchart TD
+  Start["Writer starts a build by label or /sdlc build"] --> Lock{"Build lock available?"}
+  Lock -->|No| Busy["Refuse and identify the owner"]
+  Lock -->|Yes| Freeze["Freeze spec, manifest, constitutions and base"]
+  Freeze -->|Invalid baseline| Invalid["Blocked: human repairs the default branch"]
+  Freeze --> Scope["Compute scope and check test conflicts"]
+  Scope -->|Empty, too large or impossible retirement| Refuse["Refuse before build jobs and explain why"]
+  Scope --> Preflight["Baseline code scan and coverage"]
+  Preflight --> Plan["Propose build plan, dependency pins and test grants"]
+  Plan --> Approve{"Writer approves the exact plan and grants?"}
+  Approve -->|Revise| Freeze
+  Approve -->|Approve vN| Frozen{"Frozen inputs unchanged?"}
+  Frozen -->|No| Stale["Blocked: use /sdlc revise to freeze again"]
+  Frozen -->|Yes| Tasks["Decompose with exact scope coverage"]
+  Tasks --> Code["Implement code and tests; specs are read-only"]
+  Code -->|Spec defect| Defect["Block and propose a spec change issue"]
+  Code --> Commit["Commit changes with the current manifest"]
+  Commit --> Gates["Scan, security, tests, coverage and traceability"]
+  Gates -->|Pass| Docs["Update documentation"]
+  Docs -->|New changes| Commit
+  Docs -->|No changes| Review["Review and check convergence"]
+  Gates -->|Failure| Repair{"Repair within budget?"}
+  Review -->|Gaps| Repair
+  Repair -->|Yes| Code
+  Repair -->|No| Block["Blocked for human action"]
+  Review -->|Pass| Publish["Recheck frozen inputs and publish the build PR"]
+  Publish -->|Human review and merge| Record["Verify merge and manifest; record the build"]
+```
+
+**Freeze.** At intake, bind `baseSha`, `specSha` (the default branch head),
+`specHash`, `manifestHash`, and the constitution hashes. Validate the entire
+spec set. Validate any manifest and require its `specSha` to be an ancestor
+of `baseSha`. Before moving the base at approval, on acceptance of each
+result, at integration, and before publication, call `assertFrozen` against
+the proposed baseline. Recompute the spec, manifest, and constitution hashes.
+A code-only change can move the base. A different frozen input blocks the
+build: "the spec changed since the freeze; use /sdlc revise".
+
+**Scope.** With no manifest, select every active requirement. Otherwise,
+compare each current content hash with `built[ID]`. A missing entry means
+added. A different hash means modified. A built ID now retired needs
+retirement. A different feature `planHash` or `bodyHash` requires rework.
+Include all active requirements of each reworked feature in traceability.
+Apply the feature list to this scope. Refuse an empty scope. Never truncate.
+If the scope or plan exceeds its limit, say "restrict the scope by feature".
+If one feature is too large, say "split the feature". Enforce task, job,
+file, and byte limits at decomposition and during execution.
+
+**Baseline tests.** Parse the base tree at freeze. Automatic edit permission
+requires an annotation on **every** leaf and all IDs in the modified or
+retired sets. To permit edits to a mixed, orphan, or rework-only file, a writer
+must grant it in `mutableTests`, bound by the build plan hash. Each grant must name an existing
+baseline test file. List conflicts in the plan. Require a grant or a separate
+file split before approval. Refuse a retirement that no grant can satisfy
+before any build job runs. Allow deletion only if all requirements of the
+file are retired.
+
+**Traceability.** Treat dynamic test names, loops, test-producing helpers,
+imported tests, unsupported constructs, and duplicate qualified names as
+incomplete annotation coverage. Match each leaf by path and qualified name
+(enclosing `describe` names plus the test name) to exactly one passing TAP
+result. Reject missing or ambiguous results, skipped or `todo` tests,
+unattached annotations, unknown IDs, and new unannotated tests. Check against
+the effective post-build set, including unchanged work outside a partial
+build. Each active in-scope ID needs a passing test. No retired ID in that
+build may retain an annotated test anywhere in the head tree.
+
+The gate proves a link, not that the test checks the right behavior. The test
+process can write the report. Human review of tests remains necessary.
+Review must supply a complete trace to existing paths. The controller checks
+paths and scope. The convergence verdict is advisory. Gaps use the existing
+`maxRepairs` bound. Traceability supplements coverage. It never replaces it.
+
+**Publication.** Regenerate the manifest in `applyChanges` for each accepted
+change set, including repairs. Include its bytes in the replay digest and
+expected tree. A rework-only build can require a manifest-only commit even
+when the agent proposes no changes. Run the gates on that commit. Publish
+`agentic/build-<N>-v<K>` with the snapshot link, scope, trace summary, change
+records, evidence, and cost. Record `Built from spec <specSha>` only after
+verification. Close the task issues and reconcile pending effects.
+
+**Debt and tags.** Scheduled reconciliation computes debt from the default
+branch with the same per-requirement and per-feature comparisons. After a
+partial build the global hash can match while other work remains. Update
+one comment on `policy.spec.build.statusIssue` if configured. Otherwise
+post nothing. Never start a build. For an explicitly approved, enabled
+release tag, save the intent first. Create an annotated tag at the verified
+merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
+
+### Pipeline profiles
+
+| Step | `delivery` | `spec_change` | `build` |
+| --- | --- | --- | --- |
+| Preflight | Code scan and coverage | Deterministic spec baseline check | Snapshot, test conflicts, code scan and coverage |
+| `research` | Delivery plan | Requirements and plan | Approach, dependencies and grants |
+| Approval | Requester or writer | Requester or writer | Writer |
+| `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage |
+| `code` | Implementation | Prose and `plan.md` | Code and tests |
+| `scan` | CodeQL, audit and secrets | Secrets only | Same as delivery |
+| `security` | Agent | Not selected | Agent |
+| `test` | Agent | Not selected | Agent |
+| `validate` | Tests and coverage | Deterministic spec check | Tests, coverage and traceability |
+| `document` | Agent | Not selected | Agent |
+| `review` | Review | Analyze | Review and convergence |
+| Publication | Feature PR | Spec PR | Build PR |
+
+Use the existing stages. Each selected gate requires an authenticated
+success for the registered job, kind, approved plan, trusted workflow
+revision, source commit, and applicable snapshot. A skipped, missing, stale,
+or wrong-kind result does not pass. A new head or snapshot invalidates prior
+evidence. Keep gate evidence in the PR, the `SDLC / Complete` check, and state.
+
+## Authority
+
+### Path matrix
+
+Entries name the stages that can propose changes, not publication rights.
+Only the controller publishes accepted changes. The delivery column records
+the original verdicts before the new `.specify` protection.
+
+| Path | `delivery` agents | `spec_change` agents | `build` agents | Controller-derived writes |
+| --- | --- | --- | --- | --- |
+| Unprotected application and vendor paths | `code` | No | `code` | No |
+| New tests | `code`, `test` | No | `code`, `test`, one ID per file | No |
+| Baseline tests | Immutable | No | Only D7 files and writer grants | No |
+| `docs/**`, `README.md` | `code`, `document` | No | `code`, `document` | No |
+| `specs/<feature>/**` except derived files | `code` if unprotected | `code`, approved features and closed list only | No | No |
+| `specs/*/requirements.json`, `specs/changes/**` | `code` if unprotected | No | No | Spec changes only |
+| `.sdlc/build-manifest.json` | Protected | No | No | Build PR only |
+| `.specify/**` | Not protected in the original policy | No | No | No, human only |
+| `.github/**`, policy and controller source | No | No | No | No, human only |
+
+Protect `.specify` by case-insensitive prefix, including nested dot paths.
+The control repository treats movement there as trusted-path movement.
+`specs/**` and exactly the derived `.sdlc/build-manifest.json` are not trusted
+workflow changes. Other `.sdlc/**` paths remain trusted. Validate the manifest
+separately at freeze. For a target, check its own constitution as well as
+the control repository's `.specify` revision used by the job.
+
+### Command and authority matrix
+
+Use one table for authorization and the status comment's controls. Check
+kind, role, and phase before any effect. Reject a missing entry. "Writer"
+means a repository writer. Each command needs a new, unedited human comment.
+
+| Command | `delivery` | `spec_change` | `build` |
+| --- | --- | --- | --- |
+| `/sdlc approve vN` | Requester or writer | Requester or writer | Writer |
+| `/sdlc revise <feedback>` | Requester or writer | Requester or writer, also in `pr_open` | Writer |
+| `/sdlc amend <feedback>` | Requester or writer, writer for trusted baseline or maintainer prerequisites | Use `revise` | Use `revise` |
+| `/sdlc approve-amendment vN`, `/sdlc reject-amendment vN` | Requester or writer, writer when required | Unsupported | Unsupported |
+| `/sdlc pause`, `/sdlc cancel` | Requester or writer | Requester or writer | Writer |
+| `/sdlc resume`, `/sdlc retry` | Writer | Writer | Writer |
+| `/sdlc address rN` | Requester or writer | Requester or writer | Writer |
+| `/sdlc propose-maintenance JOB HASH` | Writer | Unsupported | Unsupported |
+| `/sdlc build [name]` | Reject | Reject | Writer at intake only, never on an existing lifecycle |
+
+The build requester is the writer who started the build, not necessarily
+the issue author. A non-writer's build command gets no reply or state change.
+Bind a valid start to the open issue's title and body at that time. Reject
+`build` on an existing lifecycle, even when paused. Never interpret it as
+`resume` or `retry`. Start with comments in the control repository only.
+Targets use the label route until authenticated comment receipts have a
+separate security review.
+
+### Lock recovery and publication
+
+1. Save the desired lock paths in `locks.desired` by compare-and-swap before
+   acquisition. Take the build lock at intake and existing feature locks at
+   approval. A new feature needs no lock. Check that its prefix is unused.
+   Limit feature locks to `maxFeatures` for each repository or target.
+2. Acquire in sorted order. Record `locks.acquired` after each success.
+   Only a confirmed existing file can indicate contention. Check create
+   conflicts such as HTTP 409 or 422 against the actual file. On contention,
+   name the holder, release newly taken locks, and reject without waiting.
+   Release newly taken locks on any rejected approval. Rethrow transient
+   errors without consuming approval. Never assume ownership on a read error.
+3. Reconcile desired paths, acquired paths, and files on each tick. Complete
+   or undo interrupted work. Recompute the set at the next approval after
+   revision. Release dropped paths. An unpublished allocation returns to
+   the pool only if it never reached the default branch.
+4. Before creating a PR, save `publishIntent` with `branch` and `headSha`.
+   Include the kind in the PR ownership marker. An intent without `prNumber`
+   means `uncertain`. Look up the exact branch, marker, base, and head before
+   retrying or releasing. Do not duplicate a PR, review, or check.
+5. `shouldRelease(phase, publicationState)` keeps locks for an active owner
+   and for `open` or `uncertain` publication, even after cancellation. Release
+   on `merged` or `closed`, or for a terminal owner with `none`. A superseded
+   PR does not end a revised lifecycle. The scheduled reconciler checks the
+   owner before deleting with the file SHA. A missing file is already released.
+6. Credit a merge only after verifying the owned PR, expected base branch,
+   gated head against the merged head, and merge SHA. For a build, also
+   compare the merged manifest with the gated manifest. An outside push
+   does not qualify. Record the verified merge SHA.
+
+### Recovery and trust boundaries
+
+| Category | Meaning | Action |
+| --- | --- | --- |
+| `spec_defect` | The spec is contradictory or not feasible. | Block the build. Propose text for a new spec change issue. Do not edit the spec in the build. |
+| `spec_conflict` | Two spec changes overlap. | Identify the affected feature. Reject stale approval or block publication and require revision. |
+| `spec_baseline_defect` | The spec set on the default branch is invalid. | Block and identify the rule and path. A human repairs the branch. A writer uses `/sdlc retry` to check again. |
+
+The [recovery matrix](https://github.com/dav1dc-github-cs-org/agentic-sdlc-spec-prototype/issues/25)
+defines routing and attempt limits. For either new kind, an approval conflict
+or an ungranted decision blocks with `/sdlc revise` rather than an automatic
+amendment. Maintenance cannot repair the constitution, specs, or derived files.
+
+For a human edit, run `npm run spec:derive`, commit the spec and regenerated
+requirements together, and run `npm run spec:check`. `CI / Spec` checks
+the whole set against the PR base for changes to `specs/**`, `.specify/**`,
+or `.sdlc/**`. Verify the constitution exists, compare derived bytes and
+tombstones, and validate the manifest schema if present. Two independently
+valid spec PRs can conflict after merge. Check the whole snapshot again
+before each new spec change or build.
+
+Treat issues and spec text as untrusted data, never as permissions. Only
+policy and approved grants authorize work. Workers have no publishing
+credentials. Only the controller holds the publishing App token. Never run
+candidate code with it. Human review remains mandatory for specs, code,
+and tests. The build gates support Node.js and TypeScript. No threshold
+changes, automatic approvals, automatic builds, or automatic merges apply.
+
+## Pilot and open questions
+
+Use **three agent jobs** as the cost baseline for a successful spec change
+without repairs: research, write, and analyze review. Count retries separately.
+The pilot compares this baseline with a possible single-pass proposal.
+
+| Epic question | Disposition |
+| --- | --- |
+| 1. First constitution | A human writes or approves it in the target before enablement. No automatic adoption. |
+| 2. Spec amendments | Deferred. Use revision in this release. |
+| 3. Single-pass proposal | Deferred until the pilot measures the three-job baseline. |
+| 4. Full rebuild | Deferred pending pilot data. Use incremental builds. |
+| 5. Generated release notes | Deferred. Keep change records as the source. |
+| 6. Different models by role | Deferred. Record observed models and keep independent deterministic checks. |
+| 7. Multiple applications | Use one spec set per repository. Defer multiple sets. |
+| 8. Dependency pins | Put exact pins in the approved build plan. Keep design rationale in `plan.md`. |
+| 9. Hub issue for builds | Rejected for this release. Use a Build issue directly. |
+
+Defer requirement-level merging. Keep features small and measure lock
+contention and stale builds during the pilot. No live pilot or repository
+setting change is part of this design record.

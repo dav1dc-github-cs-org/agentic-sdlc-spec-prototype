@@ -494,6 +494,7 @@ issue when the PR merges.
 
 ## References
 
+- [Spec-driven development](docs/spec-driven.md): design for separate spec changes and builds.
 - [Experiment observations](docs/experiment-observations.md): measured learnings,
   risks, and unverified assumptions from the runs so far.
 
