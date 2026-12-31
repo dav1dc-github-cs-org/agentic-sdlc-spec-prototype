@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { specPolicySchema } from '../src/contracts.ts';
+import { reportSchema, specPolicySchema, type Report } from '../src/contracts.ts';
+import { allocate, assertProposalBlocks, prepareSpecPlan, renderProposal } from '../src/spec-proposal.ts';
 import { buildManifestPath, changeRecordSchema, checkSpecSnapshot, computeDelta, constitutionPath, deriveRequirements,
   isSpecArtifact, parseSpec, requirementHash, requirementsSchema, scanAnnotations, specHash, validateSpecSet,
   type SpecFiles } from '../src/spec.ts';
@@ -23,6 +24,90 @@ const empty = { added: {}, modified: {}, retired: {}, touchedFeatures: [], planC
 const block = spec.slice(spec.indexOf('#### REQ-'), spec.indexOf('## Success Criteria'));
 const recordPath = prefix + 'requirements.json';
 const predecessor = new Map([[recordPath, fixture('requirements.json')]]);
+const source = { requirements: base, specs: { '012': spec }, featureCount: 1 };
+const original = { feature: '012', id, text, scenarios: parseSpec(spec).requirements[0]!.scenarios };
+const addition = { ...original, op: 'add' as const, id: 'NEW-1' };
+function preview(specDelta: Report['specDelta'], overrides: Partial<Report> = {}, limits = policy, issue = 42) {
+  const report = reportSchema.parse({ jobId: '42-1', inputSha: 'a'.repeat(40), summary: 'Notes', outcome: 'pass',
+    changeType: 'feature', plan: 'Update notes.', specDelta, ...overrides });
+  return prepareSpecPlan(report, source, issue, 0, limits).plan.specProposal!;
+}
+
+test('preview resolves forward references before hashing, without allocating or rewriting the approved entries', () => {
+  const scenarios = [{ given: 'NEW-1', when: 'I read NEW-10', then: 'I see NEW-1' }];
+  const first = { ...addition, text: 'Use NEW-10 for NEW-1.', scenarios };
+  const entries = [first, { ...addition, feature: '042', id: 'NEW-10' }, { ...addition, id: 'NEW-2', text: 'x'.repeat(1500) }];
+  const proposal = preview(entries);
+  assert.deepEqual(proposal[0], { ...first, baseHash: null, contentHash: requirementHash('Use REQ-042-001 for REQ-012-003.',
+    [{ given: 'REQ-012-003', when: 'I read REQ-042-001', then: 'I see REQ-012-003' }]) });
+  const saved = JSON.stringify(proposal);
+  const allocation = allocate(base, proposal);
+  assert.deepEqual(allocation, { 'NEW-1': 'REQ-012-003', 'NEW-10': 'REQ-042-001', 'NEW-2': 'REQ-012-004' });
+  assert.deepEqual(allocate(base, proposal), allocation);
+  assert.equal(allocate(base, preview([addition]))['NEW-1'], 'REQ-012-003');
+  const moved = { '012': { ...published, retired: { ...published.retired, 'REQ-012-003': published.planHash } } };
+  assert.equal(allocate(moved, preview([addition]))['NEW-1'], 'REQ-012-004');
+  assert.throws(() => allocate(moved, proposal), /spec changed/);
+  assert.equal(JSON.stringify(proposal), saved);
+});
+
+test('exact blocks include whitespace, scenarios and the final blank line, but not stories or fenced copies', () => {
+  const proposal = preview([{ ...original, op: 'modify', text: 'Read the note.' }]);
+  assert.equal(proposal[0]!.baseHash, published.active[id]);
+  const blocks = renderProposal(proposal, allocate(base, proposal));
+  const expected = block.replace(text, 'Read the note.');
+  assert.equal(blocks[0]!.block, expected);
+  const candidate = spec.replace(block, expected);
+  assertProposalBlocks(candidate.replace('I want', 'Someone wants'), '012', blocks);
+  for (const drift of ['Read  the note.', 'Read the note!', 'Read the note. ']) {
+    assert.throws(() => assertProposalBlocks(candidate.replace('Read the note.', drift), '012', blocks), /differs/);
+  }
+  for (const changed of [expected.trimEnd() + '\n', expected.replaceAll('\n', '\r\n'), expected.replace('an empty', 'a blank'),
+    '```md\n' + expected + '```\n', '']) {
+    assert.throws(() => assertProposalBlocks(spec.replace(block, changed), '012', blocks));
+  }
+  const retired = preview([{ ...original, op: 'retire' }]);
+  assert.equal(retired[0]!.contentHash, null);
+  const removed = renderProposal(retired, allocate(base, retired));
+  assertProposalBlocks(spec.replace(block, ''), '012', removed);
+  assert.throws(() => assertProposalBlocks(spec, '012', removed), /differs/);
+  assert.throws(() => allocate({ '012': { ...published, active: {} } }, retired), /spec changed/);
+});
+
+test('the preview rejects malformed, ambiguous, oversized and conflicting proposals before approval', () => {
+  for (const bad of ['# Heading', 'Given a note, When opened, Then read', 'line\nbreak', '\0', 'a\u200bb', 'b\u202ec',
+    '[NEEDS CLARIFICATION]', '[NEEDS CLARIFICATION: who?]', 'See NEW-2.']) {
+    assert.throws(() => preview([{ ...addition, text: bad }]), Error, bad);
+  }
+  assert.throws(() => preview([{ ...addition, scenarios: [{ given: 'a, When b', when: 'c', then: 'd' }] }]), /ambiguous/);
+  assert.throws(() => preview([{ ...addition, scenarios: [] }]));
+  assert.throws(() => preview([addition, addition]), /duplicate-id/);
+  assert.throws(() => preview([{ ...original, id: 'REQ-012-002', op: 'modify' }]), /inactive-id/);
+  assert.throws(() => preview([{ ...addition, feature: '043' }]), /new-feature-number/);
+  assert.throws(() => preview([{ ...addition, feature: '042' }, { ...addition, feature: '043', id: 'NEW-2' }]), /new-feature-number/);
+  assert.throws(() => preview([addition], {}, policy, 12), /duplicate-feature/);
+  assert.throws(() => preview([{ ...addition, feature: '042' }], {}, { ...policy, maxFeatures: 1 }), /feature-count/);
+  assert.throws(() => preview([addition], {}, { ...policy, maxRequirementChars: 10 }), /requirement-length/);
+  assert.throws(() => preview([addition], {}, { ...policy, maxProposalChars: JSON.stringify([addition]).length }), /proposal-budget/);
+  const full = { '012': { ...published, retired: { 'REQ-012-999': published.planHash } } };
+  assert.throws(() => allocate(full, preview([addition])), /exhausted/);
+});
+
+test('a fix must add or change a scenario on an affected requirement, not reorder, normalize or delete scenarios', () => {
+  const fix = { changeType: 'fix' as const, fix: { symptom: 'Blank note', classification: 'implementation_defect' as const,
+    requirementIds: [id] } };
+  const modified = { ...original, op: 'modify' as const, text: 'New wording' };
+  for (const scenarios of [original.scenarios, [...original.scenarios].reverse(), original.scenarios.slice(1),
+    original.scenarios.map(item => ({ ...item, then: '  ' + item.then }))]) {
+    assert.throws(() => preview([{ ...modified, scenarios }], fix), /missing-regression-scenario/);
+  }
+  assert.throws(() => preview([], fix), /missing-request-or-delta/);
+  assert.throws(() => preview([addition], fix), /invalid-reference/);
+  assert.throws(() => preview([{ ...original, op: 'retire' }], fix), /missing-regression-scenario/);
+  const changed = preview([{ ...original, op: 'modify', scenarios: [{ ...original.scenarios[0]!, then: 'Read me' }] }], fix);
+  assert.notEqual(changed[0]!.contentHash, published.active[id]);
+});
+
 function snapshot(markdown = spec, design = plan) {
   return files(markdown, design).set(constitutionPath, 'Project rules').set(recordPath, fixture('requirements.json'));
 }

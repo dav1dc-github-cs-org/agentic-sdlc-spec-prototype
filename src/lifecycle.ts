@@ -1,4 +1,4 @@
-import { digest, planHash, type Approval, type Phase, type Plan } from './domain.ts';
+import { digest, planHash, resolveRequirement, type Approval, type Phase, type Plan } from './domain.ts';
 import type { Advisories, Amendment, AmendmentDecision, BuildRequest, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
 import { profileFor, stageForPhase, stagePhases, usagePersona, type Stage } from './profiles.ts';
@@ -308,11 +308,25 @@ export function nextTask(state: Lifecycle): Task | undefined {
     state.tasks.some(dependency => dependency.id === id && dependency.completed)));
 }
 
+export function hasApprovedPlan(state: Lifecycle): boolean {
+  const { plan, approval } = state;
+  return !!plan && !!approval && plan.hash === approval.planHash && plan.hash === planHash(plan) &&
+    (!plan.changeType || state.kind === 'spec_change' && !!state.spec && approval.specBinding === specBinding(state));
+}
+
 export function assertApproved(state: Lifecycle): void {
-  if (!state.plan || !state.approval || state.plan.hash !== state.approval.planHash ||
-  state.plan.hash !== planHash(state.plan)) {
-    throw new Error('An intact approved plan is required');
-  }
+  if (!hasApprovedPlan(state)) throw new Error('An intact approved plan is required');
+}
+
+export function specBinding(state: Lifecycle): string {
+  const { features, allocation, changeType, fix } = state.spec!;
+  return digest({ kind: state.kind, baseSha: state.baseSha, planHash: state.plan?.hash, features, changeType, fix,
+    allocationHash: digest(Object.entries(allocation).sort(([a], [b]) => a.localeCompare(b))) });
+}
+
+export function resolvedRequirements(state: Lifecycle, ids: string[]): string[] {
+  if (state.kind !== 'spec_change') return ids;
+  return ids.map(id => resolveRequirement(id, state.spec!.allocation));
 }
 
 // Only for a caller that proved that no protected path changed: the trusted harness that measured the baseline is the same.
@@ -330,7 +344,8 @@ export function currentBaselineCoverage(state: Lifecycle, controlSha = state.con
 }
 
 export function executionHash(state: Lifecycle): string {
-  return digest({ tasks: state.tasks.map(task => ({ id: task.id, description: task.description,
+  return digest({ ...(state.kind === 'spec_change' ? { specBinding: specBinding(state) } : {}),
+  tasks: state.tasks.map(task => ({ id: task.id, description: task.description,
     acceptance: task.acceptance, dependsOn: task.dependsOn, requirementIds: task.requirementIds,
     steps: task.steps?.map(step => ({ id: step.id, description: step.description, acceptanceIndexes: step.acceptanceIndexes })) })),
   decisions: activeDecisions(state).map(item => ({ grantId: item.grantId, optionId: item.optionId,
@@ -367,7 +382,7 @@ export function acceptDelegatedDecision(state: Lifecycle, job: Job, runId: numbe
   if (!grant) return { accepted: false, reason: `Decision grant ${proposal.grantId} is not in the approved plan` };
   if (grant.requirementIds?.length) {
     const task = state.tasks.find(item => item.id === job.taskId);
-    if (!task || grant.requirementIds.some(id => !task.requirementIds?.includes(id))) {
+    if (!task || resolvedRequirements(state, grant.requirementIds).some(id => !task.requirementIds?.includes(id))) {
       return { accepted: false, reason: `Decision grant ${grant.id} does not apply to the registered task` };
     }
   }

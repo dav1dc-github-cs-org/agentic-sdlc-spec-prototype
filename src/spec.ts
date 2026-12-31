@@ -198,6 +198,16 @@ export function parseSpec(markdown: string) {
   return { title, stories, requirements, successCriteria, clarifications, bodyHash: documentHash(body), issues };
 }
 
+// Use the parser's section boundaries, but retain the original line endings and trailing whitespace.
+export function requirementBlocks(markdown: string): Map<string, string> {
+  const parsed = parseSpec(markdown);
+  if (parsed.issues.length || parsed.clarifications.length) throw new Error('Invalid requirement document');
+  const lines = markdown.split(/(?<=\n)|(?<=\r)(?!\n)/);
+  const indices = headings(linesOf(markdown));
+  const ends = new Map(indices.map((start, i) => [start, indices[i + 1]]));
+  return new Map(parsed.requirements.map(({ id, line }) => [id, lines.slice(line - 1, ends.get(line - 1)).join('')]));
+}
+
 const specDocuments = ['spec.md', 'plan.md', 'research.md', 'data-model.md', 'quickstart.md'];
 const contractExtensions = ['md', 'json', 'yaml', 'yml'];
 const contractFile = new RegExp(`^contracts/[\\w./-]+\\.(?:${contractExtensions.join('|')})$`);

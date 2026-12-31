@@ -2,7 +2,7 @@ import { assessChanges, changeAuthority, isImmutableTest, isProtectedPath, isRes
   validateChanges } from './changes.ts';
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
 import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
-import { assertApproved, branchFor, nextTask, previousPlanVersion, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
+import { assertApproved, branchFor, nextTask, previousPlanVersion, resolvedRequirements, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
 import { isCheck, profileFor } from './profiles.ts';
 
 export function enterPreflight(state: Lifecycle, kind: NonNullable<Lifecycle['preflight']>['kind'],
@@ -261,9 +261,10 @@ export function splitTask(state: Lifecycle, job: Job, steps: NonNullable<Report[
 }
 
 export function validateRequirementCoverage(tasks: Task[], state: Lifecycle): void {
-  const requirements = state.plan?.policy?.requirements;
+  const requirements = state.plan?.changeType ? state.plan.specProposal : state.plan?.policy?.requirements;
   if (!requirements?.length) return;
-  const required = new Set(requirements.map(item => item.id));
+  const ids = requirements.map(item => item.id);
+  const required = new Set(state.approval ? resolvedRequirements(state, ids) : ids);
   const assigned = new Set(tasks.flatMap(task => task.requirementIds ?? []));
   if (required.size !== requirements.length || assigned.size !== required.size || [...assigned].some(id => !required.has(id))) {
     throw new Error('Task breakdown must cover the approved requirement identifiers exactly');

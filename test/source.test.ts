@@ -225,12 +225,34 @@ test('the Reader binds spec paths and the target constitution to the bundle and 
   }
   assert.throws(() => verifyManifest(written, { ...expected, kind: 'build', constitutionHash: '0'.repeat(64) }, enabled),
     /metadata does not match/);
+  assert.throws(() => verifyManifest(written, { ...expected, kind: 'build' }, enabled), /metadata does not match/);
+  assert.deepEqual(verifyManifest(written, { ...expected, kind: 'build', constitutionHash: written.constitutionHash }, enabled),
+    written.baselineTests);
   await assert.rejects(sourceMetadata(state, enabled, false, reader), /not enabled/);
   await assert.rejects(sourceMetadata(state, policy, true, reader), /not enabled/);
   current = commit(directory, { 'README.md': 'unrelated' }, 'docs');
   assert.deepEqual(await sourceMetadata(state, enabled, true, reader), metadata);
   current = commit(directory, { [constitutionPath]: 'New human policy' }, 'policy change');
   await assert.rejects(sourceMetadata(state, enabled, true, reader), /constitution changed; use \/sdlc revise/);
+});
+
+test('the Reader rejects a build request before tree access and compares the frozen hash on every build', async () => {
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  const state = createLifecycle(123, 'writer', 'Build', 'a'.repeat(40), 'main', controlSha, target,
+    { requestedBy: 'writer', grants: [] });
+  const tree = new Map([[constitutionPath, { type: 'blob', mode: '100644', sha: state.baseSha }]]);
+  let reads = 0;
+  const reader = { sourceFiles: async () => { reads++; return tree; }, head: async () => state.baseSha };
+  const read = () => sourceMetadata(state, enabled, true, reader);
+  await assert.rejects(read, /require a frozen snapshot/);
+  delete state.build;
+  await assert.rejects(read, /require a frozen snapshot/);
+  assert.equal(reads, 0);
+  state.build = { requestedBy: 'writer', grants: [], specSha: state.baseSha, specHash: 'b'.repeat(64), manifestHash: null,
+    constitutionHash: constitutionHash(tree, enabled), scope: { added: [], modified: [], retired: [], rework: [] } };
+  assert.equal((await read()).constitutionHash, state.build.constitutionHash);
+  tree.set(constitutionPath, { type: 'blob', mode: '100644', sha: 'e'.repeat(40) });
+  await assert.rejects(read, /frozen constitution changed; use \/sdlc revise/);
 });
 
 test('only baseline preflight can pass a missing target constitution to the diagnostic check', async () => {

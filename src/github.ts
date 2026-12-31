@@ -2,8 +2,8 @@ import { Octokit } from '@octokit/rest';
 import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
-import { baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath, maintenanceForbidden, mergeSnapshots,
-  validateChanges, validateSpecCandidate } from './changes.ts';
+import { assertSourceConstitution, baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath,
+  maintenanceForbidden, mergeSnapshots, validateChanges, validateSpecCandidate } from './changes.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
 import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
@@ -15,6 +15,8 @@ import { RetryablePlatformError, type Baseline, type Comment, type Issue, type P
 import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 import { checkJobs, isCheck, profileFor } from './profiles.ts';
+import { requirementsSchema, specFeature } from './spec.ts';
+import { ProposalError, type ProposalBase } from './spec-proposal.ts';
 
 export function workerFile(job: Pick<Job, 'stage'>): string {
   return isCheck(job.stage) ? 'sdlc-checks.yml' : 'sdlc-agent.lock.yml';
@@ -265,6 +267,52 @@ export class GitHub implements Platform {
 
   async sourceFiles(sha: string) {
     return (await this.tree(sha)).files;
+  }
+
+  async proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalBase> {
+    const limits = this.policy.spec;
+    if (!limits || features.length > limits.maxFeatures) throw new ProposalError('feature-count');
+    const files = await this.sourceFiles(sha);
+    if (frozenSha && frozenSha !== sha) assertSourceConstitution(await this.sourceFiles(frozenSha), files, this.policy);
+    const directories = new Map<string, string>();
+    for (const path of files.keys()) {
+      const match = /^specs\/(\d{3,})-[^/]+/.exec(path);
+      if (!match?.[1]) continue;
+      const [directory, feature] = match;
+      if (directories.has(feature) && directories.get(feature) !== directory) throw new ProposalError('duplicate-feature');
+      directories.set(feature, directory);
+    }
+    let remaining = limits.maxSpecBytes;
+    const read = async (path: string) => {
+      const file = files.get(path);
+      if (!file?.sha || file.type !== 'blob' || file.mode !== '100644' || file.size === undefined ||
+          file.size > remaining) throw new ProposalError('invalid-spec-source');
+      const { data } = await this.api.git.getBlob({ ...this.scope, file_sha: file.sha });
+      const bytes = Buffer.from(data.content, 'base64');
+      if (data.encoding !== 'base64' || bytes.length !== file.size) throw new Error('Incomplete spec blob');
+      remaining -= bytes.length;
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    };
+    const base: ProposalBase = { requirements: {}, specs: {}, featureCount: directories.size };
+    for (const feature of features) {
+      const directory = directories.get(feature);
+      if (!directory) continue;
+      const path = `${directory}/requirements.json`;
+      if (specFeature(path) !== feature) throw new ProposalError('invalid-feature');
+      const raw = await read(path);
+      let json: unknown;
+      try { json = JSON.parse(raw); }
+      catch (error) {
+        if (error instanceof SyntaxError) throw new ProposalError('base-requirements');
+        throw error;
+      }
+      const result = requirementsSchema.safeParse(json);
+      if (!result.success || [...Object.keys(result.data.active), ...Object.keys(result.data.retired)]
+        .some(id => !id.startsWith(`REQ-${feature}-`))) throw new ProposalError('base-requirements');
+      base.requirements[feature] = result.data;
+      base.specs[feature] = await read(`${directory}/spec.md`);
+    }
+    return base;
   }
 
   private async integrationTree(state: Lifecycle) {

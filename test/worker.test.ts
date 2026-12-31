@@ -6,12 +6,13 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { policySchema, specPolicySchema } from '../src/contracts.ts';
-import { createLifecycle, executionHash, startJob } from '../src/lifecycle.ts';
+import { createLifecycle, executionHash, specBinding, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { describeCapabilities } from '../src/changes.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { readSpecFiles } from '../src/spec-io.ts';
+import { requirementHash } from '../src/spec.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
@@ -151,11 +152,19 @@ test('workers accept only registered jobs at the exact trusted and source revisi
 test('registered check dispatch rejects the wrong kind and stale inputs locally and in a target', () => {
   for (const target of [undefined, { id: 42, repository: 'octo/app' }]) {
     for (const kind of [undefined, 'spec_change', 'build'] as const) {
-      const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40), 'main', 'b'.repeat(40), target);
+      const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40), 'main', 'b'.repeat(40), target,
+        kind === 'spec_change' ? kind : 'delivery');
       state.kind = kind;
       enterPreflight(state, 'baseline', 'researching');
       const job = startJob(state, kind === 'spec_change' ? 'validate' : 'scan', '2026-09-08T12:00:00Z');
       const input = { issue: 123, job: job.id, sourceSha: job.inputSha, controlSha: job.controlSha, stage: job.stage, kind: kind ?? 'delivery' };
+      if (kind === 'build') {
+        assert.throws(() => prepareContext(state, input), /require a frozen snapshot/);
+        state.build = { requestedBy: 'requester', grants: [] };
+        assert.throws(() => prepareContext(state, input), /require a frozen snapshot/);
+        state.build = { requestedBy: 'requester', grants: [], specSha: state.baseSha, specHash: digest('spec'),
+          manifestHash: null, constitutionHash: digest('constitution'), scope: { added: [], modified: [], retired: [], rework: [] } };
+      }
       prepareContext(state, input);
       for (const stale of [{ job: '123-2' }, { sourceSha: job.controlSha }, { controlSha: job.inputSha },
         { kind: kind === 'spec_change' ? 'delivery' : 'spec_change' }]) {
@@ -314,6 +323,22 @@ globalThis.fetch = async (input, init) => {
     assert.equal(readFileSync(specPreflight.output, 'utf8'),
       `base_sha=${sourceSha}\nscan_sha=${specProbe.probeSha}\nmeasure_baseline=false\n` +
       'kind=spec_change\nscanners=["secrets"]\ncodeql=false\nvalidation=spec-check\nbaseline_preflight=true\n');
+    const writer = createLifecycle(123, 'requester', 'Feature', sourceSha, 'main', sourceSha, undefined, 'spec_change');
+    const scenarios = [{ given: 'a note', when: 'I open it', then: 'I see it' }];
+    writer.spec = { changeType: 'feature', features: ['123'], allocation: { 'NEW-1': 'REQ-123-001' } };
+    writer.plan = makePlan('Write a note', 0, undefined, [{ feature: '123', op: 'add', id: 'NEW-1', text: 'See NEW-1.',
+      scenarios, contentHash: requirementHash('See REQ-123-001.', scenarios), baseHash: null }], writer.spec);
+    writer.approval = { ...approvePlan({ phase: 'awaiting_approval', plan: writer.plan, version: 1,
+      authorized: true, actor: 'requester', commentId: 1, at: job.createdAt }), specBinding: specBinding(writer) };
+    writer.phase = 'coding';
+    writer.tasks = [{ id: 'update-specs', title: 'Write', description: 'Notes', requirementIds: ['REQ-123-001'],
+      acceptance: ['Updated'], completed: false, dependsOn: [] }];
+    startJob(writer, 'code', job.createdAt);
+    const write = execute('spec-write', writer);
+    assert.equal(write.result.status, 0, write.result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(join(write.workspace, '.sdlc-context.json'), 'utf8')).requirementBlocks,
+      [{ feature: '123', id: 'REQ-123-001', op: 'add',
+        block: '#### REQ-123-001\n\nSee REQ-123-001.\n\n- Given a note, When I open it, Then I see it\n\n' }]);
     const plain = execute('plain-kind', state, { SDLC_KIND: 'delivery' });
     assert.equal(plain.result.status, 0, plain.result.stderr);
     assert.match(readFileSync(plain.output, 'utf8'), /validation=tests\nbaseline_preflight=false\n$/);

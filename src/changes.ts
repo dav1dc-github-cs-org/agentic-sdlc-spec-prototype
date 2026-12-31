@@ -1,8 +1,8 @@
 import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Change, IntegrationResolution, Policy } from './contracts.ts';
-import { digest, planHash } from './domain.ts';
-import type { Lifecycle, LifecycleKind, Stage } from './lifecycle.ts';
+import { digest } from './domain.ts';
+import { hasApprovedPlan, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 import { isSpecArtifact, specArtifactPatterns, specFeature } from './spec.ts';
 
 export function isTestPath(path: string, policy: Policy): boolean {
@@ -60,7 +60,7 @@ export interface ChangeContext {
 }
 
 export function changeAuthority(state: Lifecycle, baselineTests: readonly string[] = []): [LifecycleKind, ChangeContext] {
-  const approved = state.kind && state.plan && state.approval?.planHash === state.plan.hash && state.plan.hash === planHash(state.plan);
+  const approved = state.kind && hasApprovedPlan(state);
   const proposal = state.plan?.specProposal;
   const features = state.spec?.features.filter(feature => proposal?.some(entry => entry.feature === feature));
   return [state.kind ?? 'delivery', { baselineTests, issueNumber: approved ? state.issueNumber : undefined,
@@ -148,9 +148,11 @@ export function constitutionHash(files: Snapshot, policy: Policy): string {
   return digest(entries);
 }
 
+export class SourceConstitutionChanged extends Error {}
+
 export function assertSourceConstitution(frozen: Snapshot, base: Snapshot, policy: Policy): void {
   if (constitutionHash(frozen, policy) !== constitutionHash(base, policy)) {
-    throw new Error('The source constitution changed; use /sdlc revise');
+    throw new SourceConstitutionChanged('The source constitution changed; use /sdlc revise');
   }
 }
 

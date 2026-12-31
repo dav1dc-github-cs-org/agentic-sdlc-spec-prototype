@@ -86,7 +86,7 @@ flowchart TD
     ArchSource -->|"Digest-bound bundle restored offline"| ArchChecks
     ArchController -->|"Publish accepted target work with the per-target token"| ArchTargetCode
     ArchController -->|"Read and checkpoint"| ArchState
-    ArchController -->|"Create and link tasks"| ArchTasks
+    ArchController -->|"Create and link task issues unless decomposition is synthesized"| ArchTasks
     ArchController -->|"Explicit agent workflow dispatch"| ArchBudget
     ArchBudget -->|"Validated per-inference-job cap"| ArchAgent
     ArchController -->|"Explicit workflow dispatch"| ArchChecks
@@ -407,6 +407,14 @@ sequenceDiagram
   ApControl->>ApState: On success store any baseline coverage and register research
   ApControl-)ApWorker: Dispatch the registered job
   ApWorker-->>ApControl: Artifact and completion event through GitHub
+    opt Spec change
+  ApControl->>ApControl: Read source records, resolve preview references, compute hashes and validate blocks
+      opt Invalid preview
+  ApControl-)ApWorker: Request at most one correction within budget
+  ApWorker-->>ApControl: Corrected proposal
+  ApControl->>ApControl: Check again and stop if invalid
+      end
+    end
   ApControl->>ApControl: Validate result, version and hash proposed plan
   ApControl->>ApState: Persist proposed plan before any dependency preflight
     opt Newly declared dependency artifacts
@@ -414,13 +422,16 @@ sequenceDiagram
   ApChecks-->>ApControl: Pass, bounded alternative, or explicit repair decision
     end
   ApControl->>ApState: When eligible persist awaiting_approval
-  ApControl->>ApIssue: Display plan, hash, and approval command
+  ApControl->>ApIssue: Display plan, hash, approval command and any spec type, classification and proposal hashes
   Note over ApControl,ApState: Run ends with no runner waiting
 
     alt Human requests a different approach
     ApHuman->>ApIssue: New /sdlc revise feedback comment
     ApIssue-)ApControl: New comment event
     ApControl->>ApState: Retain unsettled cost identity and revision feedback, clear approval and active job, snapshot scope
+      opt Spec change
+    ApControl->>ApState: Drop allocation and retain feature locks
+      end
       opt Superseded worker is still running
     ApControl-)ApWorker: Request cancellation without accepting old results
       end
@@ -437,16 +448,21 @@ sequenceDiagram
     else Human approves the displayed plan
     ApHuman->>ApIssue: New standalone /sdlc approve vN comment
     ApIssue-)ApControl: New comment event
-    ApControl->>ApControl: Check kind, command, role, phase, version, hash, issue text, and trusted revision
+    ApControl->>ApControl: Check kind, command, role, phase, version, hash and issue text
+      opt Eligible spec change
+    ApControl->>ApState: Persist lock intent and take existing feature locks
+    ApControl->>ApControl: Recheck trusted revision, source constitution and base hashes before allocating IDs
+      end
+    ApControl->>ApControl: Require the trusted revision check to pass
         alt Approval is valid
-      ApControl->>ApState: Bind actor and comment to plan hash
-      ApControl->>ApState: Repin the base to the approved revision
+      ApControl->>ApState: Save approval, comment, base and any allocation together
         opt The base moved and a baseline preflight applies
       ApControl-)ApChecks: Recheck the new base before decomposition
       ApChecks-->>ApControl: Pass, or route the failed preflight through recovery
         end
       ApControl->>ApState: Register required dependency repair or decomposition
         else Command is stale or invalid
+      ApControl->>ApState: Release only locks taken by this attempt
       ApControl->>ApIssue: Reject command without starting implementation
         end
     end
@@ -589,6 +605,9 @@ sequenceDiagram
   HwWorker->>HwWorker: Check registered inputs, check workflow kind, and runnable state
     opt Agent workflow
     HwWorker->>HwWorker: Load trusted stage and kind role or the default stage role
+    end
+    opt Spec change code job
+    HwWorker->>HwWorker: Render approved blocks from the immutable proposal and allocation
     end
   HwWorker->>HwWorker: Derive capabilities: immutable baseline tests, coverage gate, and any current baseline numbers
     opt PR feedback
@@ -1222,6 +1241,8 @@ flowchart TD
     RecoveryAccounting -->|"Unavailable within collection window"| RecoveryAccounting
     RecoveryPaused -->|"Writer resumes"| RecoveryRetry
     RecoveryActive -->|"Invalid feedback result"| RecoveryInvalidate
+    RecoveryActive -->|"Invalid spec proposal, first correction within budget"| RecoveryRetry
+    RecoveryActive -->|"Spec proposal correction failed or out of attempts"| RecoveryBlocked
     RecoveryActive -->|"Other invalid result or failed worker without usable draft"| RecoveryFailure
     RecoveryActive -->|"Bound valid incomplete checkpoint"| RecoveryContinue
     RecoveryActive -->|"Cost receipt rejected or retrieval deadline exceeded"| RecoveryFailure
@@ -1433,7 +1454,7 @@ The standalone `src/spec.ts` module is not part of the delivery flow below.
 It accepts file contents in memory. It does not fetch files or run tests.
 Its test scanner uses the TypeScript tokenizer and accepts only static test
 registrations. Unsupported syntax cannot make a file fully annotated.
-The delivery flow also excludes `src/locks.ts`. Only spec changes and builds
+The delivery flow also excludes `src/spec-proposal.ts` and `src/locks.ts`. Only spec changes and builds
 use the lock protocol through the controller and its GitHub adapter.
 
 <!-- mermaid-checked: safe quoted labels, unique IDs, closed subgraphs -->
@@ -1542,6 +1563,7 @@ flowchart LR
 | [Intake](../src/intake.ts) | Domain | Rules | Map issue labels to a lifecycle kind or a refusal, and decide spec mode from the policy and the repository |
 | [Contracts](../src/contracts.ts) | Validation | Schemas | Parse untrusted data |
 | [Spec](../src/spec.ts) | Validation | Rules | Derive and check requirement hashes, retired IDs, and the build manifest schema |
+| [Spec proposal](../src/spec-proposal.ts) | Domain | Rules | Validate previews, allocate final IDs and compare rendered blocks byte for byte |
 | [Spec input](../src/spec-io.ts) | Execution | Adapter | Read candidate files and local Git records for the worker |
 | [Changes](../src/changes.ts) | Validation | Policy | Restrict paths and sizes |
 | [Recovery](../src/recovery.ts) | Domain | Rules | Bound remedies, proposals, amendments and task steps |
@@ -1600,7 +1622,10 @@ and intake (`label` by default). A new plan version does not change the owner.
 The state write records `locks.desired` before the first create. Each success
 adds a path to `locks.acquired` with the previous state SHA. During approval,
 `locks.retained` records the overlap with the previous set, even when empty.
-The final approval write removes this temporary field and records the command.
+Under these locks the controller reads the current source commit and checks
+its constitution and the published requirement hashes. The final approval
+write removes the temporary field and records the command, approval, source
+commit and ID allocation together.
 After an interruption the controller checks both path lists, removes new locks
 it owns, and checks the unprocessed command again. A revision keeps the locks
 until the next approval recalculates the set. A rejected approval keeps only
@@ -1734,6 +1759,8 @@ Deploy only after older controller and worker runs are idle, following
 | `plan.hash` | Immutable plan content and version fingerprint |
 | `plan.policy` | Hashed requirements, dependency pins, bounded repair flexibility and optional exact conflict resolutions |
 | `plan.specProposal` | Optional requirement text, scenarios, and controller hashes. The plan hash covers this proposal separately from the 16,000-character permission budget. |
+| `plan.changeType`, `plan.fix` | Type and any fix details that the human confirms with the plan hash |
+| `approval.specBinding` | Spec change kind, source commit, plan hash, features, type, fix details and allocation digest. The job execution hash also covers these inputs. |
 | `job.specSha`, `job.specHash`, `evidence[].specHash` | Optional spec snapshot references for a registered job and its evidence |
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind the execution breakdown and optional split step; during feedback also bind the round, original head, finding hash, and verdicts |
@@ -2192,8 +2219,12 @@ The Reader lists files at the registered source commit. It computes
 `constitutionHash` from target Git paths, types, modes and object IDs,
 including hidden `.specify/` entries and configured constitution paths.
 It compares source and base, then rechecks the target branch after approval
-or build freeze. A different constitution stops the job and requires
-`/sdlc revise`. A missing constitution at baseline preflight reaches the
+or build freeze. A build request without a frozen snapshot cannot run a
+worker or read a source tree. The Reader compares the frozen constitution
+hash with the hash it computes from the source tree. The worker compares
+the frozen value with `constitutionHash` in the source manifest.
+A different constitution stops the job and requires `/sdlc revise`.
+A missing constitution at baseline preflight reaches the
 spec check so it can report `missing-constitution`. Preparation exposes
 verified metadata as `sourceSpec` in the worker context, not as write grants.
 
