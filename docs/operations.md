@@ -568,7 +568,11 @@ policy until the spec writing lifecycle exists. The controller records the kind
 once, at intake, and later policy changes do not alter it. When the policy
 defines a build label, an issue that carries both labels gets one refusal
 comment and no lifecycle. Remove one label, and then have a writer apply the
-wanted label again. The build label alone starts nothing.
+wanted label again. In spec mode, the build label alone registers a
+[build request](spec-driven.md#build) and stops before preflight. The
+[issue form](../.github/ISSUE_TEMPLATE/agentic-build.yml) uses the default
+label `agentic-SDLC-build`. If the configured name differs, a writer must
+apply the configured label instead.
 
 ## 5. Run a Bounded Pilot
 
@@ -815,11 +819,18 @@ repository cannot inherit the registration. `activatedAt` excludes earlier runs.
 the receipt workflow; the controller refuses receipts when it is not.
 
 Render the caller by replacing `__CONTROL_REPOSITORY__` with this repository's
-`owner/name`, `__RECEIPT_REF__` with `receiptRef`, and `__LABEL__` with the policy
-label. Commit the result unchanged to the target's default branch: any edit,
+`owner/name`, `__RECEIPT_REF__` with `receiptRef`, `__LABEL__` with the policy
+label, and `__BUILD_LABEL__` with `policy.spec.build.label` (default
+`agentic-SDLC-build`). Commit the result unchanged to the target's default branch: any edit,
 including whitespace other than line endings, makes every receipt fail
 authentication. Changing `receiptRef` requires re-rendering the caller in the
 same change window.
+
+An exact legacy caller still works for `agentic-SDLC` only. When the scripts
+report **upgrade available**, [upgrade the intake caller](target-setup.md#upgrading-the-intake-caller)
+at the registered pin. Check the configured label before you opt in a target.
+A build receipt requires spec mode, the matching live label, and a human
+sender who still has write access to the target.
 
 Install the controller App on each target, with the same App permissions listed
 in [Create a Controller App](#1-create-a-controller-app). A target owned by a
@@ -1171,8 +1182,9 @@ Build limits cannot exceed 100 requirements in scope, 12 tasks, 100 jobs,
 `agentic-SDLC`. A target without `spec: true` does not opt in. Spec mode
 changes only what a new intake starts: with `policy.spec`, the intake label of
 the control repository starts a `spec_change` lifecycle, and a target needs its
-flag as well. The controller keeps the kind of every existing record. The build
-label starts no lifecycle in this release.
+flag as well. The controller keeps the kind of every existing record.
+Older readers require snapshot hashes on builds. Do not roll back to
+these readers after recording a build request without a frozen snapshot.
 
 The controller writes `schemaVersion: 2`. Its shared loader accepts valid
 version-1 records with or without `spend`, validates their complete structure,
@@ -1335,7 +1347,10 @@ For a build, only a current repository writer can act, including the
 writer in `build.requestedBy`. The issue author has no special access.
 The controller ignores `/sdlc build` from non-writers. On an existing
 record it rejects a writer's `/sdlc build [name]`, even when paused.
-Build intake is separate. Neither new kind accepts amendment decisions,
+Build intake by label records the writer, not the issue author, as requester.
+It stops at **Build not yet supported** in `blocked`. There is no frozen
+snapshot or active job. A writer can cancel the request. Do not use retry
+or revision to start execution. Neither new kind accepts amendment decisions,
 requests for amendments, or `/sdlc propose-maintenance`.
 
 Controller runs are serialized. Actions may coalesce pending events; every
@@ -1402,7 +1417,8 @@ be run manually from the Actions tab, optionally for one issue, one
 
 `SDLC_ENABLED=false` prevents new controller transitions and worker starts.
 For an immediate emergency stop, also cancel in-progress controller and worker
-runs in Actions. Removing the label or closing the issue cancels that lifecycle.
+runs in Actions. Closing the issue cancels the lifecycle. Removing the
+matching label cancels only a lifecycle that started by label.
 
 Logs and artifacts are retained according to Actions policy; worker evidence
 artifacts request 14-day retention. Durable state and issue/PR summaries retain

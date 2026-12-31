@@ -345,6 +345,12 @@ test('issue reports the build label only when the policy configures spec mode', 
   assert.deepEqual((await read(specPolicy, ['bug'])), { number: 123, title: 'Feature', body: '', author: 'requester', open: true,
     labeled: false, buildLabeled: false });
   assert.equal((await read(specPolicy, ['agentic-sdlc'])).labeled, false);
+  for (const label of [specPolicy.label, specPolicy.spec!.build.label]) {
+    const github = new GitHub('owner/repo', specPolicy, 'sdlc[bot]', api(() => ({ ...data, labels: [label] })));
+    assert.equal((await github.issue(123, 'build')).labeled, label === specPolicy.spec!.build.label);
+    assert.equal((await github.issue(123, 'spec_change')).labeled, label === specPolicy.label);
+    assert.equal((await github.issue(123)).labeled, label === specPolicy.label);
+  }
 });
 
 test('discovery lists a labeled issue once for each row of the label mapping and queries the build label only in spec mode', async () => {

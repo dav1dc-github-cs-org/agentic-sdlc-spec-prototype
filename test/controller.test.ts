@@ -57,7 +57,7 @@ class FakePlatform implements Platform {
   // GitHub.comment() also reads the issue comments, so each call here is at least one comment read.
   calls = { issue: 0, comments: 0, comment: 0, pullRequest: 0, canWrite: 0 };
   commentFailure?: unknown;
-  async issue() { this.calls.issue += 1; return this.input; }
+  async issue(_number: number, _kind?: Lifecycle['kind']) { this.calls.issue += 1; return this.input; }
   async comments() { this.calls.comments += 1; return this.messages; }
   async canWrite(actor: string) { this.calls.canWrite += 1; return actor === 'maintainer'; }
   async baseline() { return { branch: 'main', sha: this.baselineSha }; }
@@ -393,6 +393,36 @@ async function registeredPlan(kind: 'spec_change' | 'build') {
   });
   return context;
 }
+
+test('a stored comment build needs an open issue, not a label, even during publication recovery', async () => {
+  const { platform, controller } = await registeredPlan('build');
+  platform.input.labeled = false;
+  platform.patch(state => { state.intake = 'comment'; });
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  platform.published = 1;
+  const path = 'locks/build.json';
+  platform.locks.set(path, { owner: { kind: 'build', issueNumber: 123, intake: 'comment' }, sha: 'lock' });
+  platform.patch(state => {
+    state.phase = 'publishing';
+    state.locks = { desired: [path], acquired: [path] };
+    state.publishIntent = { branch: state.branch, headSha: state.headSha };
+  });
+  platform.commentFailure = new Error('Status interrupted');
+  await assert.rejects(controller.tick(123), /Status interrupted/);
+  assert.ok(platform.stored!.state.publishIntent);
+  assert.equal(platform.stored!.state.prNumber, undefined);
+  platform.commentFailure = undefined;
+  platform.input.open = false;
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.stored!.state.prNumber, 126);
+  assert.equal(platform.locks.size, 1);
+  platform.disposition = 'closed';
+  await controller.tick(123);
+  assert.equal(platform.locks.size, 0);
+});
 
 test('a build requires current write access, not issue authorship or a previous writer identity', async () => {
   const { platform, controller } = await registeredPlan('build');
@@ -3908,7 +3938,8 @@ const specSwitches = [['false', specPolicy], ['omitted', specOmittedPolicy], ['t
 const constitution = '.specify/memory/constitution.md';
 
 function buildLabel(platform: FakePlatform, present: boolean): void {
-  platform.issue = async () => ({ ...platform.input, buildLabeled: present });
+  platform.issue = async (_number, kind) => ({ ...platform.input, labeled: kind === 'build' ? present : platform.input.labeled,
+    buildLabeled: present });
 }
 
 function planComment(platform: FakePlatform): string {
@@ -4022,7 +4053,7 @@ test('an unauthorized, mismatched, closed or missing intake gets no refusal and 
   }
 });
 
-test('the build label alone creates no delivery or spec lifecycle and a missing spec policy ignores it', async () => {
+test('a delivery event cannot authorize a build, and a missing spec policy ignores the build label', async () => {
   for (const [controllerPolicy, specRepository] of [[specPolicy, true], [specPolicy, false]] as const) {
     const platform = new FakePlatform();
     buildLabel(platform, true);
@@ -4037,6 +4068,123 @@ test('the build label alone creates no delivery or spec lifecycle and a missing 
   await new Controller(legacy, policy).tick(123, intake(legacy));
   assert.equal(legacy.stored!.state.kind, undefined);
   assert.equal(legacy.outputs.has('intake-refused'), false);
+});
+
+function buildEvent(platform: FakePlatform): Intake {
+  platform.input.labeled = false;
+  buildLabel(platform, true);
+  return { ...intake(platform), label: specPolicy.spec!.build.label };
+}
+
+test('only a matching, authorized build event can acquire the lock in spec mode', async () => {
+  for (const actor of ['requester', 'outsider', 'maintainer']) {
+    const platform = new FakePlatform();
+    const event = { ...buildEvent(platform), actor };
+    const controller = new Controller(platform, specPolicy);
+    await controller.tick(123);
+    await new Controller(platform, specPolicy, undefined, false).tick(123, event);
+    await controller.tick(123, { ...event, label: 'unknown' });
+    await controller.tick(123, { ...event, requester: 'someone-else' });
+    platform.input.open = false;
+    await controller.tick(123, event);
+    platform.input.open = true;
+    buildLabel(platform, false);
+    platform.input.labeled = true;
+    await controller.tick(123, event);
+    assert.equal(platform.stored, undefined);
+    assert.equal(platform.outputs.size, 0);
+    assert.equal(platform.locks.size, 0);
+    await controller.tick(123, { ...buildEvent(platform), actor });
+    assert.equal((await platform.load())?.state.kind, actor === 'maintainer' ? 'build' : undefined);
+    assert.equal(platform.locks.size, actor === 'maintainer' ? 1 : 0);
+    assert.deepEqual(platform.dispatched, []);
+  }
+});
+
+test('a build uses the original snapshot, stops before preflight and permits only writer cancellation', async () => {
+  const platform = new FakePlatform();
+  platform.input.body = '### Release name\n\nv1.0\n\n### Feature list\n\n12, 15';
+  const event = buildEvent(platform);
+  platform.input.body = 'Changed after labeling';
+  const controller = new Controller(platform, specPreflightPolicy);
+  await controller.tick(123, event);
+  const state = platform.stored!.state;
+  assert.equal(state.intake, 'label');
+  assert.equal(state.requester, 'maintainer');
+  assert.equal(state.branch, 'agentic/build-123-v1');
+  assert.equal(state.request, `${event.title}\n\n${event.body}`);
+  assert.deepEqual(state.build, { requestedBy: 'maintainer', name: 'v1.0', features: ['012', '015'], grants: [] });
+  assert.equal(state.phase, 'blocked');
+  assert.equal(state.preflight, undefined);
+  assert.match(platform.outputs.get('status')!, /Build not yet supported\./);
+  assert.match(platform.outputs.get('status')!, /Controls \(build\): `\/sdlc cancel` \(maintainer\)\.$/);
+  platform.reply('/sdlc cancel', 'requester');
+  platform.reply('/sdlc revise New scope', 'maintainer');
+  platform.reply('/sdlc retry', 'maintainer');
+  await controller.tick(123, event);
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  assert.equal(platform.locks.size, 1);
+  assert.deepEqual(platform.dispatched, []);
+  platform.reply('/sdlc cancel', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.locks.size, 0);
+});
+
+test('a label build survives later ticks until closure or removal of the build label', async () => {
+  for (const close of [true, false]) {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, specPolicy);
+    const event = buildEvent(platform);
+    await controller.tick(123, event);
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    if (close) platform.input.open = false;
+    else {
+      platform.input.labeled = true;
+      buildLabel(platform, false);
+    }
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'cancelled');
+    assert.equal(platform.locks.size, 0);
+    await controller.tick(123, event);
+    assert.equal(platform.stored!.state.phase, 'cancelled');
+  }
+});
+
+test('invalid and busy build requests leave no state and retries reuse one refusal per cause', async () => {
+  const platform = new FakePlatform();
+  const event = buildEvent(platform);
+  const controller = new Controller(platform, specPolicy);
+  for (let i = 0; i < 2; i++) await controller.tick(123, { ...event, body: '### Feature list\n12-15' });
+  assert.equal(platform.locks.size, 0);
+  assert.match(platform.outputs.get('build-refused')!, /feature numbers/);
+  platform.locks.set('locks/build.json', { owner: { kind: 'build', intake: 'comment', issueNumber: 9999 }, sha: 'lock' });
+  for (let i = 0; i < 2; i++) await controller.tick(123, event);
+  assert.match(platform.outputs.get('build-busy')!, /build #9999 \(comment intake\)/);
+  assert.equal(platform.outputs.size, 2);
+  assert.equal(platform.version, undefined);
+  assert.equal(platform.stored, undefined);
+});
+
+test('an interrupted lock create reuses the recorded writer and request on a later tick', async () => {
+  const platform = new FakePlatform();
+  const event = buildEvent(platform);
+  const create = platform.createLock.bind(platform);
+  platform.createLock = async (path, owner) => {
+    assert.deepEqual(platform.stored!.state.locks, { desired: [path], acquired: [] });
+    await create(path, owner);
+    throw new Error('Lost response');
+  };
+  await assert.rejects(new Controller(platform, specPolicy).tick(123, event), /Lost response/);
+  platform.createLock = create;
+  const restart = new Controller(platform, specPolicy);
+  await restart.tick(123, { ...event, actor: 'other', body: '### Release name\nchanged' });
+  await restart.tick(123);
+  assert.deepEqual(platform.stored!.state.build, { requestedBy: 'maintainer', grants: [] });
+  assert.deepEqual(platform.stored!.state.locks?.acquired, ['locks/build.json']);
+  assert.deepEqual([...platform.outputs.keys()], ['status']);
+  assert.deepEqual(platform.dispatched, []);
 });
 
 for (const [setting, controllerPolicy] of specSwitches) {

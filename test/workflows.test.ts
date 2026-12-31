@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
-import { costSchema, policySchema, resolvePolicy } from '../src/contracts.ts';
+import { costSchema, defaultBuildLabel, parseBuildRequest, policySchema, resolvePolicy } from '../src/contracts.ts';
 import { bundleFile } from '../src/source.ts';
 import { collectChanges } from '../src/worker.ts';
 
@@ -20,6 +20,15 @@ test('controller listens for intake, new commands, completion, and recovery even
   assert.equal(workflow.jobs.reconcile.environment, 'sdlc-controller');
   assert.match(workflow.jobs.reconcile.if, /SDLC_ENABLED/);
   assert.match(workflow.jobs.reconcile.if, /default_branch/);
+});
+
+test('the build form selects the default build label and the parser reads its generated headings', () => {
+  const form = parse(readFileSync('.github/ISSUE_TEMPLATE/agentic-build.yml', 'utf8'));
+  assert.deepEqual(form.labels, [defaultBuildLabel]);
+  const responses = new Map([['release', 'v1'], ['features', '12, 15'], ['notes', 'Release context']]);
+  const body = form.body.map((field: { id: string; attributes: { label: string } }) =>
+    `### ${field.attributes.label}\n\n${responses.get(field.id)}`).join('\n\n');
+  assert.deepEqual(parseBuildRequest(body, 'writer', 50), { requestedBy: 'writer', name: 'v1', features: ['012', '015'], grants: [] });
 });
 
 test('controller fails loudly when the worker actor gate cannot match the App', () => {

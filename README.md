@@ -19,9 +19,9 @@ or a later policy change. The committed policy has no `policy.spec` section, so
 intake starts only the `delivery` profile shown below. In spec mode, the same
 label starts a `spec_change` lifecycle. It always runs a baseline preflight with
 the spec check, even when `policy.preflight` is off or omitted. That preflight
-runs no code scan and no coverage measurement. The `build` profile
-exists, but build intake does not: the build label starts nothing yet. An issue
-with both labels gets one refusal comment and no lifecycle.
+runs no code scan and no coverage measurement. The separate build label
+registers a blocked `build` request in spec mode. An issue with both
+configured labels gets one refusal comment and no lifecycle.
 
 ```mermaid
 flowchart TD
@@ -176,8 +176,15 @@ also generate the controls for registered spec changes and builds. A spec
 change does not support amendments or maintenance. A build has the same
 restrictions and requires a current repository writer for **every** command.
 Issue authorship does not grant build access. `/sdlc build [name]` cannot
-start or resume work on an existing record. This does not enable build intake.
+start or resume work on an existing record. Comment intake is not available.
 See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
+
+In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)
+uses `agentic-SDLC-build` by default. A writer must apply the configured
+label. The controller records the request and takes the build lock. It
+then stops in `blocked` with **Build not yet supported.** No build job
+runs. A writer can use `/sdlc cancel` to release the lock. The committed
+policy does not enable spec mode.
 
 | Command | Who | Effect |
 | --- | --- | --- |
@@ -193,7 +200,8 @@ See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 | `/sdlc retry` | Repository writer | Retry an eligible block, including an exhausted PR feedback gate repair or a restored feature PR; cannot override a decision |
 | `/sdlc cancel` | Requester or writer | Stop the lifecycle permanently |
 
-Closing the issue or removing the intake label also cancels execution.
+Closing the issue cancels execution. Removing the matching label cancels
+only a lifecycle that started by label.
 In `pr_open`, the only possible command is `/sdlc address rN`. Use normal PR
 review for human feedback. Open a separate issue for work outside the approved
 plan. Neither `/sdlc amend` nor `/sdlc revise` can change the published plan.
@@ -224,8 +232,8 @@ comment on the issue, not the PR.
 
 ## Recovery
 
-For a spec change or build, use `/sdlc revise <feedback>` for a conflict
-or an unapproved decision. For a `spec_baseline_defect`, a human must repair
+For a spec change or a build with a frozen snapshot, use `/sdlc revise <feedback>`
+for a conflict or an unapproved decision. For a `spec_baseline_defect`, a human must repair
 the default branch. A writer then uses `/sdlc retry` to repeat preflight.
 See the [recovery matrix](docs/operations.md#recovery-matrix) for each limit.
 
@@ -354,8 +362,7 @@ configured App, trusted workflow revision, expected job, and exact source SHA.
 
 Spec changes and builds use [create-only locks](docs/architecture.md#spec-and-build-locks)
 on the same state branch. A cancelled owner keeps its locks while its PR is
-open or its publication is uncertain. Delivery does not take locks. The lock
-protocol does not enable spec or build intake.
+open or its publication is uncertain. Delivery does not take locks.
 
 Registered target repositories can request work without holding any controller
 credential: a pinned, permission-free caller workflow records the label event,
@@ -389,7 +396,7 @@ flag. In spec mode, the intake label starts a `spec_change` lifecycle, and the
 controller records that kind once: a later policy change cannot change it.
 Without the policy section, intake and delivery behave as before. The committed
 policy has no `policy.spec` section, so it still starts only delivery. The
-spec writing lifecycle and build intake are not available yet.
+spec writing lifecycle and build execution are not available yet.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their

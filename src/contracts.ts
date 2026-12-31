@@ -32,6 +32,7 @@ const buildLimits = {
   maxFiles: numberSchema.max(60), maxChangeBytes: numberSchema.max(1_000_000),
 };
 const paths = z.array(text.max(240)).min(1).max(60);
+export const defaultBuildLabel = 'agentic-SDLC-build';
 export const specPolicySchema = z.object({
   specPaths: paths.default(['specs/**']),
   derivedPaths: paths.default(['specs/*/requirements.json', 'specs/changes/**', '.sdlc/build-manifest.json']),
@@ -39,7 +40,7 @@ export const specPolicySchema = z.object({
   maxFeatures: numberSchema.default(50), maxRequirements: numberSchema.default(400), maxSpecBytes: numberSchema.default(400_000),
   maxRequirementChars: numberSchema.max(2000).default(2000), maxProposalChars: numberSchema.max(48_000).default(48_000),
   build: z.object({
-    label: text.max(50).default('agentic-SDLC-build'),
+    label: text.max(50).default(defaultBuildLabel),
     maxScopeRequirements: numberSchema.max(maxPlanRequirements).default(maxPlanRequirements),
     maxTasks: buildLimits.maxTasks.default(12), maxJobs: buildLimits.maxJobs.default(80),
     maxFiles: buildLimits.maxFiles.default(60), maxChangeBytes: buildLimits.maxChangeBytes.default(1_000_000),
@@ -89,7 +90,39 @@ export const buildStateSchema = z.object({
   features: features.min(1).optional(), name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(),
   requestedBy: text.max(100), grants: z.array(text.max(240)).max(60),
 }).strict();
-export type BuildState = z.infer<typeof buildStateSchema>;
+// An intake has no snapshot or authority to run jobs. Never substitute dummy hashes for a freeze.
+const buildRequestSchema = buildStateSchema.pick({ requestedBy: true, name: true, features: true })
+  .extend({ grants: z.tuple([]) });
+export type BuildRequest = z.infer<typeof buildRequestSchema>;
+export type BuildState = z.infer<typeof buildStateSchema> | BuildRequest;
+
+// A label can also be applied to a plain issue. Only the form fields select a release or partial build.
+export function parseBuildRequest(body: string, requestedBy: string, maxFeatures: number): BuildRequest | string {
+  const request: BuildRequest = { requestedBy, grants: [] };
+  const sections = body.replaceAll('\r\n', '\n').split(/^### (Release name|Feature list|Notes)[ \t]*$/im);
+  const seen = new Set<string>();
+  for (let index = 1; index < sections.length; index += 2) {
+    const field = sections[index]!.toLowerCase();
+    if (field === 'notes') break;
+    if (seen.has(field)) return 'Build refused: specify each build field only once.';
+    seen.add(field);
+    const value = sections[index + 1]!.trim();
+    if (field === 'release name') {
+      if (!value || !buildRequestSchema.shape.name.safeParse(value).success) {
+        return 'Build refused: use 1 to 40 letters, digits, dots, underscores or hyphens for the release name.';
+      }
+      request.name = value;
+    } else if (value && value !== '_No response_') {
+      const numbers = value.split(',').map(item => item.trim());
+      const limit = Math.min(50, maxFeatures);
+      if (numbers.length > limit || numbers.some(item => !/^\d+$/.test(item) || !numberSchema.safeParse(Number(item)).success)) {
+        return `Build refused: use 1 to ${limit} positive decimal feature numbers separated by commas.`;
+      }
+      request.features = [...new Set(numbers.map(item => String(Number(item)).padStart(3, '0')))].sort();
+    }
+  }
+  return request;
+}
 
 const dependencyFileSchema = z.object({
   path: text.max(240), archivePath: text.max(240), sha256: hashSchema,
@@ -410,6 +443,8 @@ const intakeEventSchema = z.object({
 
 export interface Intake {
   issueNumber: number;
+  // Legacy intake snapshots always represent the delivery label.
+  label?: string;
   actor: string;
   requester: string;
   title: string;
@@ -437,6 +472,7 @@ export function parseIntakeEvent(input: unknown, labels: string | Policy, specMo
   }
   return {
     issueNumber: issue.number,
+    ...(typeof labels !== 'string' && label.name !== labels.label ? { label: label.name } : {}),
     actor: sender.login,
     requester: issue.user.login,
     title: issue.title,
@@ -513,7 +549,7 @@ const lifecycleObjectSchema = z.object({
   schemaVersion: z.literal(2), issueNumber: numberSchema, target: targetRefSchema.optional(),
   kind: storedKind,
   intake: z.enum(['label', 'comment']).optional(),
-  spec: specStateSchema.optional(), build: buildStateSchema.optional(),
+  spec: specStateSchema.optional(), build: z.union([buildStateSchema, buildRequestSchema]).optional(),
   locks: z.object({
     desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50),
     retained: z.array(text.max(240)).max(50).optional(),
@@ -590,11 +626,12 @@ export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan
   const { spec, build, plan } = state;
   if (!spec && !build && !plan?.specProposal) return true;
   if (spec && (spec.features.length > limits.maxFeatures || Object.keys(spec.allocation).length > maxPlanRequirements)) return false;
-  if (build) {
+  if ((build?.features?.length ?? 0) > limits.maxFeatures) return false;
+  if (build && 'scope' in build) {
     const { added, modified, retired, rework } = build.scope;
     const ids = [...added, ...modified, ...retired];
     if (ids.length > limits.build.maxScopeRequirements || new Set(ids).size !== ids.length ||
-        rework.length > limits.maxFeatures || (build.features?.length ?? 0) > limits.maxFeatures) return false;
+        rework.length > limits.maxFeatures) return false;
   }
   const specProposal = plan?.specProposal;
   return (!specProposal || withinProposalBudget(specProposal, limits)) &&
@@ -609,6 +646,11 @@ function matchesLifecycleKind(state: Lifecycle): boolean {
   if (kind === 'delivery' && (state.locks || state.publishIntent || state.job?.specSha || state.job?.specHash ||
       state.evidence.some(item => item.specHash))) return false;
   const build = state.build;
+  if (build && !('scope' in build)) {
+    return !!state.intake && state.requester === build.requestedBy && ['blocked', 'cancelled'].includes(state.phase) &&
+      !state.resumePhase && !state.sequence && !state.job && !state.plan && !state.approval && !state.preflight &&
+      !state.tasks.length && !state.evidence.length && !state.amendment && !state.prNumber && !state.publishIntent && !state.prFeedback;
+  }
   if (build && (state.job?.specSha && state.job.specSha !== build.specSha ||
       state.job?.specHash && state.job.specHash !== build.specHash ||
       state.evidence.some(item => item.specHash && item.specHash !== build.specHash))) return false;

@@ -1,6 +1,6 @@
 import { unzipSync } from 'fflate';
 import { z } from 'zod';
-import { repositorySchema, shaSchema, type Intake } from './contracts.ts';
+import { defaultBuildLabel, repositorySchema, shaSchema, type Intake } from './contracts.ts';
 import type { Controller } from './controller.ts';
 import type { GitHub } from './github.ts';
 import { intakeDecision, labelPresence, resolveSpecMode } from './intake.ts';
@@ -16,7 +16,8 @@ export const maxInspectedRuns = 50;
 const maxProcessedRuns = 1000;
 const maxReceiptBytes = 1_000_000;
 const maxCallerBytes = 64_000;
-const placeholders = ['__CONTROL_REPOSITORY__', '__RECEIPT_REF__', '__LABEL__'] as const;
+const buildFilter = " || github.event.label.name == '__BUILD_LABEL__'";
+const placeholders = ['__CONTROL_REPOSITORY__', '__RECEIPT_REF__', '__LABEL__', buildFilter] as const;
 const safeLabel = /^[A-Za-z0-9](?:[A-Za-z0-9 ._:-]{0,48}[A-Za-z0-9])?$/;
 
 const login = z.string().min(1).max(100);
@@ -71,14 +72,19 @@ interface ReceiptRun {
 
 type Verdict = { kind: 'accept'; intake: Intake } | { kind: 'reject' | 'ignore' | 'defer'; reason: string };
 
-export function renderIntakeWorkflow(template: string, control: string, receiptRef: string, label: string): string {
+export function renderIntakeWorkflow(template: string, control: string, receiptRef: string, label: string,
+  buildLabel: string | null = defaultBuildLabel): string {
   repositorySchema.parse(control);
   shaSchema.parse(receiptRef);
   // The label is interpolated into a quoted workflow expression, so only characters that cannot escape it are allowed.
-  if (!safeLabel.test(label)) throw new Error('The intake label cannot be rendered safely into a workflow');
+  if (!safeLabel.test(label) || buildLabel !== null && !safeLabel.test(buildLabel)) {
+    throw new Error('The intake label cannot be rendered safely into a workflow');
+  }
   if (placeholders.some(placeholder => !template.includes(placeholder))) throw new Error('The intake template is missing a placeholder');
-  return template.replaceAll('__CONTROL_REPOSITORY__', control).replaceAll('__RECEIPT_REF__', receiptRef)
-    .replaceAll('__LABEL__', label);
+  // Removing only the second condition reproduces the original single-label caller byte for byte.
+  const source = buildLabel === null ? template.replace(buildFilter, '') : template;
+  return source.replaceAll('__CONTROL_REPOSITORY__', control).replaceAll('__RECEIPT_REF__', receiptRef)
+    .replaceAll('__LABEL__', label).replaceAll('__BUILD_LABEL__', buildLabel ?? '');
 }
 
 export function decodeReceiptArchive(bytes: Uint8Array): Receipt {
@@ -146,24 +152,26 @@ function screen(github: GitHub, target: Target, run: ReceiptRun): Verdict | unde
   return undefined;
 }
 
-async function callerMatches(github: GitHub, sha: string, expected: string): Promise<boolean> {
+type Caller = 'current' | 'legacy' | 'invalid';
+async function matchCaller(github: GitHub, sha: string, expected: string, legacy: string): Promise<Caller> {
   try {
     const { data } = await github.api.repos.getContent({ ...github.scope, path: intakeWorkflow, ref: sha });
-    if (Array.isArray(data) || data.type !== 'file' || data.size > maxCallerBytes) return false;
-    return Buffer.from(data.content, 'base64').toString('utf8').replaceAll('\r\n', '\n') === expected;
-  } catch (error) { if (missing(error)) return false; throw error; }
+    if (Array.isArray(data) || data.type !== 'file' || data.size > maxCallerBytes) return 'invalid';
+    const caller = Buffer.from(data.content, 'base64').toString('utf8').replaceAll('\r\n', '\n');
+    return caller === expected ? 'current' : caller === legacy ? 'legacy' : 'invalid';
+  } catch (error) { if (missing(error)) return 'invalid'; throw error; }
 }
 
-async function inspect(github: GitHub, target: Target, run: ReceiptRun, callers: Map<string, boolean>,
-  expected: string, now: number): Promise<Verdict> {
+async function inspect(github: GitHub, target: Target, run: ReceiptRun, callers: Map<string, Caller>,
+  expected: string, legacy: string, now: number): Promise<Verdict> {
   const reject = (reason: string): Verdict => ({ kind: 'reject', reason });
   // The caller decides which callee runs and with what inputs, so only the exact rendered template is trusted.
-  let matches = callers.get(run.head_sha);
-  if (matches === undefined) {
-    matches = await callerMatches(github, run.head_sha, expected);
-    callers.set(run.head_sha, matches);
+  let caller = callers.get(run.head_sha);
+  if (caller === undefined) {
+    caller = await matchCaller(github, run.head_sha, expected, legacy);
+    callers.set(run.head_sha, caller);
   }
-  if (!matches) return reject('the caller workflow differs from the rendered template');
+  if (caller === 'invalid') return reject('the caller workflow differs from the rendered template');
   const artifacts = (await github.api.paginate(github.api.actions.listWorkflowRunArtifacts, {
     ...github.scope, run_id: run.id, per_page: 100,
   })).filter(artifact => artifact.name === receiptArtifact);
@@ -179,6 +187,7 @@ async function inspect(github: GitHub, target: Target, run: ReceiptRun, callers:
   let receipt: Receipt;
   try { receipt = decodeReceiptArchive(new Uint8Array(response.data as ArrayBuffer)); }
   catch { return reject('the receipt artifact is malformed'); }
+  if (caller === 'legacy' && receipt.label !== github.policy.label) return reject('the legacy caller supports only the delivery label');
   const present = labelPresence([receipt.label], github.policy);
   if (receipt.repository.id !== target.id || receipt.action !== 'labeled' || !present.delivery && !present.build) {
     return reject('the receipt is not an intake-label event for this target');
@@ -192,6 +201,7 @@ async function inspect(github: GitHub, target: Target, run: ReceiptRun, callers:
     return { kind: 'ignore', reason: 'the build label needs spec mode, which this target has not enabled' };
   }
   return { kind: 'accept', intake: { issueNumber: receipt.issue.number, actor: receipt.sender.login,
+    ...(present.build ? { label: receipt.label } : {}),
     requester: receipt.issue.author, title: receipt.issue.title, body: receipt.issue.body } };
 }
 
@@ -200,8 +210,9 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
   template: string, now = new Date()): Promise<ReceiptOutcome[]> {
   if (github.target?.id !== target.id) throw new Error('Receipt polling requires the adapter bound to this target');
   if (!target.enabled) return [];
-  const expected = renderIntakeWorkflow(template, `${github.control.owner}/${github.control.repo}`,
-    target.intake.receiptRef, github.policy.label);
+  const control = `${github.control.owner}/${github.control.repo}`;
+  const expected = renderIntakeWorkflow(template, control, target.intake.receiptRef, github.policy.label, github.policy.spec?.build.label);
+  const legacy = renderIntakeWorkflow(template, control, target.intake.receiptRef, github.policy.label, null);
   const stored = await loadCursor(github, target);
   const cursor = stored?.cursor ?? { schemaVersion: 1, targetId: target.id, since: target.activatedAt, processed: [] };
   const clock = now.getTime();
@@ -212,7 +223,7 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
   });
   const processed = new Set(cursor.processed);
   const created = new Map<number, number>();
-  const callers = new Map<string, boolean>();
+  const callers = new Map<string, Caller>();
   const outcomes: ReceiptOutcome[] = [];
   let hold = clock - listingMarginMs;
   let inspected = 0;
@@ -232,7 +243,7 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
       if (inspected >= maxInspectedRuns) { defer('deferred', 'the receipt budget for this reconciliation is spent'); continue; }
       inspected++;
       if (!pinned) { await assertReceiptRef(github, target); pinned = true; }
-      verdict = await inspect(github, target, run, callers, expected, clock);
+      verdict = await inspect(github, target, run, callers, expected, legacy, clock);
     }
     if (verdict.kind === 'defer') { defer('deferred', verdict.reason); continue; }
     if (verdict.kind !== 'accept') {

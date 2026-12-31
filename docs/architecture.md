@@ -144,12 +144,13 @@ separate Actions jobs, not additional Copilot agents.
 
 This diagram shows `delivery`, the profile that the committed policy starts. Its
 baseline preflight follows `policy.preflight`, which the committed policy turns
-on. In spec mode, intake starts `spec_change` instead. A spec change always runs
+on. In spec mode, the delivery label starts `spec_change` instead. A spec change always runs
 its baseline preflight, even when `policy.preflight` is off or omitted, and that
 preflight is the spec check, not the scan (see
 [Security and Testing](#security-and-testing)).
 The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
-which has no intake yet. The registered lifecycle selects the profile. An
+which stops at [build lock acquisition](#spec-and-build-locks) before preflight.
+The registered lifecycle selects the profile. An
 omitted kind means `delivery`. Changing the policy cannot change an existing
 profile.
 
@@ -1194,7 +1195,7 @@ flowchart TD
     RecoveryPreflight["preflighting: baseline before research"]
 
     RecoveryActive -->|"Permitted pause or cancel request outside pr_open"| RecoveryInvalidate
-    RecoveryActive -->|"Issue closed or intake label removed"| RecoveryInvalidate
+    RecoveryActive -->|"Issue closed, or matching label removed for label intake"| RecoveryInvalidate
     RecoveryActive -->|"PR merged or closed during feedback"| RecoveryInvalidate
     RecoveryActive -->|"Outside push with no pending transition"| RecoveryInvalidate
     RecoveryActive -->|"Outside push during ready change or thread resolution"| RecoveryRollback["Confirm draft or reopen the original thread as needed"]
@@ -1376,6 +1377,7 @@ flowchart TD
   `/sdlc revise`. A full revision always starts again from the same check.
 - **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel
   a delivery or spec change. A build requires a writer for all three.
+  A build without a frozen snapshot permits cancellation only.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
   budgets, and rejects unresolved structured decisions or exhausted recoveries
@@ -1575,8 +1577,8 @@ A lifecycle for a registered foreign target is stored as
 adapter rejects a record loaded from, saved to, or dispatched under another target's
 path. That branch is initialized with an isolated root commit, separate from feature
 history. Delivery uses `agentic/epic-<number>-v<version>`. A `spec_change`
-lifecycle uses `agentic/spec-<number>-v<version>` from intake, and the state
-contract reserves `agentic/build-<number>-v<version>` for `build`. The controller checks the
+lifecycle uses `agentic/spec-<number>-v<version>` from intake. A build request
+uses `agentic/build-<number>-v1`. The controller checks the
 kind and issue number even during a revision. A revision can select the next
 version before the new plan exists. An amendment keeps the current branch
 until approval. The controller creates a branch only when it publishes an
@@ -1599,6 +1601,13 @@ it owns, and checks the unprocessed command again. A revision keeps the locks
 until the next approval recalculates the set. A rejected approval keeps only
 the overlap. A provisional build that loses a race gets a refusal comment.
 The controller deletes only that provisional record, with its recorded SHA.
+
+A new build request has a writer, optional release name and feature list,
+and no grants. It has no frozen scope or hashes. State validation permits
+this form only in `blocked` or `cancelled`, with no job, plan, evidence,
+or publication. It cannot resume or revise into a worker stage. A writer
+can cancel it. A comment-started record does not need a label, including
+during publication recovery. Closing the issue cancels either intake route.
 
 The serialized controller counts the feature directory against
 `policy.spec.maxFeatures`. It takes paths in sorted order without waiting.
@@ -2014,7 +2023,7 @@ separate billing controls.
 A registered target repository holds no controller credentials. Its only SDLC
 file is `.github/workflows/sdlc-intake.yml`, rendered from
 [the caller template](../.github/sdlc/templates/sdlc-intake.yml). On an
-`issues: labeled` event for the intake label, that caller runs the
+`issues: labeled` event for either configured label, that caller runs the
 [receipt workflow](../.github/workflows/sdlc-intake-receipt.yml) from this
 repository, pinned to a full commit SHA. The receipt job has no permissions and
 no secrets: it copies an allowlisted snapshot of the event (action, label,
@@ -2033,7 +2042,8 @@ receipt is accepted only when every check below holds:
   the receipt workflow at the registered `receiptRef` from this control repository.
 - The caller file at the run's commit is byte-identical, after line-ending
   normalization, to the template rendered with this repository, `receiptRef`, and
-  the policy label.
+  both label filters. The exact legacy rendering with only the original
+  label is valid for that label only.
 - `receiptRef` is an ancestor of, or equal to, the control default branch. A
   commit reachable only through a fork network cannot be registered as the pin.
 - Exactly one unexpired `sdlc-intake` artifact exists, within the size limit, and
@@ -2043,15 +2053,16 @@ receipt is accepted only when every check below holds:
 
 An accepted receipt is only an intake request. It passes through the same
 `tick` as a local label: the controller rereads the target issue, and starts a
-lifecycle only when the issue is open, still labeled, authored by the snapshot's
-requester, and the sender currently has write access to the target. The kind
+lifecycle only when the issue is open, still carries the event label, has the
+same author, and the sender currently has write access to the target. The kind
 comes from the same label mapping as a local event. For the intake label, the
 `spec` flag of the registry entry (missing means `false`) selects `spec_change`
 or `delivery`. A receipt carries one label, so the controller finds a second
 label when it rereads the issue. An issue with both labels gets one refusal
 comment in the target and no lifecycle. A receipt for the build label from a
-target without the flag is ignored. The rendered caller starts only for the
-intake label, so no build receipt exists yet.
+target without the flag is ignored.
+For a build, the sender becomes the requester. A different live label
+cannot convert a receipt into another kind of request.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -2062,7 +2073,7 @@ sequenceDiagram
   participant CriControl as "Controller"
   participant CriState as "State branch"
 
-  CriWriter->>CriTarget: Apply the intake label to an open issue
+  CriWriter->>CriTarget: Apply the delivery or build label to an open issue
   CriTarget-)CriReceipt: Rendered caller invokes the SHA-pinned callee
   CriReceipt->>CriTarget: Upload the allowlisted event snapshot artifact
   CriControl->>CriControl: Mint a token for this target ID only
@@ -2071,15 +2082,18 @@ sequenceDiagram
     loop Each new run, up to the inspection budget
     CriControl->>CriControl: Screen event, path, repository, attempt, actor, and pinned callee
       opt Screen passed
-      CriControl->>CriTarget: Compare the caller at the run commit with the rendered template
+      CriControl->>CriTarget: Match the exact current or legacy caller at the run commit
       CriControl->>CriTarget: Download and validate the receipt artifact
       end
       opt Receipt authenticated
-      CriControl->>CriTarget: Recheck issue state, author, labels, and writer access
-        alt Both intake labels are present
+      CriControl->>CriTarget: Recheck issue state, author, event label, and writer access
+        alt Authorized request with both intake labels present
         CriControl->>CriTarget: Post one refusal comment and create no lifecycle
-        else One label maps to a kind
-        CriControl->>CriState: Create the target lifecycle of that kind under targets/ID/issues
+        else Eligible build request in spec mode
+        CriControl->>CriState: Acquire the target build lock or refuse if busy
+        CriControl->>CriState: On success retain a blocked build request without a job
+        else Eligible delivery or spec change
+        CriControl->>CriState: Create the target lifecycle under targets/ID/issues
         end
       end
     end

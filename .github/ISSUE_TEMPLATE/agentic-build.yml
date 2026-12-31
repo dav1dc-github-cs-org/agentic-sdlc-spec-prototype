@@ -1,0 +1,24 @@
+name: Agentic Build
+description: Request a build from the spec set. A repository writer must apply the label.
+title: "[Build] "
+labels: [agentic-SDLC-build]
+body:
+  - type: input
+    id: release
+    attributes:
+      label: Release name
+      description: Use 1 to 40 letters (A-Z or a-z), digits, dots, underscores, or hyphens.
+      placeholder: "v1.2"
+    validations:
+      required: true
+  - type: input
+    id: features
+    attributes:
+      label: Feature list
+      description: For a partial build, enter up to 50 positive feature numbers separated by commas. Leave blank for all features.
+      placeholder: "12, 15"
+  - type: textarea
+    id: notes
+    attributes:
+      label: Notes
+      description: Give any additional context. Do not include credentials or secrets.

@@ -1,6 +1,7 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
-import { assertReportFor, reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Report } from './contracts.ts';
+import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
+  type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
 import { changeAuthority, validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
@@ -15,7 +16,7 @@ import {
   type Task,
 } from './lifecycle.ts';
 import { afterGate, afterTasks, isCheck, profileFor, runsBaselinePreflight, stageForPhase } from './profiles.ts';
-import { intakeDecision, refusalText, resolveSpecMode } from './intake.ts';
+import { intakeDecision, labelPresence, refusalText, resolveSpecMode } from './intake.ts';
 
 export interface Issue {
   number: number;
@@ -23,7 +24,7 @@ export interface Issue {
   body: string;
   author: string;
   open: boolean;
-  // The delivery label, which keeps a delivery or spec-change lifecycle alive.
+  // The label for the stored kind, or the delivery label when checking a new intake.
   labeled: boolean;
   // The build label; set only when the policy configures spec mode.
   buildLabeled?: boolean;
@@ -43,7 +44,7 @@ export class RetryablePlatformError extends Error {
 }
 
 export interface Platform extends LockStore {
-  issue(number: number): Promise<Issue>;
+  issue(number: number, kind?: Lifecycle['kind']): Promise<Issue>;
   comments(number: number): Promise<Comment[]>;
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
@@ -124,27 +125,44 @@ export class Controller {
     if (record?.needsMigration) await this.platform.save(record);
     // Returning here still finds the stored record, so a relabel or a new receipt cannot start a second lifecycle.
     if (record && quiescent(record.state)) return;
-    const issue = await this.platform.issue(number);
+    const issue = await this.platform.issue(number, record?.state.kind);
     if (!record) {
       if (!intake || intake.issueNumber !== number || !issue.open) return;
       const decision = intakeDecision({ delivery: issue.labeled, build: this.policy.spec !== undefined && issue.buildLabeled === true },
         this.specMode);
-      // The build lifecycle is started by its own intake task, so the build label creates no state here.
-      if (decision.action === 'ignore' || decision.action === 'build' ||
+      // A writer's event for one label cannot authorize a later switch to the other label.
+      const event = labelPresence([intake.label ?? this.policy.label], this.policy);
+      const matches = event.delivery && issue.labeled || event.build && issue.buildLabeled;
+      if (decision.action === 'ignore' || !matches ||
           issue.author.toLowerCase() !== intake.requester.toLowerCase() || !await this.platform.canWrite(intake.actor)) return;
       if (decision.action === 'refuse') {
         // One idempotent comment names the conflict; no state exists, so a later single label starts normally.
         await this.platform.comment(number, 'intake-refused', refusalText(this.policy.label, this.policy.spec!.build.label));
         return;
       }
+      let initial: 'delivery' | 'spec_change' | BuildRequest;
+      if (decision.action === 'build') {
+        const build = parseBuildRequest(intake.body, intake.actor, this.policy.spec!.maxFeatures);
+        if (typeof build === 'string') {
+          await this.platform.comment(number, 'build-refused', build);
+          return;
+        }
+        initial = build;
+      } else initial = decision.kind;
       const baseline = await this.platform.baseline();
       record = { state: createLifecycle(number, intake.requester,
         this.requestText(intake.title, intake.body), baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target,
-        decision.kind) };
+        initial) };
+      if (record.state.kind === 'build') {
+        if (await acquireBuildLock(this.platform, record)) return;
+        await this.status(record.state);
+        return;
+      }
       if (this.baselinePreflight(record.state)) enterPreflight(record.state, 'baseline', 'researching');
       await this.platform.save(record);
     }
     const state = record.state;
+    const intakeCancelled = !issue.open || state.intake !== 'comment' && !issue.labeled;
     await this.reconcileCosts(record);
     let recovered: number | undefined;
     let publication: PublicationState = 'none';
@@ -152,7 +170,7 @@ export class Controller {
       recovered = await this.platform.findPublication(state);
       if (recovered) publication = await this.platform.pullRequest(recovered);
       // An open PR still needs the idempotent review and check before normal publication can finish.
-      if (!recovered || publication !== 'open' || terminalPhases.includes(state.phase) || !issue.open || !issue.labeled) {
+      if (!recovered || publication !== 'open' || terminalPhases.includes(state.phase) || intakeCancelled) {
         state.prNumber = recovered;
         delete state.publishIntent;
         await this.platform.save(record);
@@ -179,7 +197,7 @@ export class Controller {
       if (await this.stopIfClosed(record, disposition)) return;
       if (state.locks) await this.syncLocks(record, disposition);
     }
-    if (!issue.open || !issue.labeled) {
+    if (intakeCancelled) {
       if (state.phase !== 'cancelled') await this.interrupt(record, 'cancelled');
       await this.status(state);
       return;

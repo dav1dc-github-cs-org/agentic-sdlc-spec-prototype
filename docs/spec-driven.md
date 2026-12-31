@@ -549,18 +549,17 @@ when `policy.spec` exists. A registered target is in spec mode when
 `policy.spec` exists and its registry entry has `spec: true`. A missing flag
 means `false`. Without `policy.spec`, the policy defines no build label, so a
 label of that name is an ordinary label and the intake label starts `delivery`.
-Build intake is not implemented. A lifecycle for the `build` row does not
-start yet.
+The `build` row registers a [blocked request](#build) only.
 
 Register the kind at intake. A later policy change or a worker input cannot
-change it. A delivery record keeps its absent `kind`. An absent `intake`
-means `label`. Closing the issue cancels either intake route. Removing the
+change it. Delivery keeps its original record format without `kind` or
+`intake`. An absent `intake` means `label`. Closing the issue cancels either intake route. Removing the
 matching label cancels only a label-started run. The plan comment and the
-status comment name the kind of a spec change.
+status comment name the kind of a spec change. A build status names its kind.
 
 A refusal is one controller comment that names both labels. The controller
-posts it only for an authorized intake: an open issue, a requester who wrote
-the issue, and an actor with write access, taken from a live label event or an
+posts it only for an authorized intake: an open issue, a matching issue
+author and event label, and an actor with write access, taken from a live label event or an
 authenticated receipt. A refusal writes no state, and a second event posts no
 second comment. After one label is removed, a repository writer applies the
 label of the wanted lifecycle again. A receipt carries one label, so the
@@ -571,8 +570,7 @@ Discovery lists open issues that have the intake label or, when `policy.spec`
 exists, the build label. This keeps lifecycles moving, but it cannot start one,
 because only a live event or an authenticated receipt shows who applied the
 label. After a missed label event, remove the label and apply it again.
-Discovery also cannot recover a missed build comment. Post `/sdlc build` again
-if the first comment did not start a build.
+Comment intake is not available yet.
 
 ### Spec change
 
@@ -669,6 +667,20 @@ requires a new plan. After a verified merge, report "Spec merged. Not yet built.
 
 ### Build
 
+**Current implementation.** In spec mode, a human writer can apply
+`policy.spec.build.label` to an open issue. The [build form](../.github/ISSUE_TEMPLATE/agentic-build.yml)
+uses the default label. A plain issue can omit the release name and feature
+list. The controller reads the [form fields](#layout-and-names) from the
+label event or authenticated receipt, not from a later edit. An invalid
+field results in a refusal before lock acquisition. Notes do not set scope.
+
+The controller records `intake: label`, `kind: build`, the writer as
+`build.requestedBy`, and branch name `agentic/build-<N>-v1`. It acquires the
+build lock and stops in `blocked` with **Build not yet supported.**
+There is no snapshot, grant, preflight, job, or branch publication.
+Only a writer can use `/sdlc cancel`. The following diagram describes the
+planned stages, including comment intake and the freeze.
+
 ```mermaid
 flowchart TD
   Start["Writer starts a build by label or /sdlc build"] --> Lock{"Build lock available?"}
@@ -764,7 +776,7 @@ merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
 [Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
 preflight, synthesized work and publication gates. Intake starts `delivery`,
 and it starts `spec_change` in spec mode. The `build` column describes the
-profile for later build intake and work. A missing implementation cannot
+planned stages after intake. A missing implementation cannot
 satisfy a gate.
 
 | Step | `delivery` | `spec_change` | `build` |
@@ -858,7 +870,8 @@ Bind a valid start to the open issue's title and body at that time. Reject
 Targets use the label route until authenticated comment receipts have a
 separate security review.
 
-The table covers existing records. It does not enable build intake. It
+The table covers existing records. A build without a frozen snapshot
+permits only writer cancellation. The table
 reserves `pr_open` revision for spec changes. Until spec publication can
 close and supersede the old PR, the controller refuses that operation and
 does not list it in the controls.

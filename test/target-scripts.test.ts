@@ -284,6 +284,44 @@ test('verify passes for a ready target, normalizing CRLF line endings in the cal
   assert.match(result.stdout, /Intake stays off until/);
 });
 
+test('a legacy caller passes verification and setup offers an upgrade without repinning', { skip }, () => {
+  const table = ready();
+  table[`GET ${callerPath}?ref=main`] = content(caller.replace(" || github.event.label.name == 'agentic-SDLC-build'", ''));
+  table[`GET repos/${control}/contents/.github/sdlc/policy.json?ref=${head}`] =
+    content(JSON.stringify({ label, spec: { build: { label: 'Build release' } } }));
+  const verify = run(verifyScript, ['--target', target], table, registry(entry()));
+  assert.equal(verify.status, 0, verify.stdout + verify.stderr);
+  assert.match(verify.stdout, /legacy single-label caller; upgrade available/);
+  assert.deepEqual(verify.writes, []);
+  const setup = run(setupScript, ['--target', target, '--apply'], table, registry(entry()));
+  assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+  assert.match(setup.stdout, /upgrade available/);
+  assert.equal(setup.after, setup.before);
+  const file = setup.writes.find(call => call.path === callerPath);
+  assert.equal(Buffer.from(String(file?.body?.content), 'base64').toString('utf8'),
+    renderIntakeWorkflow(template, control, head, label, 'Build release'));
+});
+
+test('a spec target with the current caller needs the configured build label', { skip }, () => {
+  const registered = registry(entry({ spec: true }));
+  const table = ready(registered);
+  const build = 'Build release';
+  table[`GET repos/${control}/contents/.github/sdlc/policy.json?ref=${head}`] =
+    content(JSON.stringify({ label, spec: { build: { label: build } } }));
+  table[`GET ${callerPath}?ref=main`] = content(renderIntakeWorkflow(template, control, head, label, build));
+  const missing = run(verifyScript, ['--target', target], table, registered);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /Create label 'Build release'/);
+  assert.deepEqual(missing.writes, []);
+  const setup = run(setupScript, ['--target', target, '--apply'], table, registered);
+  assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+  assert.deepEqual(writeKeys(setup.writes), [`POST repos/${target}/labels`]);
+  assert.equal(setup.writes[0]?.body?.name, build);
+  table[`GET repos/${target}/labels/${encodeURIComponent(build)}`] = { body: { name: build } };
+  const verified = run(verifyScript, ['--target', target], table, registered);
+  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+});
+
 test('verify fails when the caller differs from the rendered template', { skip }, () => {
   const table = ready();
   table[`GET ${callerPath}?ref=main`] = content(`${caller}# edited\n`);

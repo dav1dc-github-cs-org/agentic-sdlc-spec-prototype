@@ -11,5 +11,5 @@ permissions: {}
 
 jobs:
   receipt:
-    if: github.event.label.name == '__LABEL__'
+    if: github.event.label.name == '__LABEL__' || github.event.label.name == '__BUILD_LABEL__'
     uses: __CONTROL_REPOSITORY__/.github/workflows/sdlc-intake-receipt.yml@__RECEIPT_REF__
