@@ -790,7 +790,7 @@ the control repository's `.specify` revision used by the job.
 
 ### Command and authority matrix
 
-Use one table for authorization and the status comment's controls. Check
+Use the [command table](../src/commands.ts) for authorization and the status comment's controls. Check
 kind, role, and phase before any effect. Reject a missing entry. "Writer"
 means a repository writer. Each command needs a new, unedited human comment.
 
@@ -813,6 +813,11 @@ Bind a valid start to the open issue's title and body at that time. Reject
 `resume` or `retry`. Start with comments in the control repository only.
 Targets use the label route until authenticated comment receipts have a
 separate security review.
+
+The table covers existing records. It does not enable build intake. It
+reserves `pr_open` revision for spec changes. Until spec publication can
+close and supersede the old PR, the controller refuses that operation and
+does not list it in the controls.
 
 ### Lock recovery and publication
 
@@ -852,7 +857,7 @@ separate security review.
 | `spec_conflict` | Two spec changes overlap. | Identify the affected feature. Reject stale approval or block publication and require revision. |
 | `spec_baseline_defect` | The spec set on the default branch is invalid. | Block and identify the rule and path. A human repairs the branch. A writer uses `/sdlc retry` to check again. |
 
-The [recovery matrix](https://github.com/dav1dc-github-cs-org/agentic-sdlc-spec-prototype/issues/25)
+The [recovery matrix](operations.md#recovery-matrix)
 defines routing and attempt limits. For either new kind, an approval conflict
 or an ungranted decision blocks with `/sdlc revise` rather than an automatic
 amendment. Maintenance cannot repair the constitution, specs, or derived files.

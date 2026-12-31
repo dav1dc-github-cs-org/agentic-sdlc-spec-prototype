@@ -1,9 +1,9 @@
-import { changeAuthority, isImmutableTest, isProtectedPath, isReservedForSpec, isSafePath, maintenanceForbidden,
+import { assessChanges, changeAuthority, isImmutableTest, isProtectedPath, isReservedForSpec, isSafePath, maintenanceForbidden,
   validateChanges } from './changes.ts';
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
 import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
 import { assertApproved, branchFor, nextTask, previousPlanVersion, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
-import { isCheck } from './profiles.ts';
+import { isCheck, profileFor } from './profiles.ts';
 
 export function enterPreflight(state: Lifecycle, kind: NonNullable<Lifecycle['preflight']>['kind'],
   resumePhase: NonNullable<Lifecycle['preflight']>['resumePhase'], sourceSha = state.headSha): void {
@@ -23,6 +23,7 @@ export function activateVendorRepair(state: Lifecycle): boolean {
 }
 
 export function validateMaintenance(state: Lifecycle, changes: Change[], policy: Policy): Recovery {
+  if (!profileFor(state.kind).amendments) throw new Error('Only delivery can propose maintenance for exact diagnosed baseline files');
   const recovery = state.recoveries?.find(item => item.id === state.maintenanceRecovery);
   if (!recovery || recovery.status !== 'waiting_maintainer' || !recovery.maintenanceBase || state.job?.stage !== 'maintain') {
     throw new Error('No registered maintenance proposal');
@@ -275,9 +276,10 @@ export function resolveBlocker(blocker: Blocker, policy: Policy, state: Lifecycl
     return { ...blocker, paths, category: 'unsafe_output', scope: 'repository' };
   }
   if (blocker.category === 'unsafe_output') return { ...blocker, paths, scope: 'repository' };
-  if (blocker.category === 'capability_gap') return { ...blocker, paths };
+  if (blocker.category !== 'candidate_defect' && blocker.category !== 'baseline_defect') return { ...blocker, paths };
   const [kind, context] = changeAuthority(state, baselineTests);
   const immutable = paths.some(path => isProtectedPath(path, policy) ||
+    kind === 'spec_change' && !assessChanges([{ path, content: '' }], 'code', policy, kind, context).allowed ||
     kind === 'build' && isReservedForSpec(path, policy) ||
     isImmutableTest(path, policy, kind, context));
   if (immutable && blocker.category === 'candidate_defect') {
@@ -298,11 +300,60 @@ export function recoveryFingerprint(blocker: Blocker, taskId: string | null): st
       .sort((first, second) => JSON.stringify(first).localeCompare(JSON.stringify(second))) });
 }
 
+export function exhaustedFeedbackRepair(state: Lifecycle, recovery: Recovery): boolean {
+  return state.prFeedback?.status === 'repairing' && recovery.status === 'exhausted' && recovery.action === 'repair' &&
+    recovery.job.taskId === null && recovery.job.stage !== 'code' && recovery.job.planHash === state.prFeedback.planHash;
+}
+
+export function baselineRecheck(state: Lifecycle, recovery: Recovery): boolean {
+  return !!state.kind && state.resumePhase === 'preflighting' && state.preflight?.kind === 'baseline' &&
+    recovery.resumePhase === 'preflighting' && recovery.blocker.category === 'spec_baseline_defect' &&
+    recovery.status === 'rejected';
+}
+
+export function recoveryGuidance(state: Lifecycle, recovery: Recovery, policy: Policy): string {
+  const { action, blocker, status } = recovery;
+  const profile = profileFor(state.kind);
+  const revise = profile.writerOnly ? 'A writer can use `/sdlc revise <feedback>`.' :
+    'The requester or a writer can use `/sdlc revise <feedback>`.';
+  if (status === 'active') return `Automatic limit: ${policy.maxJobAttempts} attempts per recovery` +
+    (action === 'repair' ? ` and ${policy.maxRepairs} repairs per lifecycle` : '') + '. Identical deterministic remedies cannot repeat.';
+  if (state.prFeedback) return exhaustedFeedbackRepair(state, recovery) ? 'A writer can use `/sdlc retry` for the same feedback repair.' :
+    'Review the pull request. Feedback cannot change the approved scope or baseline.';
+  switch (blocker.category) {
+    case 'spec_baseline_defect':
+      return 'A human must repair the default branch. Only a human can repair the constitution. ' +
+        'Run `npm run spec:derive` for derived requirements. ' +
+        (baselineRecheck(state, recovery) ? 'Then a writer can use `/sdlc retry` to repeat preflight.' : revise);
+    case 'spec_conflict':
+      return `Resolve the overlap in ${blocker.paths.join(', ') || 'the affected feature'}. ${revise}`;
+    case 'spec_defect':
+      return state.kind === 'build' ? `Do not edit specs in a build. Proposed spec change issue: ${blocker.constraint}. ` +
+        'After the spec change merges, a writer can use `/sdlc revise <feedback>`.' : `Correct the proposed spec. ${revise}`;
+    case 'baseline_defect':
+      return action === 'maintain' ? 'A writer must review the separate maintenance proposal before publication.' :
+        `A human must repair the default branch. Use \`npm run spec:derive\` for derived requirements. ${revise}`;
+    case 'capability_gap':
+      return `A maintainer must supply the prerequisite. ${revise}`;
+    case 'approval_conflict':
+    case 'decision_required':
+      return profile.amendments && state.approval ? `An amendment requires explicit human approval. ${revise}` : revise;
+    case 'unsafe_output':
+      return `No changes were applied. Review the rejected output. ${revise}`;
+    default:
+      return `Automatic recovery stopped. Check the remaining budgets. ${revise}`;
+  }
+}
+
 export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy: Policy,
   baselineTests: readonly string[], at: string): Recovery {
   if (!report.blocker) throw new Error('Structured recovery requires a blocker');
+  const profile = profileFor(state.kind);
   const blocker = resolveBlocker(report.blocker, policy, state, baselineTests);
-  if (job.purpose === 'baseline_preflight' && !blocker.category.startsWith('spec_') &&
+  const conflict = blocker.category === 'approval_conflict' || blocker.category === 'decision_required';
+  if (blocker.category.startsWith('spec_') || !profile.amendments && (conflict || blocker.category === 'baseline_defect')) {
+    blocker.scope = 'repository';
+  } else if (job.purpose === 'baseline_preflight' &&
       !['unsafe_output', 'transient', 'incomplete_work', 'capability_gap'].includes(blocker.category)) {
     blocker.category = 'baseline_defect';
     blocker.scope = 'repository';
@@ -319,10 +370,12 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
     state.recoveries.push(recovery);
   }
   recovery.blocker = blocker;
+  const decision = profile.amendments ? 'amend' : 'reject';
+  const maintenance = profile.amendments && !blocker.paths.some(path => maintenanceForbidden(path, policy, state.kind));
   recovery.action = ({
     transient: 'retry', candidate_defect: 'repair', incomplete_work: 'continue',
-    approval_conflict: 'amend', decision_required: 'amend', capability_gap: 'prerequisite',
-    baseline_defect: 'maintain', unsafe_output: 'reject',
+    approval_conflict: decision, decision_required: decision, capability_gap: 'prerequisite',
+    baseline_defect: maintenance ? 'maintain' : 'prerequisite', unsafe_output: 'reject',
     spec_defect: 'reject', spec_conflict: 'reject', spec_baseline_defect: 'reject',
   } as const)[blocker.category];
   if (report.split && blocker.category === 'incomplete_work') {
@@ -371,7 +424,8 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
     state.resumePhase = recovery.resumePhase;
     state.phase = task && nextTask(state) ? 'coding' : 'blocked';
     if (state.phase === 'coding') state.feedback = '';
-    state.error = `Recovery ${recovery.id} (${recovery.status}): ${report.summary}`.slice(0, 12000);
+    const guidance = state.kind ? `${recoveryGuidance(state, recovery, policy)} ` : '';
+    state.error = `Recovery ${recovery.id} (${recovery.status}): ${guidance}${report.summary}`.slice(0, 12000);
   }
   if (recovery.action === 'maintain' && !recovery.maintenance && job.stage !== 'maintain') {
     // A foreign target's repair applies to its own default branch, which the control revision does not describe.
@@ -381,7 +435,8 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
     state.phase = 'maintaining';
     state.feedback = `Prepare a proposed baseline repair only. Do not modify the source checkout or publish it.\n${JSON.stringify(blocker)}`.slice(0, 24000);
   }
-  if (state.phase !== 'preflighting') state.preflight = undefined;
+  if (state.phase !== 'preflighting' && !(blocker.category === 'spec_baseline_defect' &&
+      job.purpose === 'baseline_preflight')) state.preflight = undefined;
   if (Buffer.byteLength(JSON.stringify(state, null, 2)) > 900_000) throw new Error('Recovery state storage budget exceeded');
   return recovery;
 }

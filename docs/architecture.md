@@ -9,7 +9,8 @@ The scope is one control repository, Node.js/TypeScript, and sequential coding
 tasks. The control repository can also serve registered target repositories: it
 authenticates their intake receipts, runs workers against their source, and
 publishes their PRs (see [Cross-Repository Intake](#cross-repository-intake)).
-The diagrams show delivery under the committed policy. They do not prove a successful
+The diagrams show delivery under the committed policy. Recovery also shows
+the rules for registered spec changes and builds. They do not prove a successful
 live deployment. See [operations.md](operations.md) for activation, credentials,
 branch protection, and the first live pilot.
 
@@ -98,7 +99,7 @@ flowchart TD
     ArchController -->|"Only publish a ready head after all required gates"| ArchPR
     ArchPR -->|"Optional: poll Copilot review and check on the published head"| ArchController
     ArchTargetCode -->|"Same optional feedback from the registered target"| ArchController
-    ArchController -->|"Exact maintainer patch-hash command only"| ArchMaintenance
+    ArchController -->|"Delivery only: exact maintainer patch-hash command"| ArchMaintenance
     ArchController -->|"Plans and progress"| ArchIssue
 ```
 
@@ -428,7 +429,7 @@ sequenceDiagram
     else Human approves the displayed plan
     ApHuman->>ApIssue: New standalone /sdlc approve vN comment
     ApIssue-)ApControl: New comment event
-    ApControl->>ApControl: Check author, version, hash, issue text, and trusted revision
+    ApControl->>ApControl: Check kind, command, role, phase, version, hash, issue text, and trusted revision
         alt Approval is valid
       ApControl->>ApState: Bind actor and comment to plan hash
       ApControl->>ApState: Repin the base to the approved revision
@@ -437,7 +438,7 @@ sequenceDiagram
       ApControl->>ApIssue: Reject command without starting implementation
         end
     end
-    opt Scoped amendment of an approved plan before PR publication
+    opt Delivery only: scoped amendment of an approved plan before PR publication
     ApControl->>ApState: Retain source and tasks and snapshot new scope and baseline
     ApControl-)ApWorker: Propose exact amendment from approved plan and revision history without approving it
     ApWorker-->>ApControl: Versioned plan and structured permissions
@@ -466,6 +467,12 @@ sequenceDiagram
       end
     end
 ```
+
+The [authority table](../src/commands.ts) and state checks govern both command
+execution and the controls on the issue. An absent rule denies access. Build
+commands require current write access, even for `build.requestedBy`. A
+non-writer's `/sdlc build` gets no reply or state write. A writer cannot
+use it on an existing record, even when paused. The following describes delivery.
 
 Only new, unedited human comments with standalone recognized commands are
 processed, once per comment ID. Before publication the requester may approve or revise after
@@ -635,7 +642,7 @@ sequenceDiagram
         HwControl->>HwBranch: Publish only the matching tree without force
         HwControl->>HwState: Invalidate old proof and revalidate retained tasks
           end
-          opt Maintenance proposal stage
+          opt Delivery maintenance proposal stage
         HwControl->>HwState: Retain a separate patch proposal and wait for a writer hash command
         Note over HwControl,HwBranch: Maintenance pass does not publish feature changes or satisfy a gate
           end
@@ -1193,8 +1200,11 @@ flowchart TD
     RecoveryFindings -->|"Repository-wide capability prerequisite"| RecoveryPrerequisite
     RecoveryPrerequisite -->|"No unrelated ready work"| RecoveryBlocked
     RecoveryReadyTask --> RecoveryActive
-    RecoveryFindings -->|"Before PR: approval conflict or ungranted decision after ready work finishes"| RecoveryAmend
-    RecoveryFindings -->|"Before PR: verified immutable baseline defect"| RecoveryMaintain
+    RecoveryFindings -->|"Delivery before PR: eligible conflict or ungranted decision after ready work finishes"| RecoveryAmend
+    RecoveryFindings -->|"Delivery before PR: eligible immutable baseline defect"| RecoveryMaintain
+    RecoveryFindings -->|"Spec change or build: approval conflict, ungranted decision, spec defect or overlap"| RecoveryBlocked
+    RecoveryFindings -->|"Spec change or build: baseline defect requires human repair"| RecoveryBlocked
+    RecoveryBlocked -->|"Spec baseline preflight only: human repairs default branch, writer retries"| RecoveryPreflight
     RecoveryFindings -->|"Feedback requires new scope or baseline changes"| RecoveryBlocked
     RecoveryFindings -->|"Unsafe output or exhausted budget"| RecoveryBlocked
     RecoveryFindings -->|"Decision needed but no eligible automatic proposal"| RecoveryBlocked
@@ -1212,7 +1222,7 @@ flowchart TD
     RecoveryActive -->|"Issue, base branch, or protected paths changed"| RecoveryInvalidate
     RecoveryBlocked -->|"Eligible legacy or infrastructure retry, or feedback retry after the cause is fixed"| RecoveryRetry
     RecoveryBlocked -->|"Writer retries eligible exhausted feedback gate repair"| RecoveryCode
-    RecoveryBlocked -->|"Before PR: scoped amendment command with an approved plan"| RecoveryAmend
+    RecoveryBlocked -->|"Delivery before PR: scoped amendment command with an approved plan"| RecoveryAmend
     RecoveryBlocked -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryPaused -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryActive -->|"Before PR: authorized revision command"| RecoveryRevise
@@ -1272,7 +1282,14 @@ flowchart TD
   execution hashes, and clears old gate evidence before resuming the same stage.
   Requirement-scoped grants apply only when the registered task covers every
   listed requirement. A missing grant or hard-requirement conflict follows the
-  amendment path; decisions never approve a plan or change permissions.
+  amendment path for delivery. Spec changes and builds block for revision.
+  Decisions never approve a plan or change permissions.
+- **Spec and build recovery:** see the [recovery matrix](operations.md#recovery-matrix).
+  Spec defects and conflicts stop all tasks. A build can propose a separate
+  spec change issue, not edit the spec. A failed spec baseline check retains
+  the preflight record. A human repairs the default branch. A writer can
+  repeat the check on the repaired base before approval. This does not
+  grant authority to resume candidate work or override another blocker.
 - **Capability prerequisites:** a `capability_gap` remains a maintainer wait,
   not a baseline defect, even when paths are protected. Task-local gaps may let
   unrelated dependency-ready work continue. After supplying the prerequisite,
@@ -1282,7 +1299,7 @@ flowchart TD
   A secret-scan finding uses this route. In a dependency preflight, a finding
   only in the staged files of one dependency selects its next approved
   alternative, or else needs a new decision. Patch permission never covers it.
-- **Amendments:** automatically proposed for eligible approval conflicts, never
+- **Delivery amendments:** automatically proposed for eligible approval conflicts, never
   automatically approved. A prior approved plan is required. Automatic proposals
   start only when the lifecycle is blocked, no amendment is pending, and the
   current default-branch head still matches the trusted revision. Human commands
@@ -1303,7 +1320,7 @@ flowchart TD
   their text and whose dependencies stay complete. A task that names no
   requirement needs the whole requirement set unchanged. The issue status lists
   the kept tasks and why each other completed task runs again.
-- **Baseline maintenance:** a proposal-only role prepares exact diagnosed file
+- **Delivery baseline maintenance:** a proposal-only role prepares exact diagnosed file
   replacements. The controller persists a writer's explicit patch-hash command
   before creating a separate draft PR. A lost response is retried idempotently.
   Neither feature source nor main is automatically changed by the proposal.
@@ -1311,11 +1328,12 @@ flowchart TD
   amendment. Before approval, or when starting over is intended, use full revision.
   A failed dependency audit uses this route, because the policy protects
   lockfiles.
-- **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel.
+- **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel
+  a delivery or spec change. A build requires a writer for all three.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
   budgets, and rejects unresolved structured decisions or exhausted recoveries
-  except for the specific feedback gate repair below.
+  except for the specific feedback gate repair below and the spec baseline recheck.
   Pause rejects a blocked or paused lifecycle. A blocked lifecycle has no
   active work, and a pause of it would let resume restart the stored stage
   without the retry checks. The rejection lists the commands that the state
@@ -1381,6 +1399,7 @@ flowchart LR
     end
     subgraph ComponentRules["Domain and validation rules"]
         ComponentDomain["domain.ts"]
+        ComponentCommands["commands.ts"]
         ComponentFeedback["feedback.ts"]
         ComponentLifecycle["lifecycle.ts"]
         ComponentProfiles["profiles.ts"]
@@ -1405,7 +1424,11 @@ flowchart LR
     ComponentReceipts -->|"Start intake through the normal tick"| ComponentController
     ComponentReceipts -->|"Cursor, target API, and control revision"| ComponentGitHub
     ComponentGitHub -->|"Target state paths, run titles, and exposure rank"| ComponentTargets
-    ComponentController -->|"Commands and plan approval"| ComponentDomain
+    ComponentController -->|"Parse commands and approve exact plans"| ComponentDomain
+    ComponentController -->|"Command authority and controls"| ComponentCommands
+    ComponentCommands -->|"Role and stage restrictions"| ComponentProfiles
+    ComponentCommands -->|"Feedback eligibility"| ComponentFeedback
+    ComponentCommands -->|"Retry exceptions"| ComponentRecovery
     ComponentController -->|"Authorize rounds, collect findings, validate triage and render replies"| ComponentFeedback
     ComponentFeedback -->|"Validate finding data"| ComponentContracts
     ComponentFeedback -->|"Enforce path policy on fix verdicts"| ComponentChanges
@@ -1454,6 +1477,7 @@ flowchart LR
 | [Controller](../src/controller.ts) | Control | Orchestrator | Reconcile stages and pending costs |
 | [Locks](../src/locks.ts) | Control | Recovery | Acquire feature and build locks, reconcile intent, and decide release |
 | [Domain](../src/domain.ts) | Domain | Rules | Parse commands and hash plans |
+| [Commands](../src/commands.ts) | Domain | Rules | Authorize commands and generate controls by registered kind, role, phase and state |
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
 | [Lifecycle](../src/lifecycle.ts) | Domain | Ledger | Jobs, tasks, evidence, cost observations |
 | [Profiles](../src/profiles.ts) | Domain | Rules | Stage order, worker types and required gates by registered kind |

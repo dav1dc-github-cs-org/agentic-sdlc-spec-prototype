@@ -165,6 +165,14 @@ Ordinary discussion does not grant approval. An approval binds to the stored
 plan hash, not an editable issue comment. Editing the original issue after
 planning stops execution until the request is replanned.
 
+The table below applies to delivery. The [command rules](src/commands.ts)
+also generate the controls for registered spec changes and builds. A spec
+change does not support amendments or maintenance. A build has the same
+restrictions and requires a current repository writer for **every** command.
+Issue authorship does not grant build access. `/sdlc build [name]` cannot
+start or resume work on an existing record. This does not enable build intake.
+See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
+
 | Command | Who | Effect |
 | --- | --- | --- |
 | `/sdlc approve vN` | Requester or writer | Approve the current plan |
@@ -209,6 +217,11 @@ With `autoRound: false`, start with `/sdlc address r1`. Use a new, unedited
 comment on the issue, not the PR.
 
 ## Recovery
+
+For a spec change or build, use `/sdlc revise <feedback>` for a conflict
+or an unapproved decision. For a `spec_baseline_defect`, a human must repair
+the default branch. A writer then uses `/sdlc retry` to repeat preflight.
+See the [recovery matrix](docs/operations.md#recovery-matrix) for each limit.
 
 Structured blockers distinguish temporary failures, candidate defects, incomplete
 work, approval conflicts, baseline defects, capability gaps, decision requests,

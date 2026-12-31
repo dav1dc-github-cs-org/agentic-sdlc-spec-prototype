@@ -23,6 +23,7 @@ export interface Approval {
 }
 
 export type Command =
+  | { kind: 'build'; name?: string }
   | { kind: 'approve'; version: number }
   | { kind: 'address'; round: number }
   | { kind: 'approve-amendment' | 'reject-amendment'; version: number }
@@ -30,10 +31,11 @@ export type Command =
   | { kind: 'propose-maintenance'; recoveryId: string; hash: string }
   | { kind: 'revise'; feedback: string }
   | { kind: 'pause' | 'resume' | 'cancel' | 'retry' }
-  | { kind: 'invalid'; reason: string };
+  | { kind: 'invalid'; reason: string; operation?: string };
 
 // Fixed text only: a reply never repeats any part of the rejected comment.
 const commandUsage = new Map<string, string>([
+  ['build', '`/sdlc build` accepts one optional name of 1 to 40 letters, digits, dots, underscores or hyphens.'],
   ['approve', '`/sdlc approve` needs a plan version and no other text, for example `/sdlc approve v1`.'],
   ['address', '`/sdlc address` needs the next feedback round and no other text, for example `/sdlc address r2`.'],
   ['approve-amendment', '`/sdlc approve-amendment` needs an amendment version and no other text, for example `/sdlc approve-amendment v2`.'],
@@ -76,6 +78,8 @@ export function makePlan(body: string, previousVersion: number, policy?: PlanPol
 
 export function parseCommand(body: string): Command | undefined {
   const text = body.trim();
+  const build = /^\/sdlc build(?: ([A-Za-z0-9._-]{1,40}))?$/.exec(text);
+  if (build) return build[1] ? { kind: 'build', name: build[1] } : { kind: 'build' };
   const maintenance = /^\/sdlc propose-maintenance (\d+-\d+) ([a-f0-9]{64})$/.exec(text);
   if (maintenance) return { kind: 'propose-maintenance', recoveryId: maintenance[1]!, hash: maintenance[2]! };
   const amendment = /^\/sdlc (approve-amendment|reject-amendment) v([1-9]\d*)$/.exec(text);
@@ -96,7 +100,9 @@ export function parseCommand(body: string): Command | undefined {
   if (control) return { kind: control[1] as 'pause' | 'resume' | 'cancel' | 'retry' };
   // Text that only mentions /sdlc stays an ordinary comment; a comment that starts with it is a failed command.
   if (!/^\/sdlc(?:\s|$)/.test(text)) return undefined;
-  return { kind: 'invalid', reason: commandUsage.get(/^\/sdlc\s+(\S+)/.exec(text)?.[1] ?? '') ?? unknownCommand };
+  const operation = /^\/sdlc\s+(\S+)/.exec(text)?.[1] ?? '';
+  const reason = commandUsage.get(operation);
+  return reason ? { kind: 'invalid', operation, reason } : { kind: 'invalid', reason: unknownCommand };
 }
 
 export function approvePlan(input: {

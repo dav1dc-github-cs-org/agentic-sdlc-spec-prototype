@@ -395,7 +395,9 @@ export function jobPlan(state: Lifecycle, job: Pick<Job, 'purpose'>): Plan | und
 
 export function assertJobAuthorization(state: Lifecycle, job: Job): void {
   const profile = profileFor(state.kind);
-  if (state.kind && stageForPhase(profile, state.phase) !== job.stage) throw new Error('Job does not match registered profile');
+  if (state.kind && (stageForPhase(profile, state.phase) !== job.stage || job.purpose === 'amendment')) {
+    throw new Error('Job does not match registered profile');
+  }
   const round = state.prFeedback;
   if (round || state.phase === 'triaging' || job.purpose === 'pr_feedback' || job.findingsHash) {
     assertApproved(state);

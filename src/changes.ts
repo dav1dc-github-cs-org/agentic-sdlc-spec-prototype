@@ -37,7 +37,7 @@ export function isReservedForSpec(path: string, policy: Policy): boolean {
 }
 
 export function maintenanceForbidden(path: string, policy: Policy, kind: Lifecycle['kind']): boolean {
-  return kind === 'spec_change' || isConstitutionPath(path, policy) || kind === 'build' && isReservedForSpec(path, policy);
+  return kind !== undefined || isReservedForSpec(path, policy);
 }
 
 export function isSafePath(path: string): boolean {
