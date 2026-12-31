@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from 'node:fs';
 import test from 'node:test';
 import { isProtectedPath } from '../src/changes.ts';
 import { policySchema } from '../src/contracts.ts';
@@ -14,10 +14,13 @@ test('Spec Kit lock covers the complete local snapshot and pins its exact bytes'
   assert.equal(lock.files.LICENSE.adaptedSha256, lock.files.LICENSE.upstreamSha256);
   for (const [path, entry] of Object.entries(lock.files)) {
     const file = `.specify/${path}`;
-    const stat = lstatSync(file);
-    assert.ok(stat.isFile() && !(stat.mode & 0o111), file);
     assert.match(entry.upstreamSha256, /^[0-9a-f]{64}$/, file);
-    assert.equal(fileDigest(readFileSync(file)), entry.adaptedSha256, file);
+    const handle = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const stat = fstatSync(handle);
+      assert.ok(stat.isFile() && !(stat.mode & 0o111), file);
+      assert.equal(fileDigest(readFileSync(handle)), entry.adaptedSha256, file);
+    } finally { closeSync(handle); }
   }
 });
 
