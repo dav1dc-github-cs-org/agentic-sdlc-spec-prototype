@@ -3,6 +3,7 @@ import { changeAuthority, isImmutableTest, isProtectedPath, isReservedForSpec, i
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
 import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
 import { assertApproved, branchFor, nextTask, previousPlanVersion, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
+import { isCheck } from './profiles.ts';
 
 export function enterPreflight(state: Lifecycle, kind: NonNullable<Lifecycle['preflight']>['kind'],
   resumePhase: NonNullable<Lifecycle['preflight']>['resumePhase'], sourceSha = state.headSha): void {
@@ -334,7 +335,7 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
   const automatic = ['retry', 'repair', 'continue', 'split'].includes(recovery.action);
   // Deterministic checks give the same result for the same input, so neither a repair nor a check rerun may repeat one.
   const deterministic = recovery.action === 'repair' ||
-    recovery.action === 'continue' && ['scan', 'validate', 'integrate'].includes(job.stage);
+    recovery.action === 'continue' && isCheck(job.stage);
   if (automatic && (recovery.attempts >= policy.maxJobAttempts ||
       deterministic && recovery.attemptedKeys.includes(actionKey) ||
       recovery.action === 'repair' && state.repairs >= policy.maxRepairs)) {

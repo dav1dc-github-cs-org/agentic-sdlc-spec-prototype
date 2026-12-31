@@ -1695,7 +1695,10 @@ receipt never clears an earlier incomplete-history warning. Turning
   `/sdlc propose-maintenance` command, or fix the lockfile through an ordinary
   reviewed PR. After the merge, continue with `/sdlc amend` or `/sdlc revise`.
   Do not lower the audit level. If npm could not run the audit, the section
-  shows the npm error, and the check reruns once.
+  shows the npm error, and the check reruns once. The `sdlc-audit` artifact
+  contains the audit report. The audit and secret scan run separately.
+  If both fail, the result gives the audit diagnostics first. Inspect both
+  artifacts before you retry.
 4. For a secret finding, the section names the rule, the file, and the line,
   never the secret. The `sdlc-security` artifact keeps the redacted Gitleaks
   report. Revoke or rotate the credential first: removal from the source does

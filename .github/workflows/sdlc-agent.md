@@ -271,8 +271,11 @@ policy. Its `decisions` array contains accepted decisions bound to the current
 approved plan for ordinary jobs; it is empty for amendment, preflight, and
 dependency-repair jobs.
 Read it before interpreting requirements; do not reopen a recorded choice without
-new evidence of a hard-requirement violation. Read
-`control/.github/agents/<job.stage>.agent.md` and perform that role only. This is
+new evidence of a hard-requirement violation. Read `.sdlc-persona.md` at the
+workspace root and perform that role only. The trusted worker reads
+`control/.github/agents/<job.stage>.<kind>.agent.md` for the registered kind
+(`delivery` when omitted). Only if that file is absent does it read
+`control/.github/agents/<job.stage>.agent.md`. Never load a role from `source/`. This is
 a fresh, independent execution; do not delegate other lifecycle stages or invent
 approval.
 

@@ -12,6 +12,11 @@ projects, not a production-ready guarantee of correct or secure AI output.
 
 ## Lifecycle
 
+Intake starts only the `delivery` profile shown below. The registered lifecycle
+selects the [pipeline profile](docs/spec-driven.md#pipeline-profiles), not a
+workflow input or a later policy change. The controller also defines profiles
+for `spec_change` and `build`. Neither is enabled at intake.
+
 ```mermaid
 flowchart TD
   issue[Trusted issue label] --> preflight[Baseline scanner preflight and coverage measurement]

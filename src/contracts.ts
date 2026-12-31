@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { validBranch, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
+import { isCheck, lifecycleKinds, stages, usagePersona } from './profiles.ts';
 
 export const shaSchema = z.string().regex(/^[a-f0-9]{40}$/);
 const hashSchema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -151,7 +152,8 @@ export const planSchema = z.object({ version: numberSchema, body: text.max(24000
   policy: planPolicySchema.optional(), specProposal: specProposalSchema.optional() }).strict();
 export const stepSchema = z.object({ id: taskIdSchema, description: text.max(2000),
   acceptanceIndexes: z.array(z.number().int().min(0).max(11)).min(1).max(12) }).strict();
-export const stageSchema = z.enum(['research', 'decompose', 'code', 'scan', 'security', 'test', 'validate', 'document', 'review', 'integrate', 'maintain']);
+export const stageSchema = z.enum(stages);
+const storedKind = z.enum(lifecycleKinds).exclude(['delivery']).optional();
 export const phaseSchema = z.enum([
   'researching', 'awaiting_approval', 'decomposing', 'coding', 'scanning', 'security',
   'testing', 'validating', 'documenting', 'reviewing', 'publishing', 'pr_open', 'merged', 'blocked', 'paused', 'cancelled',
@@ -300,6 +302,7 @@ const convergenceSchema = z.union([z.literal('converged'),
 const reportObjectSchema = z.object({
   jobId: jobIdSchema,
   inputSha: shaSchema,
+  kind: z.enum(lifecycleKinds).optional(),
   outcome: z.enum(['pass', 'changes_requested', 'blocked']),
   summary: text.max(12000),
   blocker: blockerSchema.optional(),
@@ -325,7 +328,7 @@ const reportObjectSchema = z.object({
 }).strict();
 // Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors.
 export const workerReportSchema = reportObjectSchema.omit({
-  jobId: true, inputSha: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
+  jobId: true, inputSha: true, kind: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
 });
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
@@ -349,6 +352,9 @@ function requirementsMatch(kind: LifecycleKind, policy?: PlanPolicy, tasks?: Rep
 
 // The registered lifecycle and job supply the context, never the report.
 export function assertReportFor(kind: LifecycleKind | undefined, stage: Stage, report: Report, limits = specDefaults): void {
+  if (isCheck(stage) ? (report.kind ?? 'delivery') !== (kind ?? 'delivery') : report.kind !== undefined) {
+    throw new Error('Report kind does not match registered lifecycle and stage');
+  }
   if (!requirementsMatch(kind ?? 'delivery', report.planPolicy, report.tasks)) throw new Error('Wrong requirement kind');
   if ((report.specDelta || report.fix || report.changeType) && (kind !== 'spec_change' || stage !== 'research') ||
       report.findings && (kind !== 'spec_change' || stage !== 'review') ||
@@ -488,7 +494,7 @@ const delegatedDecisionRecordSchema = z.object({
 
 const lifecycleObjectSchema = z.object({
   schemaVersion: z.literal(2), issueNumber: numberSchema, target: targetRefSchema.optional(),
-  kind: z.enum(['spec_change', 'build']).optional(),
+  kind: storedKind,
   intake: z.enum(['label', 'comment']).optional(),
   spec: specStateSchema.optional(), build: buildStateSchema.optional(),
   locks: z.object({
@@ -507,6 +513,7 @@ const lifecycleObjectSchema = z.object({
   job: jobSchema.optional(),
   evidence: z.array(z.object({
     stage: stageSchema, sha: shaSchema, jobId: text, runId: numberSchema, summary: text.max(12000),
+    kind: storedKind,
     specHash: hashSchema.optional(),
     advisories: advisoriesSchema.optional(),
   }).strict()).max(100),
@@ -525,8 +532,7 @@ const lifecycleObjectSchema = z.object({
     persona: z.string().nullable(),
     observed: observedCostSchema.optional(),
     acceptedResult: acceptedUsageResultSchema.optional(),
-  }).strict().refine(record => record.persona ===
-    (['scan', 'validate', 'integrate'].includes(record.job.stage) ? null : `sdlc-${record.job.stage}`),
+  }).strict().refine(record => record.persona === usagePersona(record.job.stage),
   'Usage persona does not match registered stage')).max(100)
     .refine(items => new Set(items.map(item => item.job.id)).size === items.length, 'Duplicate usage job')
     .refine(items => {
@@ -580,6 +586,7 @@ export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan
 
 function matchesLifecycleKind(state: Lifecycle): boolean {
   const kind = state.kind ?? 'delivery';
+  if (state.evidence.some(item => item.kind && item.kind !== state.kind)) return false;
   if ((kind === 'spec_change') !== !!state.spec || (kind === 'build') !== !!state.build ||
       state.intake === 'comment' && kind !== 'build') return false;
   if (kind === 'delivery' && (state.locks || state.publishIntent || state.job?.specSha || state.job?.specHash ||

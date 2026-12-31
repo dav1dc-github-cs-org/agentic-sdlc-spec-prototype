@@ -9,10 +9,11 @@ import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendmen
   recordRevision, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
 import {
   acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
-  branchFor, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
-  recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost, type Stage,
+  branchFor, createTaskIssues, hasEvidence, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
+  recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
   type Task,
 } from './lifecycle.ts';
+import { afterGate, afterTasks, isCheck, profileFor, stageForPhase } from './profiles.ts';
 
 export interface Issue {
   number: number;
@@ -51,7 +52,7 @@ export interface Platform extends LockStore {
   dispatch(job: Job, state: Lifecycle): Promise<void>;
   findRun(job: JobIdentity): Promise<Run | undefined>;
   cancelRun(runId: number): Promise<void>;
-  report(run: Run, job: Job): Promise<Report>;
+  report(run: Run, job: Job, kind?: Lifecycle['kind']): Promise<Report>;
   cost(run: Run, job: JobIdentity): Promise<Cost & { runnerMs: number }>;
   applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string>;
   publish(state: Lifecycle): Promise<number>;
@@ -69,13 +70,6 @@ export interface Platform extends LockStore {
   retireTasks(numbers: number[]): Promise<void>;
 }
 
-const stages: Partial<Record<Phase, Stage>> = {
-  researching: 'research', decomposing: 'decompose', coding: 'code', scanning: 'scan',
-  security: 'security', testing: 'test', validating: 'validate', documenting: 'document', reviewing: 'review',
-  amending: 'research', integrating: 'integrate',
-  preflighting: 'scan',
-  maintaining: 'maintain', triaging: 'review',
-};
 const terminalPhases: Phase[] = ['cancelled', 'merged'];
 const ownershipLost = `${notOwned}. Its author, feature marker, branch or base changed. ` +
   'Restore it, then a writer can use /sdlc retry to continue the round.';
@@ -443,7 +437,7 @@ export class Controller {
       return;
     }
     state.retryAt = undefined;
-    if (state.tasks.length) {
+    if (state.tasks.length && createTaskIssues(state.kind)) {
       for (const task of state.tasks) {
         if (!task.issueNumber) {
           task.issueNumber = await this.platform.task(state, task);
@@ -497,7 +491,7 @@ export class Controller {
       }
       if (state.prFeedback.status === 'replying') await this.replyToFeedback(record, pull);
     }
-    const stage = stages[state.phase];
+    const stage = stageForPhase(profileFor(state.kind), state.phase);
     if (stage) {
       if (state.sequence >= this.policy.maxJobs) {
         state.resumePhase = state.phase;
@@ -705,7 +699,7 @@ export class Controller {
       return;
     }
     const failed = run.conclusion !== 'success' &&
-      !(run.conclusion === 'failure' && ['scan', 'validate', 'integrate'].includes(job.stage));
+      !(run.conclusion === 'failure' && isCheck(job.stage));
     // Every completed run is charged, accepted or not: a rejected result still consumed the budget.
     if (job.costedRun !== run.id) {
       let cost: Cost & { runnerMs: number };
@@ -742,12 +736,12 @@ export class Controller {
     let report: Report;
     let baselineTests: string[] | undefined;
     try {
-      report = reportSchema.parse(await this.platform.report(run, job));
+      report = reportSchema.parse(await this.platform.report(run, job, state.kind));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       assertReportFor(state.kind, job.stage, report, this.policy.spec);
       if (state.kind === 'build' && report.changes.length) baselineTests = await this.platform.baselineTests(state);
       validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state, baselineTests));
-      if (report.advisories && (job.stage !== 'scan' || report.outcome !== 'pass')) {
+      if (report.advisories && (job.stage !== 'scan' || !profileFor(state.kind).scan.includes('codeql') || report.outcome !== 'pass')) {
         throw new Error('Only a passing scan can report CodeQL advisories');
       }
       if (job.purpose === 'pr_feedback') {
@@ -959,6 +953,7 @@ export class Controller {
     state.job = undefined;
     state.failures = 0;
     state.error = undefined;
+    const profile = profileFor(state.kind);
     if (job.stage === 'research') {
       const plan = makePlan(report.plan!, job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
       state.planVersion = plan.version;
@@ -993,7 +988,7 @@ export class Controller {
     } else if (job.stage === 'decompose') {
       state.tasks = retainCompletedTasks(state, report.tasks!.map(task => ({ ...task, completed: false })));
       state.tasksLinked = undefined;
-      state.phase = nextTask(state) ? 'coding' : 'scanning';
+      state.phase = afterTasks(profile, !!nextTask(state));
     } else if (job.stage === 'code') {
       const task = state.tasks.find(task => task.id === job.taskId);
       if (task) {
@@ -1002,7 +997,7 @@ export class Controller {
         task.completed = task.steps ? task.steps.every(item => item.completed) : true;
       }
       state.feedback = '';
-      state.phase = nextTask(state) ? 'coding' : state.tasks.every(item => item.completed) ? 'scanning' : 'blocked';
+      state.phase = afterTasks(profile, !!nextTask(state), state.tasks.every(item => item.completed));
       if (state.phase === 'blocked') {
         state.resumePhase = 'coding';
         state.error = 'Remaining tasks require a recovery decision. Completed work is preserved.';
@@ -1012,6 +1007,7 @@ export class Controller {
     } else {
       state.evidence = state.evidence.filter(item => item.stage !== job.stage);
       state.evidence.push({ stage: job.stage, sha: state.headSha, jobId: job.id, runId: run.id, summary: report.summary,
+        ...(state.kind ? { kind: state.kind } : {}),
         ...(report.advisories && this.policy.prFeedback?.sources.includes('pipeline_codeql') ? { advisories: report.advisories } : {}) });
       if (state.decisionRecovery || state.prFeedback) {
         if (job.stage === 'document' && report.changes.length) {
@@ -1023,13 +1019,7 @@ export class Controller {
         state.phase = nextPublicationPhase(state);
         if (state.phase === 'publishing') state.decisionRecovery = undefined;
       } else {
-        if (job.stage === 'scan') state.phase = 'security';
-        if (job.stage === 'security') state.phase = state.evidence.some(item => item.stage === 'test' && item.sha === state.headSha)
-          ? 'validating' : 'testing';
-        if (job.stage === 'test') state.phase = report.changes.length ? 'scanning' : 'validating';
-        if (job.stage === 'validate') state.phase = 'documenting';
-        if (job.stage === 'document') state.phase = report.changes.length ? 'scanning' : 'reviewing';
-        if (job.stage === 'review') state.phase = 'publishing';
+        state.phase = afterGate(profile, job.stage, report.changes.length > 0, hasEvidence(state, 'test'));
       }
     }
     await this.platform.save(record);
@@ -1240,9 +1230,12 @@ export class Controller {
 
   // Lists only commands the current state can accept; maintainer-only commands are marked.
   private controls(state: Lifecycle, pull?: FeaturePull): string {
+    const profile = profileFor(state.kind);
+    const label = state.kind ? `Controls (${profile.kind})` : 'Controls';
     const refusal = feedbackRefusal(state, this.policy, pull);
     if (!refusal) {
-      return `Controls: \`/sdlc address r${(state.prFeedback?.round ?? 0) + 1}\` on this issue (requester or maintainer).`;
+      const role = profile.writerOnly ? 'maintainer' : 'requester or maintainer';
+      return `${label}: \`/sdlc address r${(state.prFeedback?.round ?? 0) + 1}\` on this issue (${role}).`;
     }
     if (state.phase === 'pr_open' && state.prFeedback && state.prFeedback.status !== 'done') {
       return 'The feedback round is active. No other `/sdlc` command is available now.';
@@ -1253,18 +1246,18 @@ export class Controller {
     }
     const commands: string[] = [];
     if (state.phase === 'awaiting_approval' && state.plan) commands.push(`\`/sdlc approve v${state.plan.version}\``);
-    if (state.phase === 'awaiting_amendment' && state.amendment?.plan) {
+    if (profile.amendments && state.phase === 'awaiting_amendment' && state.amendment?.plan) {
       commands.push(`\`/sdlc approve-amendment v${state.amendment.version}\``, `\`/sdlc reject-amendment v${state.amendment.version}\``);
     }
     if (state.phase === 'paused' && state.resumePhase) commands.push('`/sdlc resume` (maintainer)');
     if (!retryRefusal(state)) commands.push('`/sdlc retry` (maintainer)');
     if (!pauseRefusal(state)) commands.push('`/sdlc pause`');
     if (!state.prFeedback) {
-      if (state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
+      if (profile.amendments && state.plan && state.approval) commands.push('`/sdlc amend <feedback>`');
       commands.push('`/sdlc revise <feedback>`');
     }
     commands.push('`/sdlc cancel`');
-    return `Controls: ${commands.join(', ')}.`;
+    return `${label}: ${commands.join(', ')}.`;
   }
 
   private request(issue: Issue): string { return this.requestText(issue.title, issue.body); }
