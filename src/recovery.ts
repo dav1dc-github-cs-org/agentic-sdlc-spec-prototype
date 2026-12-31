@@ -47,7 +47,6 @@ export function validateMaintenance(state: Lifecycle, changes: Change[], policy:
 
 export function beginAmendment(state: Lifecycle, target: { sha: string; branch: string; controlSha?: string }, request: string,
   feedback: string, maintainer: boolean, trustedChange: boolean): void {
-  if (!profileFor(state.kind).amendments) throw new Error('Amendments are not supported. Use /sdlc revise.');
   assertApproved(state);
   if (target.branch !== state.baseBranch) throw new Error('A default-branch rename requires full replanning');
   if (trustedChange && !maintainer) throw new Error('A maintainer must request a trusted-baseline amendment');
@@ -78,10 +77,8 @@ export function beginAmendment(state: Lifecycle, target: { sha: string; branch: 
 export function decideAmendment(state: Lifecycle, version: number, actor: string, commentId: number, at: string,
   maintainer: boolean, target: { sha: string; branch: string; controlSha?: string }, request: string, accept: boolean): void {
   const amendment = state.amendment;
-  if (!profileFor(state.kind).amendments || !amendment || amendment.version !== version ||
-      amendment.status !== 'awaiting_approval' || !amendment.plan || state.phase !== 'awaiting_amendment') {
-    throw new Error('There is no matching amendment awaiting approval');
-  }
+  if (!amendment || amendment.version !== version || amendment.status !== 'awaiting_approval' || !amendment.plan ||
+      state.phase !== 'awaiting_amendment') throw new Error('There is no matching amendment awaiting approval');
   if (amendment.requiredMaintainer && !maintainer) throw new Error('This amendment requires a maintainer');
   if (accept && (state.headSha !== amendment.sourceSha || state.controlSha !== amendment.controlSha ||
       target.sha !== amendment.targetSha || (target.controlSha ?? target.sha) !== amendment.controlSha ||
@@ -114,7 +111,7 @@ export function decideAmendment(state: Lifecycle, version: number, actor: string
 export function assertIntegration(state: Lifecycle): void {
   assertApproved(state);
   const amendment = state.amendment;
-  if (!profileFor(state.kind).amendments || !amendment || amendment.status !== 'approved' || state.phase !== 'integrating' ||
+  if (!amendment || amendment.status !== 'approved' || state.phase !== 'integrating' ||
       state.job?.stage !== 'integrate' || state.headSha !== amendment.sourceSha || state.baseSha !== amendment.baseSha ||
       state.controlSha !== amendment.controlSha || state.plan!.hash !== amendment.plan?.hash ||
       state.approval!.commentId !== amendment.approval?.commentId) throw new Error('Integration lacks an exact approved amendment');
