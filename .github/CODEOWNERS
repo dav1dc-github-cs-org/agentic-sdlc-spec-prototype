@@ -5,10 +5,12 @@
 # /src/*.ts matches top-level controller modules only. Feature work in src/
 # subdirectories gets ordinary review rather than policy review. /scripts/
 # holds the target setup scripts that operators run with administrator credentials.
+# /.sdlc/ holds the build manifest, which records the specs that builds delivered.
 
 /.github/           @dav1dc-github
 /.specify/          @dav1dc-github
 /specs/             @dav1dc-github
+/.sdlc/             @dav1dc-github
 /src/*.ts           @dav1dc-github
 /test/              @dav1dc-github
 /package.json       @dav1dc-github

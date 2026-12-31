@@ -694,7 +694,7 @@ test('revision preserves ownership until the new approval; cancellation without 
   assert.equal(platform.locks.size, 0);
 });
 
-test('cancel after a lost PR acknowledgement preserves the lock until the recovered PR closes', async () => {
+test('publication intent survives interruption before PR creation and cancellation keeps the lock until closure', async () => {
   const { platform, controller } = await specPlan();
   platform.reply('/sdlc approve v1');
   await controller.tick(123);
@@ -708,6 +708,13 @@ test('cancel after a lost PR acknowledgement preserves the lock until the recove
       ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha, specHash: state.spec!.specHash }));
   });
   const publish = platform.publish.bind(platform);
+  platform.publish = async state => {
+    assert.deepEqual(platform.stored!.state.publishIntent, { branch: state.branch, headSha: state.headSha });
+    throw new Error('Interrupted before PR creation');
+  };
+  await assert.rejects(controller.tick(123), /Interrupted before PR creation/);
+  assert.equal(platform.published, 0);
+  assert.equal(platform.locks.size, 1);
   platform.publish = async state => {
     assert.deepEqual(platform.stored!.state.publishIntent, { branch: state.branch, headSha: state.headSha });
     await publish(state);
@@ -4241,6 +4248,27 @@ test('comment and label intake refuse release names that are not valid Git tags 
   }
 });
 
+test('a stored build saves a command rejection before returning in disabled spec mode', async () => {
+  const { platform } = await registeredPlan('build');
+  const before = platform.stored!.state;
+  const jobs = platform.dispatched.length;
+  const event = buildCommentEvent(platform, '/sdlc build Another');
+  const key = `comment:${event.commentId}`;
+  const save = platform.save.bind(platform);
+  platform.save = async record => {
+    await save(record);
+    throw new Error('Lost state response');
+  };
+  await assert.rejects(new Controller(platform, policy).tick(123, undefined, event), /Lost state response/);
+  platform.save = save;
+  const calls = platform.calls.comment;
+  await new Controller(platform, policy).tick(123, undefined, event);
+  assert.equal(platform.outputs.get(key), 'Command rejected: Command not valid in this phase.');
+  assert.equal(platform.calls.comment, calls);
+  assert.deepEqual(platform.stored!.state, { ...before, processedEvents: [...before.processedEvents, key] });
+  assert.equal(platform.dispatched.length, jobs);
+});
+
 test('an interrupted comment build keeps its original snapshot and the lock owner on replay', async () => {
   const platform = new FakePlatform();
   platform.input.labeled = false;
@@ -5842,7 +5870,7 @@ test('the result of a build job that a pause interrupted is never accepted after
   assert.equal(platform.changed, 0);
 });
 
-test('a stale spec snapshot rejects every result of a job: accepted, interrupted checkpoint, budget stop and failed run', async () => {
+test('a moved manifest rejects every build result: accepted, interrupted checkpoint, budget stop and failed run', async () => {
   const changes = [{ path: 'apps/notes/main.js', content: 'feature' }];
   const checkpoint = { outcome: 'blocked' as const, summary: 'Time limit', changes, blocker: { category: 'incomplete_work' as const,
     scope: 'task' as const, paths: [], constraint: 'Time limit', diagnostics: [], remedies: ['Continue'] } };
@@ -5853,7 +5881,6 @@ test('a stale spec snapshot rejects every result of a job: accepted, interrupted
     const job = platform.stored!.state.job!;
     if (report) platform.finish(report, conclusion);
     else platform.runs.set(job.id, { id: 7, status: 'completed', conclusion, url: 'https://github.com/owner/repo/actions/runs/7' });
-    // The default branch changes the spec after the freeze.
     platform.baselineSha = 'd'.repeat(40);
     (await buildInput(platform, platform.baselineSha)).files.set(buildManifestPath, retirement);
     await controller.tick(123);
@@ -5866,6 +5893,43 @@ test('a stale spec snapshot rejects every result of a job: accepted, interrupted
     assert.equal(platform.stored!.state.phase, 'blocked', mode);
     assert.equal(platform.dispatched.at(-1)!.id, job.id, mode);
   }
+});
+
+test('spec and constitution changes reject a completed build result before any write', async () => {
+  for (const change of ['spec', 'source constitution', 'control .specify'] as const) {
+    const { platform, controller } = await buildCoding();
+    const jobs = platform.dispatched.length;
+    platform.finish({ changes: [{ path: 'apps/notes/main.js', content: 'feature' }] });
+    platform.baselineSha = 'd'.repeat(40);
+    const inputs = await buildInput(platform, platform.baselineSha);
+    if (change === 'spec') {
+      const path = 'specs/012-read-note/plan.md';
+      inputs.files.set(path, inputs.files.get(path)! + '\nNew design.\n');
+      const result = checkSpecSnapshot(inputs.files, specPolicy.spec!, { base: inputs.files, derive: true });
+      assert.deepEqual(result.issues, []);
+      for (const [file, value] of result.derived) inputs.files.set(file, value);
+    } else {
+      const tree = change === 'source constitution' ? 'source' : 'control';
+      inputs[tree] = new Map(inputs[tree]).set(constitutionPath, { mode: '100644', type: 'blob', sha: platform.baselineSha });
+    }
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.error, state.job, state.evidence], ['blocked', staleBuild, undefined, []], change);
+    assert.deepEqual([platform.changed, platform.published, platform.dispatched.length], [0, 0, jobs], change);
+  }
+});
+
+test('a replaced build lock stops result acceptance and is not deleted by the old owner', async () => {
+  const { platform, controller } = await buildCoding();
+  const path = 'locks/build.json';
+  const current = platform.stored!.state;
+  const replacement = { ...platform.locks.get(path)!, owner: { kind: 'build', issueNumber: 124, intake: 'label' } } as const;
+  platform.locks.set(path, replacement);
+  platform.finish({ changes: [{ path: 'apps/notes/main.js', content: 'feature' }] });
+  await assert.rejects(controller.tick(123), /locks\/build\.json is busy: build #124/);
+  assert.deepEqual(platform.stored!.state, current);
+  assert.equal(platform.locks.get(path), replacement);
+  assert.deepEqual([platform.changed, platform.published], [0, 0]);
 });
 
 const budgeted = (build: Partial<Record<'maxTasks' | 'maxJobs' | 'maxFiles' | 'maxChangeBytes', number>>) =>

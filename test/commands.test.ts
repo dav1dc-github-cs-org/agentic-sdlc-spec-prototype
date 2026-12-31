@@ -105,6 +105,39 @@ test('every blocker has a bounded action and operator guidance for each register
       assert.equal(state.phase, 'blocked', label);
       assert.equal(recovery.attempts, expected === 'repair' ? 1 : policy.maxJobAttempts, label);
     }
+    // Test the full command surface against the actual recovery, not just its phase.
+    const permitted: Operation[] = expected === 'maintain' ? ['cancel', 'pause', 'revise'] : ['cancel', 'revise'];
+    for (const role of ['maintainer', 'requester', 'other'] as const) {
+      for (const command of operations) {
+        const eligible = role === 'maintainer' || role === 'requester' && kind !== 'build';
+        assert.equal(!commandRefusal(state, command, role, policy), eligible && permitted.includes(command),
+          `${label}/${role}/${command}`);
+      }
+    }
+  }
+});
+
+test('only a writer can retry a spec baseline failure from registered preflight', () => {
+  for (const kind of ['spec_change', 'build'] as const) {
+    const state = commandState(kind);
+    state.phase = 'preflighting';
+    state.preflight = { kind: 'baseline', sourceSha: sha, resumePhase: 'researching' };
+    const job = startJob(state, kind === 'spec_change' ? 'validate' : 'scan', at);
+    assert.equal(job.purpose, 'baseline_preflight');
+    const recovery = routeRecovery(state, job, { jobId: job.id, inputSha: sha, outcome: 'blocked',
+      summary: 'Invalid default branch', changes: [], blocker: { category: 'spec_baseline_defect',
+        scope: 'repository', paths: ['.specify/memory/constitution.md'], constraint: 'Missing constitution',
+        diagnostics: [], remedies: ['Restore the constitution'] } }, policy, [], at);
+    assert.equal(recovery.attempts, 0, kind);
+    assert.match(recoveryGuidance(state, recovery, policy), /human must repair the default branch.*writer can use `\/sdlc retry`/s);
+    for (const role of ['maintainer', 'requester', 'other'] as const) {
+      const expected = role === 'maintainer' ? ['revise', 'cancel', 'retry'] :
+        role === 'requester' && kind === 'spec_change' ? ['revise', 'cancel'] : [];
+      for (const command of operations) {
+        assert.equal(!commandRefusal(state, command, role, policy), expected.includes(command),
+          `${kind}/${role}/${command}`);
+      }
+    }
   }
 });
 

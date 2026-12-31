@@ -2253,7 +2253,7 @@ test('a recovered spec PR keeps the kind, approved delta, bounded body and exact
     if (path.endsWith('/reviews')) {
       if (method === 'GET') return reviews;
       reviews.push({ ...body, user: { login: 'sdlc[bot]' } });
-      return { id: 1 };
+      throw new Error('Lost review response');
     }
     if (path.endsWith('/check-runs')) {
       if (method === 'GET') return { total_count: checks.length, check_runs: checks };
@@ -2266,6 +2266,7 @@ test('a recovered spec PR keeps the kind, approved delta, bounded body and exact
   await assert.rejects(github.publish(state, baseSha), /Lost PR response/);
   assert.equal(await github.findPublication(state), 126);
   await assert.rejects(github.findPublication({ ...state, kind: 'build' }), /Uncertain/);
+  await assert.rejects(github.publish(state), /Lost review response/);
   await assert.rejects(github.publish(state), /Lost check response/);
   assert.equal(await github.publish(state), 126);
   assert.deepEqual([pulls.length, reviews.length, checks.length], [1, 1, 1]);
