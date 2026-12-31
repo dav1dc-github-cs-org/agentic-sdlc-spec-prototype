@@ -1346,6 +1346,8 @@ The standalone `src/spec.ts` module is not part of the delivery flow below.
 It accepts file contents in memory. It does not fetch files or run tests.
 Its test scanner uses the TypeScript tokenizer and accepts only static test
 registrations. Unsupported syntax cannot make a file fully annotated.
+The delivery flow also excludes `src/locks.ts`. Only spec changes and builds
+use the lock protocol through the controller and its GitHub adapter.
 
 <!-- mermaid-checked: safe quoted labels, unique IDs, closed subgraphs -->
 ```mermaid
@@ -1427,6 +1429,7 @@ flowchart LR
 | [Receipts](../src/receipts.ts) | Control | Intake | Authenticate target receipts and keep the scan cursor |
 | [Installation](../src/installation.ts) | Control | Credentials | Mint per-target tokens with exact permissions |
 | [Controller](../src/controller.ts) | Control | Orchestrator | Reconcile stages and pending costs |
+| [Locks](../src/locks.ts) | Control | Recovery | Acquire feature and build locks, reconcile intent, and decide release |
 | [Domain](../src/domain.ts) | Domain | Rules | Parse commands and hash plans |
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
 | [Lifecycle](../src/lifecycle.ts) | Domain | Ledger | Jobs, tasks, evidence, cost observations |
@@ -1478,6 +1481,43 @@ kind and issue number even during a revision. A revision can select the next
 version before the new plan exists. An amendment keeps the current branch
 until approval. The controller creates a branch only when it publishes an
 accepted text change or an approved amendment integration.
+
+### Spec and build locks
+
+The controller creates `locks/feature/<feature>.json` for an existing feature
+at approval and `locks/build.json` at build intake. A new feature uses its
+creating issue number and needs no lock. A target has its own `targets/<id>/`
+prefix in the control repository. The owner consists of kind, issue number,
+and intake (`label` by default). A new plan version does not change the owner.
+
+The state write records `locks.desired` before the first create. Each success
+adds a path to `locks.acquired` with the previous state SHA. During approval,
+`locks.retained` records the overlap with the previous set, even when empty.
+The final approval write removes this temporary field and records the command.
+After an interruption the controller checks both path lists, removes new locks
+it owns, and checks the unprocessed command again. A revision keeps the locks
+until the next approval recalculates the set. A rejected approval keeps only
+the overlap. A provisional build that loses a race gets a refusal comment.
+The controller deletes only that provisional record, with its recorded SHA.
+
+The serialized controller counts the feature directory against
+`policy.spec.maxFeatures`. It takes paths in sorted order without waiting.
+The Contents API create omits `sha`. After HTTP 409 or 422, only a readable
+file with a different owner means busy. The same owner can repeat the request.
+An unconfirmed conflict or a read failure stops the tick. Deletion requires
+a matching owner and the current file SHA. A missing file needs no deletion.
+Lock ownership never depends on the issue directory. When a scheduled scan
+gets 1,000 entries, it uses the Git Trees API to read the full directory and
+rejects a truncated tree.
+
+Before the first PR write the controller saves `publishIntent` with the branch
+and gated head SHA. Without a PR number, it checks all PR states for that
+branch. Recovery requires a unique match on repository, bot, kind, issue,
+plan marker, base, branch, and head. A mismatch stops recovery. An empty
+result permits a new attempt. An open PR can still need its review and check.
+Cancellation does not release a lock while the PR is open or uncertain.
+Each tick releases locks after closure or merge, or for a terminal lifecycle
+with no PR. It finishes cleanup before it marks the record quiescent.
 
 ### Schema Migration
 

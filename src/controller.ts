@@ -1,4 +1,5 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
+import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
 import { assertReportFor, reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Recovery, type Report } from './contracts.ts';
 import { changeAuthority, validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
@@ -10,7 +11,7 @@ import {
   acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   branchFor, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost, type Stage,
-  type TargetRef, type Task,
+  type Task,
 } from './lifecycle.ts';
 
 export interface Issue {
@@ -35,8 +36,7 @@ export class RetryablePlatformError extends Error {
   readonly retryable = true;
 }
 
-export interface Platform {
-  readonly target?: TargetRef;
+export interface Platform extends LockStore {
   issue(number: number): Promise<Issue>;
   comments(number: number): Promise<Comment[]>;
   canWrite(actor: string): Promise<boolean>;
@@ -46,9 +46,6 @@ export interface Platform {
   applyIntegration(state: Lifecycle, job: Job, expectedHash: string): Promise<string>;
   publishMaintenance(state: Lifecycle, recoveryId: string, hash: string): Promise<number>;
   trustedPathsChanged(from: string, to: string): Promise<boolean>;
-  load(number: number): Promise<RecordState | undefined>;
-  save(record: RecordState): Promise<void>;
-  comment(number: number, key: string, body: string): Promise<void>;
   task(parent: Lifecycle, task: Task): Promise<number>;
   linkTasks(state: Lifecycle): Promise<void>;
   dispatch(job: Job, state: Lifecycle): Promise<void>;
@@ -58,6 +55,7 @@ export interface Platform {
   cost(run: Run, job: JobIdentity): Promise<Cost & { runnerMs: number }>;
   applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string>;
   publish(state: Lifecycle): Promise<number>;
+  findPublication(state: Lifecycle): Promise<number | undefined>;
   pullRequest(number: number): Promise<'open' | 'closed' | 'merged'>;
   feedbackPull(state: Lifecycle): Promise<FeaturePull>;
   copilotReview(state: Lifecycle, request: boolean): Promise<'complete' | 'waiting' | 'pending' | 'unavailable'>;
@@ -88,7 +86,8 @@ function finished(state: Lifecycle): boolean {
 }
 
 function quiescent(state: Lifecycle): boolean {
-  return state.quiescent === true && finished(state) && !state.pendingCosts?.length;
+  return state.quiescent === true && finished(state) && !state.pendingCosts?.length &&
+    !state.publishIntent && !state.locks?.desired.length && !state.locks?.acquired.length;
 }
 
 // A writer can authorize the next coding attempt for an exhausted feedback gate, not a different remedy.
@@ -158,6 +157,23 @@ export class Controller {
     }
     const state = record.state;
     await this.reconcileCosts(record);
+    let recovered: number | undefined;
+    let publication: PublicationState = 'none';
+    if (state.publishIntent && !state.prNumber) {
+      recovered = await this.platform.findPublication(state);
+      if (recovered) publication = await this.platform.pullRequest(recovered);
+      // An open PR still needs the idempotent review and check before normal publication can finish.
+      if (!recovered || publication !== 'open' || terminalPhases.includes(state.phase) || !issue.open || !issue.labeled) {
+        state.prNumber = recovered;
+        delete state.publishIntent;
+        await this.platform.save(record);
+      }
+    }
+    if (provisionalBuild(state) && !terminalPhases.includes(state.phase)) {
+      if (await acquireBuildLock(this.platform, record)) return;
+    } else if (state.locks && (!state.prNumber || state.phase === 'merged')) {
+      await this.syncLocks(record, state.phase === 'merged' && state.prNumber ? 'merged' : publication);
+    }
     if (finished(state)) {
       await this.status(state);
       // Only a successful final status write makes the record quiescent; a failed write is retried by the next scan.
@@ -172,6 +188,7 @@ export class Controller {
       if (this.policy.prFeedback && !terminalPhases.includes(state.phase)) pull = await this.platform.feedbackPull(state);
       const disposition = pull?.disposition ?? await this.platform.pullRequest(state.prNumber);
       if (await this.stopIfClosed(record, disposition)) return;
+      if (state.locks) await this.syncLocks(record, disposition);
     }
     if (!issue.open || !issue.labeled) {
       if (state.phase !== 'cancelled') await this.interrupt(record, 'cancelled');
@@ -195,14 +212,19 @@ export class Controller {
       const requester = actor === state.requester.toLowerCase();
       // A malformed command from any other actor stays an ordinary comment: no reply and no state write.
       if (command.kind === 'invalid' && !maintainer && !requester) continue;
-      state.processedEvents.push(key);
+      const specApproval = state.kind === 'spec_change' && command.kind === 'approve' && (maintainer || requester);
+      if (!specApproval) state.processedEvents.push(key);
       if (!maintainer && !requester) {
         await this.platform.comment(number, key,
           'Command rejected: only the requester or a repository maintainer can control this lifecycle.');
         await this.platform.save(record);
         continue;
       }
+      let checkingSpec = false;
       try {
+        if (state.publishIntent && command.kind !== 'cancel') {
+          throw new Error('Publication is incomplete. Wait for the controller to finish the pull request.');
+        }
         if (state.phase === 'pr_open' && command.kind !== 'address' &&
             !(this.policy.prFeedback && command.kind === 'invalid' && /^\/sdlc\s+address(?:\s|$)/.test(comment.body.trim()))) {
           throw new Error(`The feature pull request #${state.prNumber} is open; manage this change through PR review.`);
@@ -240,16 +262,32 @@ export class Controller {
             await this.platform.baseline(), this.request(issue), command.kind === 'approve-amendment');
         } else if (command.kind === 'approve') {
           if (this.request(issue) !== state.request) throw new Error('Issue changed; request a revised plan first');
+          checkingSpec = specApproval;
           const baseline = await this.platform.baseline();
+          checkingSpec = false;
           const moved = baseline.sha !== state.baseSha;
-          if (baseline.branch !== state.baseBranch ||
-              await this.platform.trustedPathsChanged(state.controlSha, controlRevision(baseline))) {
-            throw new Error('The trusted revision changed since this plan; request a revised plan first');
+          const checkRevision = async () => baseline.branch !== state.baseBranch ||
+            await this.platform.trustedPathsChanged(state.controlSha, controlRevision(baseline))
+            ? 'The trusted revision changed since this plan; request a revised plan first' : undefined;
+          if (!specApproval) {
+            const refusal = await checkRevision();
+            if (refusal) throw new Error(refusal);
           }
-          state.approval = approvePlan({
+          const approval = approvePlan({
             phase: state.phase, plan: state.plan, version: command.version, authorized: true,
             actor: comment.actor, commentId: comment.id, at: comment.createdAt,
           });
+          if (specApproval) {
+            if (!this.policy.spec) throw new Error('Spec mode is not enabled');
+            const created = String(number).padStart(3, '0');
+            const features = (state.plan!.specProposal?.map(entry => entry.feature) ?? state.spec!.features)
+              .filter(feature => feature !== created);
+            checkingSpec = true;
+            const rejected = await withFeatureLocks(this.platform, record, features, this.policy.spec.maxFeatures, checkRevision);
+            checkingSpec = false;
+            if (rejected) throw new Error(rejected);
+          }
+          state.approval = approval;
           // No work exists yet, so the approved plan starts from the revision it is approved against.
           state.baseSha = baseline.sha;
           state.headSha = baseline.sha;
@@ -297,6 +335,10 @@ export class Controller {
         } else if (command.kind === 'cancel' || command.kind === 'pause') {
           const refusal = command.kind === 'pause' ? pauseRefusal(state) : undefined;
           if (refusal) throw new Error(`${refusal}. ${this.controls(state)}`);
+          if (command.kind === 'cancel' && recovered) {
+            state.prNumber = recovered;
+            delete state.publishIntent;
+          }
           await this.interrupt(record, command.kind === 'pause' ? 'paused' : 'cancelled');
         } else {
           if (!maintainer) throw new Error('Only maintainers can resume or retry execution');
@@ -313,9 +355,11 @@ export class Controller {
           state.error = undefined;
         }
       } catch (error) {
-        if (error instanceof Error && 'status' in error) throw error;
+        if (checkingSpec || error instanceof Error && 'status' in error) throw error;
         await this.platform.comment(number, key, `Command rejected: ${this.message(error)}`);
       }
+      // Only the final approval or rejection can consume this event, never the intermediate lock receipts.
+      if (specApproval) state.processedEvents.push(key);
       await this.platform.save(record);
       if (terminalPhases.includes(state.phase)) break;
     }
@@ -424,9 +468,14 @@ export class Controller {
         await this.status(state);
         return;
       }
+      if (state.kind && !state.prNumber && !state.publishIntent) {
+        state.publishIntent = { branch: state.branch, headSha: state.headSha };
+        await this.platform.save(record);
+      }
       const number = await this.platform.publish(state);
       if (state.prNumber && state.prNumber !== number) throw new Error('Feedback cannot change the feature PR');
       state.prNumber = number;
+      delete state.publishIntent;
       state.phase = 'pr_open';
       if (round) {
         round.repairedSha = state.headSha;
@@ -464,6 +513,10 @@ export class Controller {
     await this.status(state);
   }
 
+  private async syncLocks(record: RecordState, publication: PublicationState): Promise<void> {
+    await reconcileLocks(this.platform, record, publication, this.policy.spec?.maxFeatures ?? 0);
+  }
+
   private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition']): Promise<boolean> {
     const state = record.state;
     if (disposition === 'open' || disposition === 'closed' && state.phase === 'cancelled') return false;
@@ -473,6 +526,7 @@ export class Controller {
       await this.platform.closeTasks(state);
       await this.platform.save(record);
     }
+    if (state.locks) await this.syncLocks(record, disposition);
     await this.status(state);
     return true;
   }
@@ -1120,6 +1174,7 @@ export class Controller {
     if (job) this.retainCost(state, job);
     state.job = undefined;
     await this.platform.save(record);
+    if (phase === 'cancelled' && state.locks && !state.prNumber && !state.publishIntent) await this.syncLocks(record, 'none');
     if (job) {
       const run = await this.platform.findRun(job);
       if (run && run.status !== 'completed') await this.platform.cancelRun(run.id);

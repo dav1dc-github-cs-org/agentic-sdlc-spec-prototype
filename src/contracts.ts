@@ -491,7 +491,10 @@ const lifecycleObjectSchema = z.object({
   kind: z.enum(['spec_change', 'build']).optional(),
   intake: z.enum(['label', 'comment']).optional(),
   spec: specStateSchema.optional(), build: buildStateSchema.optional(),
-  locks: z.object({ desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50) }).strict().optional(),
+  locks: z.object({
+    desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50),
+    retained: z.array(text.max(240)).max(50).optional(),
+  }).strict().optional(),
   publishIntent: z.object({ branch: text.max(200), headSha: shaSchema }).strict().optional(),
   requester: text.max(100), request: text.max(60000), phase: phaseSchema,
   baseSha: shaSchema, headSha: shaSchema, controlSha: shaSchema,

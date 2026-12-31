@@ -104,7 +104,7 @@ export interface Lifecycle {
   intake?: 'label' | 'comment';
   spec?: SpecState;
   build?: BuildState;
-  locks?: { desired: string[]; acquired: string[] };
+  locks?: { desired: string[]; acquired: string[]; retained?: string[] };
   publishIntent?: { branch: string; headSha: string };
   issueNumber: number;
   // Absent for the control repository itself, so existing state needs no migration.

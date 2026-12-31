@@ -10,6 +10,7 @@ import { phaseSchema, policySchema, type Policy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { branchFor, createLifecycle, recordChange, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
+import { reconcileLocks, releaseLock, withFeatureLocks } from '../src/locks.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
@@ -253,6 +254,111 @@ function stateStorage(state: Lifecycle) {
   }));
   return { github, bytes: () => bytes };
 }
+
+test('target lock creation omits sha, checks conflicts and deletes only the observed control file', async () => {
+  const target = { id: 42, repository: 'octo/app' };
+  const state = createLifecycle(123, 'writer', 'change', baseSha, 'main', baseSha, target);
+  state.kind = 'spec_change';
+  state.spec = { changeType: 'feature', features: ['012'], allocation: {} };
+  state.branch = branchFor(state.kind, 123, 1);
+  const path = 'targets/42/locks/feature/012.json';
+  state.locks = { desired: [path], acquired: [] };
+  const owner = { kind: 'spec_change', issueNumber: 123, intake: 'label' };
+  let status = 409;
+  let content = JSON.stringify({ owner });
+  let readStatus = 200;
+  let deleted = false;
+  const control = api((method, url, body, query) => {
+    if (url.endsWith('/git/ref/heads/sdlc-state')) return { object: { sha: baseSha } };
+    if (url.endsWith('/contents/targets/42/issues/123.json')) return { content: { sha: newSha } };
+    if (url.endsWith('/contents/targets/42/locks/feature')) return [{ name: '012.json' }];
+    assert.equal(url, `/repos/owner/control/contents/${path}`);
+    if (method === 'GET') {
+      assert.equal(query.get('ref'), 'sdlc-state');
+      if (readStatus !== 200) return Response.json({ message: 'read failed' }, { status: readStatus });
+      return { type: 'file', size: content.length, content: Buffer.from(content).toString('base64'), sha: baseSha };
+    }
+    assert.equal(body.branch, 'sdlc-state');
+    if (method === 'PUT') {
+      assert.equal('sha' in body, false);
+      assert.deepEqual(JSON.parse(Buffer.from(String(body.content), 'base64').toString()), { owner });
+      return Response.json({ message: 'create failed' }, { status });
+    }
+    assert.equal(method, 'DELETE');
+    assert.equal(body.sha, baseSha);
+    deleted = true;
+    return {};
+  });
+  const github = new GitHub('owner/control', policy, 'sdlc[bot]', control, 'auto',
+    { ...target, api: api(() => assert.fail('No target token for lock operations')) });
+  const record = { state, version: baseSha };
+  for (status of [409, 422]) {
+    state.locks.acquired = [];
+    await reconcileLocks(github, record, 'none', 1);
+    assert.deepEqual(state.locks.acquired, [path]);
+  }
+  state.locks.acquired = [];
+  readStatus = 503;
+  await assert.rejects(reconcileLocks(github, record, 'none', 1), { status: 503 });
+  readStatus = 200;
+  content = '{';
+  await assert.rejects(reconcileLocks(github, record, 'none', 1), SyntaxError);
+  content = JSON.stringify({ owner: { ...owner, issueNumber: 124 } });
+  await assert.rejects(releaseLock(github, state, path), /busy/);
+  assert.equal(deleted, false);
+  content = JSON.stringify({ owner });
+  await releaseLock(github, state, path);
+  assert.equal(deleted, true);
+  readStatus = 404;
+  await assert.rejects(withFeatureLocks(github, record, ['012'], 1, async () => undefined), { status: 422 });
+});
+
+test('scheduled recovery can select an unlabelled holder past the Contents directory limit', async () => {
+  const first = Array.from({ length: 1000 }, (_, i) => ({ name: `${i + 1}.json` }));
+  let truncated = false;
+  const github = new GitHub('owner/repo', policy, 'sdlc[bot]', api((_method, path) => {
+    if (path.endsWith('/contents/issues')) return first;
+    if (path.endsWith('/git/ref/heads/sdlc-state')) return { object: { sha: baseSha } };
+    if (path.endsWith(`/git/commits/${baseSha}`)) return { tree: { sha: 'root' } };
+    if (path.endsWith('/git/trees/root')) return { tree: [{ type: 'tree', path: 'issues', sha: newSha }] };
+    if (path.endsWith(`/git/trees/${newSha}`)) {
+      return { truncated, tree: [...first.map(item => ({ path: item.name })), { path: '1001.json' }] };
+    }
+    assert.ok(path.endsWith('/issues'));
+    return [];
+  }));
+  assert.equal((await github.activeIssues()).at(-1), 1001);
+  truncated = true;
+  await assert.rejects(github.activeIssues(), /Incomplete/);
+});
+
+test('publication recovery requires one exact bot, kind, plan, branch, repository, base and head match', async () => {
+  const state = publishable();
+  state.kind = 'spec_change';
+  state.branch = branchFor(state.kind, state.issueNumber, 1);
+  state.publishIntent = { branch: state.branch, headSha: state.headSha };
+  const expected = { number: 126, user: { login: 'sdlc[bot]' }, body: `<!-- sdlc:spec_change:123:${state.plan!.hash} -->\n`,
+    head: { ref: state.branch, sha: newSha, repo: { full_name: 'owner/repo' } }, base: { ref: 'main' } };
+  let results: unknown[] = [expected];
+  const github = new GitHub('owner/repo', policy, 'sdlc[bot]', api((_method, path, _body, query) => {
+    assert.ok(path.endsWith('/pulls'));
+    assert.equal(query.get('state'), 'all');
+    assert.equal(query.get('head'), `owner:${state.branch}`);
+    return results;
+  }));
+  assert.equal(await github.findPublication(state), 126);
+  for (const override of [{ user: { login: 'other' } }, { body: expected.body.replace('spec_change', 'build') },
+    { body: expected.body.replace(state.plan!.hash, digest('old')) }, { base: { ref: 'other' } },
+    { head: { ...expected.head, ref: 'other' } }, { head: { ...expected.head, sha: baseSha } },
+    { head: { ...expected.head, repo: { full_name: 'owner/other' } } }]) {
+    results = [{ ...expected, ...override }];
+    await assert.rejects(github.findPublication(state), /Uncertain/);
+  }
+  results = [];
+  assert.equal(await github.findPublication(state), undefined);
+  state.headSha = baseSha;
+  await assert.rejects(github.findPublication(state), /Stale/);
+});
 
 test('every delivery phase keeps the exact version-2 state bytes through load, migration and save', async () => {
   for (const phase of phaseSchema.options) {

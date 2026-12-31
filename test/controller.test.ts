@@ -9,7 +9,8 @@ import { Controller, RetryablePlatformError, type Comment, type Platform, type R
 import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type FeedbackThread, type Intake,
   type Policy, type Report, type Verdict } from '../src/contracts.ts';
 import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
-import { adoptControlRevision, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
+import { adoptControlRevision, branchFor, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
+import type { LockOwner } from '../src/locks.ts';
 import { fileDigest } from '../src/dependencies.ts';
 
 const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
@@ -70,6 +71,19 @@ class FakePlatform implements Platform {
     return 'f'.repeat(40);
   }
   async trustedPathsChanged(from: string, to: string) { return from !== to && this.trustedChange; }
+  locks = new Map<string, { owner: LockOwner; sha: string }>();
+  async readLock(path: string) { return this.locks.get(path); }
+  async featureLockPaths() { return [...this.locks.keys()].filter(path => path.startsWith('locks/feature/')); }
+  async createLock(path: string, owner: LockOwner) {
+    if (this.locks.has(path)) throw Object.assign(new Error('Exists'), { status: 422 });
+    this.locks.set(path, { owner, sha: this.version! });
+  }
+  async deleteLock(path: string, sha: string) {
+    assert.equal(this.locks.get(path)?.sha, sha);
+    this.locks.delete(path);
+  }
+  async discardBuildIntent() { throw new Error('Unexpected build intake'); }
+  async findPublication() { return this.published ? 126 : undefined; }
   // Mirrors GitHub.save/GitHub.load exactly: raw JSON on write, schema-validated on read.
   async load() {
     if (this.raw === undefined) return undefined;
@@ -305,6 +319,149 @@ async function planned() {
   await controller.tick(123);
   return { platform, controller };
 }
+
+async function specPlan() {
+  const { platform } = await planned();
+  platform.patch(state => {
+    state.kind = 'spec_change';
+    state.spec = { changeType: 'feature', features: ['012', '123'], allocation: {} };
+    state.branch = branchFor(state.kind, state.issueNumber, 1);
+  });
+  return { platform, controller: new Controller(platform, policySchema.parse({ ...policy, spec: {} })) };
+}
+
+test('stale and unauthorized approvals cannot take locks, and a rejected revision check releases them', async () => {
+  const { platform, controller } = await specPlan();
+  platform.reply('/sdlc approve v1', 'outsider');
+  platform.reply('/sdlc approve v2');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.locks, undefined);
+  assert.match(platform.outputs.get('comment:2')!, /stale/);
+  platform.reply('/sdlc approve v1');
+  platform.baselineSha = 'b'.repeat(40);
+  platform.trustedChange = true;
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:3')!, /trusted revision/);
+  assert.equal(platform.locks.size, 0);
+  assert.deepEqual(platform.stored!.state.locks, { desired: [], acquired: [] });
+  assert.equal(platform.stored!.state.approval, undefined);
+});
+
+for (const crash of ['after intent', 'after create', 'before approval']) {
+  test(`spec approval restart ${crash} rechecks the command without consuming it`, async () => {
+    const { platform, controller } = await specPlan();
+    platform.reply('/sdlc approve v1');
+    const create = platform.createLock.bind(platform);
+    const save = platform.save.bind(platform);
+    platform.createLock = async (path, owner) => {
+      if (crash === 'after intent') throw Object.assign(new Error('Unavailable'), { status: 503 });
+      await create(path, owner);
+      if (crash === 'after create') throw new Error('Connection lost');
+    };
+    platform.save = async record => {
+      if (record.state.approval) throw new Error('Interrupted approval save');
+      await save(record);
+    };
+    await assert.rejects(controller.tick(123), /Unavailable|Connection lost|Interrupted approval/);
+    const path = 'locks/feature/012.json';
+    assert.deepEqual(platform.stored!.state.processedEvents, []);
+    assert.deepEqual(platform.stored!.state.locks?.desired, [path]);
+    assert.deepEqual(platform.stored!.state.locks?.acquired, crash === 'before approval' ? [path] : []);
+    assert.equal(platform.locks.has(path), crash !== 'after intent');
+    platform.createLock = create;
+    platform.save = save;
+    await new Controller(platform, controller.policy).tick(123);
+    assert.deepEqual(platform.stored!.state.processedEvents, ['comment:1']);
+    assert.deepEqual(platform.stored!.state.locks, { desired: [path], acquired: [path] });
+    assert.equal(platform.stored!.state.approval!.commentId, 1);
+    assert.equal(platform.locks.size, 1);
+  });
+}
+
+test('revision preserves ownership until the new approval; cancellation without a PR releases it', async () => {
+  const { platform, controller } = await specPlan();
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  const original = platform.locks.get('locks/feature/012.json');
+  assert.ok(original);
+  platform.reply('/sdlc revise Change another feature');
+  await controller.tick(123);
+  assert.equal(platform.locks.get('locks/feature/012.json'), original);
+  platform.finish({ plan: 'Update a different feature.' });
+  await controller.tick(123);
+  platform.patch(state => { state.spec!.features = ['013']; });
+  platform.reply('/sdlc approve v2');
+  await controller.tick(123);
+  assert.deepEqual([...platform.locks.keys()], ['locks/feature/013.json']);
+  platform.reply('/sdlc cancel');
+  await controller.tick(123);
+  assert.equal(platform.locks.size, 0);
+});
+
+test('cancel after a lost PR acknowledgement preserves the lock until the recovered PR closes', async () => {
+  const { platform, controller } = await specPlan();
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  platform.patch(state => {
+    state.phase = 'publishing';
+    state.job = undefined;
+    state.headSha = 'b'.repeat(40);
+    state.tasks = [{ id: 'spec', title: 'Spec', description: 'Write it', acceptance: ['Works'], dependsOn: [], completed: true }];
+    state.evidence = (['scan', 'security', 'test', 'validate', 'document', 'review'] as const).map(stage =>
+      ({ stage, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha }));
+  });
+  const publish = platform.publish.bind(platform);
+  platform.publish = async state => {
+    assert.deepEqual(platform.stored!.state.publishIntent, { branch: state.branch, headSha: state.headSha });
+    await publish(state);
+    throw new Error('Lost PR response');
+  };
+  await assert.rejects(controller.tick(123), /Lost PR response/);
+  assert.equal(platform.stored!.state.prNumber, undefined);
+  platform.reply('/sdlc cancel');
+  const restart = new Controller(platform, controller.policy);
+  const lookup = platform.findPublication.bind(platform);
+  platform.findPublication = async () => { throw new Error('Uncertain publication'); };
+  await assert.rejects(restart.tick(123), /Uncertain publication/);
+  assert.ok(platform.stored!.state.publishIntent);
+  assert.equal(platform.locks.size, 1);
+  platform.findPublication = lookup;
+  await restart.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.stored!.state.prNumber, 126);
+  assert.equal(platform.locks.size, 1);
+  await restart.tick(123);
+  assert.equal(platform.stored!.state.prNumber, 126);
+  assert.equal(platform.stored!.state.publishIntent, undefined);
+  assert.equal(platform.locks.size, 1);
+  platform.disposition = 'closed';
+  await restart.tick(123);
+  assert.equal(platform.locks.size, 0);
+  assert.equal(platform.published, 1);
+});
+
+test('a merge interrupted before lock deletion finishes cleanup before it becomes quiescent', async () => {
+  const { platform, controller } = await specPlan();
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  platform.patch(state => {
+    state.phase = 'pr_open';
+    state.prNumber = 126;
+    state.job = undefined;
+  });
+  platform.disposition = 'merged';
+  const remove = platform.deleteLock.bind(platform);
+  platform.deleteLock = async () => { throw new Error('Delete interrupted'); };
+  await assert.rejects(controller.tick(123), /Delete interrupted/);
+  assert.equal(platform.stored!.state.phase, 'merged');
+  assert.equal(platform.stored!.state.quiescent, undefined);
+  assert.equal(platform.locks.size, 1);
+  platform.deleteLock = remove;
+  await new Controller(platform, controller.policy).tick(123);
+  assert.equal(platform.locks.size, 0);
+  assert.equal(platform.stored!.state.quiescent, true);
+  assert.equal(platform.closedTasks, 1);
+});
 
 async function coding() {
   const context = await planned();
