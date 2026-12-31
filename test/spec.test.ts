@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { changeRecordSchema, computeDelta, deriveRequirements, isSpecArtifact, parseSpec, requirementHash,
-  requirementsSchema, scanAnnotations, specHash, validateSpecSet, type SpecFiles } from '../src/spec.ts';
+import { specPolicySchema } from '../src/contracts.ts';
+import { buildManifestPath, changeRecordSchema, checkSpecSnapshot, computeDelta, constitutionPath, deriveRequirements,
+  isSpecArtifact, parseSpec, requirementHash, requirementsSchema, scanAnnotations, specHash, validateSpecSet,
+  type SpecFiles } from '../src/spec.ts';
 
 const fixture = (name: string) => readFileSync(`test/fixtures/spec/012-read-note/${name}`, 'utf8');
 const spec = fixture('spec.md');
@@ -11,7 +13,7 @@ const plan = fixture('plan.md');
 const published = requirementsSchema.parse(JSON.parse(fixture('requirements.json')));
 const prefix = 'specs/012-read-note/';
 const id = 'REQ-012-001';
-const policy = { maxFeatures: 50, maxRequirements: 400, maxSpecBytes: 400000, maxRequirementChars: 2000 };
+const policy = specPolicySchema.parse({});
 function files(markdown = spec, design = plan) {
   return new Map([[prefix + 'spec.md', markdown], [prefix + 'plan.md', design]]);
 }
@@ -19,6 +21,80 @@ const base = { '012': published };
 const text = 'The reader must show the saved note.';
 const empty = { added: {}, modified: {}, retired: {}, touchedFeatures: [], planChanged: [], bodyChanged: [] };
 const block = spec.slice(spec.indexOf('#### REQ-'), spec.indexOf('## Success Criteria'));
+const recordPath = prefix + 'requirements.json';
+const predecessor = new Map([[recordPath, fixture('requirements.json')]]);
+function snapshot(markdown = spec, design = plan) {
+  return files(markdown, design).set(constitutionPath, 'Project rules').set(recordPath, fixture('requirements.json'));
+}
+
+test('snapshot checks the complete set, exact stored bytes, and publication level', () => {
+  const check = (input: SpecFiles) => checkSpecSnapshot(input, policy, { base: predecessor }).issues;
+  assert.deepEqual(check(snapshot()), []);
+  assert.deepEqual(check(files()), [{ rule: 'missing-constitution', path: constitutionPath, line: 1 }]);
+  const missing = snapshot();
+  missing.delete(recordPath);
+  assert.deepEqual(check(missing), [{ rule: 'missing-requirements', path: recordPath, line: 1 }]);
+  const other = snapshot().set('specs/013-other/spec.md', spec.replace(id, 'REQ-013-001'));
+  assert.deepEqual(check(other), [{ rule: 'missing-plan', path: 'specs/013-other/plan.md', line: 1 }]);
+  other.set('specs/013-other/plan.md', plan.replace(id, 'REQ-013-001')).set('specs/013-other/requirements.json', '{}');
+  assert.deepEqual(check(other), [{ rule: 'stale-requirements', path: 'specs/013-other/requirements.json', line: 1 }]);
+  for (const [input, rule, path, line] of [
+    [snapshot().set(recordPath, JSON.stringify(published)), 'stale-requirements', recordPath, 1],
+    [snapshot().set(prefix + 'tasks.md', ''), 'artifact', prefix + 'tasks.md', 1],
+    [snapshot(spec.replace(id, 'REQ-013-001')), 'wrong-feature', prefix + 'spec.md', 17],
+    [snapshot(spec.replace(text, '\u200b' + text)), 'forbidden-character', prefix + 'spec.md', 19],
+  ] as const) assert.deepEqual(check(input)[0], { rule, path, line });
+  const draft = snapshot().set(prefix + 'research.md', 'Pending\n[NEEDS CLARIFICATION]');
+  assert.deepEqual(checkSpecSnapshot(draft, policy, { base: predecessor, level: 'draft' }).issues, []);
+  assert.deepEqual(check(draft), [{ rule: 'clarification', path: prefix + 'research.md', line: 2 }]);
+});
+
+test('published active and retired IDs survive edits, deletion, and candidate record replacement', () => {
+  const check = (input: SpecFiles) => checkSpecSnapshot(input, policy, { base: predecessor }).issues;
+  const dropped = snapshot().set(recordPath, JSON.stringify({ ...published, retired: {} }, null, 2) + '\n');
+  assert.deepEqual(check(dropped), [{ rule: 'tombstone', path: recordPath, line: 1 }]);
+  assert.deepEqual(checkSpecSnapshot(dropped, policy).issues, []);
+  assert.equal(check(new Map([[constitutionPath, 'Rules']]))[0]?.rule, 'missing-published-feature');
+  const reused = snapshot(spec.replace(id, 'REQ-012-002'), plan.replace(id, 'REQ-012-002')).set(recordPath, '{}');
+  assert.deepEqual(check(reused), [{ rule: 'retired-id', path: prefix + 'spec.md', line: 17 }]);
+  const removed = snapshot(spec.replace(block, ''), plan.replace(id, 'the old requirement'));
+  removed.set(recordPath, JSON.stringify({ ...published, active: {} }));
+  assert.deepEqual(check(removed), [{ rule: 'tombstone', path: recordPath, line: 1 }]);
+  const result = checkSpecSnapshot(removed, policy, { base: predecessor, derive: true });
+  assert.deepEqual(result.issues, []);
+  const bytes = result.derived.get(recordPath)!;
+  assert.deepEqual(JSON.parse(bytes).retired, { ...published.active, ...published.retired });
+  assert.deepEqual(check(removed.set(recordPath, bytes)), []);
+  for (const bad of ['{', '{}', JSON.stringify({ ...published, active: { 'REQ-013-001': published.planHash }, retired: {} })]) {
+    assert.equal(checkSpecSnapshot(dropped, policy, { base: new Map([[recordPath, bad]]) }).issues[0]?.rule, 'base-requirements');
+  }
+});
+
+test('derivation counts new records but not the constitution against the spec byte budget', () => {
+  const input = files().set(constitutionPath, 'x'.repeat(20_000));
+  const limit = Buffer.byteLength(spec + plan + fixture('requirements.json'));
+  const derive = (maxSpecBytes: number) => checkSpecSnapshot(input, { ...policy, maxSpecBytes },
+    { base: predecessor, derive: true });
+  assert.deepEqual(derive(limit).issues, []);
+  assert.deepEqual(derive(limit - 1).issues, [{ rule: 'spec-bytes', path: 'specs/', line: 1 }]);
+});
+
+test('optional build manifest is strict about hashes, scope, static trace, and pre-gate fields', () => {
+  const { active, bodyHash, planHash } = published;
+  const scope = { added: [], modified: [id], retired: ['REQ-012-002'], rework: [] };
+  const manifest = { built: active, features: { '012': { bodyHash, planHash } }, planHash, scope,
+    specHash: specHash(base), specSha: 'a'.repeat(40), toolVersions: { node: '24.8.0' }, trace: { [id]: ['test/reader.test.ts'] } };
+  const check = (value: string) => checkSpecSnapshot(snapshot().set(buildManifestPath, value), policy, { base: predecessor });
+  assert.deepEqual(check(JSON.stringify(manifest)).issues, []);
+  assert.deepEqual(check(JSON.stringify({ ...manifest, name: 'notes-1' })).issues, []);
+  for (const bad of [{ timestamp: 1 }, { evidenceDigest: bodyHash }, { specSha: 'bad' }, { built: { [id]: 'bad' } },
+    { trace: { [id]: ['b.ts', 'a.ts'] } }, { trace: { [id]: ['../a.ts'] } }, { scope: { ...scope, added: [id, id] } },
+    { features: { '12': { bodyHash, planHash } } }, { toolVersions: null }]) {
+    assert.deepEqual(check(JSON.stringify({ ...manifest, ...bad })).issues,
+      [{ rule: 'manifest-schema', path: buildManifestPath, line: 1 }]);
+  }
+  assert.equal(check('{').issues[0]?.rule, 'manifest-schema');
+});
 
 test('the worked spec, plan, retirement and snapshot reproduce the design record bytes', () => {
   const parsed = parseSpec(spec);
@@ -153,7 +229,7 @@ test('parse every clarification and reject markers at publication, but reject hi
 test('enforce exact byte, requirement, feature, and paragraph bounds with bounded diagnostics', () => {
   const size = Buffer.byteLength(spec + plan + 'é');
   const input = files().set(prefix + 'research.md', 'é');
-  const exact = { maxSpecBytes: size, maxRequirements: 1, maxFeatures: 1, maxRequirementChars: text.length };
+  const exact = { ...policy, maxSpecBytes: size, maxRequirements: 1, maxFeatures: 1, maxRequirementChars: text.length };
   assert.deepEqual(validateSpecSet(input, exact), []);
   for (const [key, rule] of [['maxSpecBytes', 'spec-bytes'], ['maxRequirements', 'requirement-count'],
     ['maxFeatures', 'feature-count'], ['maxRequirementChars', 'requirement-length']] as const) {

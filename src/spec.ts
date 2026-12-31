@@ -1,14 +1,13 @@
 import { createHash } from 'node:crypto';
 import { createScanner, SyntaxKind } from 'typescript/unstable/ast';
 import { z } from 'zod';
+import { isSafePath } from './changes.ts';
+import { buildStateSchema, featureSchema, requirementIdSchema, sortedUnique, type SpecPolicy } from './contracts.ts';
 
 export type SpecFiles = ReadonlyMap<string, string | { content: string; mode: string }>;
-export interface SpecPolicy {
-  maxFeatures: number;
-  maxRequirements: number;
-  maxSpecBytes: number;
-  maxRequirementChars: number;
-}
+export const constitutionPath = '.specify/memory/constitution.md';
+export const buildManifestPath = '.sdlc/build-manifest.json';
+export const maxSpecFiles = 10_000;
 
 const numberPattern = '(?:00[1-9]|0[1-9]\\d|[1-9]\\d{2,})';
 const idPattern = `REQ-${numberPattern}-(?!000)\\d{3}`;
@@ -24,6 +23,15 @@ export const requirementsSchema = z.strictObject({
     .map(id => id.split('-')[1])).size <= 1, 'Mixed features');
 export type Requirements = z.infer<typeof requirementsSchema>;
 export type RequirementsByFeature = Record<string, Requirements>;
+
+export const buildManifestSchema = buildStateSchema.pick({ specSha: true, specHash: true, name: true, scope: true }).extend({
+  planHash: hash,
+  built: z.record(requirementIdSchema.build, hash),
+  features: z.record(featureSchema, z.strictObject({ bodyHash: hash, planHash: hash })),
+  toolVersions: z.record(z.string().min(1), z.string().min(1)),
+  trace: z.record(requirementIdSchema.build, z.array(z.string().max(240).refine(isSafePath)).refine(sortedUnique)),
+});
+export type BuildManifest = z.infer<typeof buildManifestSchema>;
 
 export const changeRecordSchema = z.strictObject({
   issue: z.string().regex(/^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*$/),
@@ -55,6 +63,9 @@ export function requirementHash(text: string, scenarios: readonly Scenario[]): s
 
 interface Diagnostic { rule: string; line: number }
 export interface SpecIssue extends Diagnostic { path: string }
+export function specIssue(rule: string, path: string, line = 1): SpecIssue {
+  return { rule, path: path.slice(0, 240).replace(/[^\w./-]/g, '?'), line };
+}
 interface Requirement { id: string; text: string; scenarios: Scenario[]; contentHash: string; line: number }
 const story = /^### User Story ([1-9]\d*) - (\S.*) \(Priority: P([1-9]\d*)\)$/;
 const specSections = [/^# Feature Specification: (\S.*)$/, '## User Scenarios & Testing', story, '### Edge Cases',
@@ -202,7 +213,7 @@ function content(files: SpecFiles, path: string) {
 export function validateSpecSet(files: SpecFiles, policy: SpecPolicy,
   options: { level?: 'draft' | 'publication'; retiredIds?: ReadonlySet<string> } = {}): SpecIssue[] {
   // Bound the work even when all entries are empty. Do not sort an unbounded input.
-  if (files.size > 10_000) return [{ rule: 'file-count', path: 'specs/', line: 1 }];
+  if (files.size > maxSpecFiles) return [{ rule: 'file-count', path: 'specs/', line: 1 }];
   let bytes = 0;
   for (const file of files.values()) {
     bytes += Buffer.byteLength(typeof file === 'string' ? file : file.content);
@@ -210,7 +221,7 @@ export function validateSpecSet(files: SpecFiles, policy: SpecPolicy,
   }
   const issues: SpecIssue[] = [];
   function report(path: string, rule: string, line = 1) {
-    if (issues.length < 50) issues.push({ path: path.slice(0, 240).replace(/[^\w./-]/g, '?'), rule, line });
+    if (issues.length < 50) issues.push(specIssue(rule, path, line));
   }
   const features = new Map<string, string>();
   for (const path of [...files.keys()].sort()) {
@@ -305,6 +316,80 @@ export function deriveRequirements(files: SpecFiles, previous: RequirementsByFea
   }
   if (Object.keys(previous).some(feature => !result[feature])) throw new Error('Missing published feature');
   return result;
+}
+
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text); }
+  catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+}
+
+// The caller supplies the published records separately. Only spec.md and
+// plan.md determine new hashes, even when the candidate has a derived file.
+export function checkSpecSnapshot(files: SpecFiles, policy: SpecPolicy, options: {
+  base?: SpecFiles; level?: 'draft' | 'publication'; derive?: boolean;
+} = {}) {
+  const derived = new Map<string, string>();
+  const fail = (rule: string, path: string) => ({ issues: [specIssue(rule, path)], derived });
+  if (!files.has(constitutionPath)) return fail('missing-constitution', constitutionPath);
+  const manifest = content(files, buildManifestPath);
+  if (manifest !== undefined && !buildManifestSchema.safeParse(parseJson(manifest)).success) {
+    return fail('manifest-schema', buildManifestPath);
+  }
+
+  const previous: RequirementsByFeature = {};
+  const retiredIds = new Set<string>();
+  const publishedPaths = new Map<string, string>();
+  for (const [path, file] of options.base ?? []) {
+    const match = featurePath.exec(path);
+    if (match?.[3] !== 'requirements.json') continue;
+    const feature = match[2]!;
+    const result = requirementsSchema.safeParse(parseJson(typeof file === 'string' ? file : file.content));
+    if (!result.success || previous[feature] || typeof file !== 'string' && file.mode !== '100644' ||
+        [...Object.keys(result.data.active), ...Object.keys(result.data.retired)].some(id => !id.startsWith(`REQ-${feature}-`))) {
+      return fail('base-requirements', path);
+    }
+    previous[feature] = result.data;
+    publishedPaths.set(feature, path);
+    for (const id of Object.keys(result.data.retired)) retiredIds.add(id);
+  }
+
+  const specs = new Map([...files].filter(([path]) => path.startsWith('specs/')));
+  const issues = validateSpecSet(specs, policy, { level: options.level ?? 'publication', retiredIds });
+  if (issues.length) return { issues, derived };
+  const paths = new Map<string, string>();
+  for (const path of specs.keys()) {
+    const match = featurePath.exec(path);
+    if (match?.[3] === 'spec.md') paths.set(match[2]!, `specs/${match[1]}/requirements.json`);
+  }
+  for (const [feature, path] of publishedPaths) {
+    if (!paths.has(feature)) return fail('missing-published-feature', path);
+  }
+  const expected = deriveRequirements(specs, previous);
+  for (const [feature, path] of paths) {
+    const record = expected[feature]!;
+    const bytes = JSON.stringify(record, null, 2) + '\n';
+    const actual = content(specs, path);
+    if (actual === bytes) continue;
+    if (!options.derive) {
+      if (actual === undefined) return fail('missing-requirements', path);
+      const candidate = requirementsSchema.safeParse(parseJson(actual));
+      if (candidate.success && Object.entries(record.retired).some(([id, value]) => candidate.data.retired[id] !== value)) {
+        return fail('tombstone', path);
+      }
+      return fail('stale-requirements', path);
+    }
+    derived.set(path, bytes);
+    specs.set(path, bytes);
+  }
+  // New records count towards the same limits as already committed files.
+  if (derived.size) {
+    const errors = validateSpecSet(specs, policy, { level: options.level });
+    if (errors.length) return { issues: errors, derived: new Map<string, string>() };
+  }
+  return { issues, derived };
 }
 
 export function computeDelta(base: RequirementsByFeature, candidateFiles: SpecFiles) {

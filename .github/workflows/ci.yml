@@ -36,6 +36,46 @@ jobs:
           name: coverage
           path: coverage
           retention-days: 14
+  spec:
+    name: CI / Spec
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Detect spec changes against the event base
+        id: paths
+        run: |
+          [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          status=0
+          git -C source diff --quiet --no-renames --ignore-submodules=none "$BASE" HEAD -- specs .specify .sdlc || status=$?
+          if [[ "$status" == 1 ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            exit "$status"
+          fi
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        if: steps.paths.outputs.changed == 'true'
+        with:
+          ref: ${{ env.BASE }}
+          path: control
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        if: steps.paths.outputs.changed == 'true'
+        with:
+          node-version: '24'
+      - name: Check the complete candidate with the base tools and policy
+        if: steps.paths.outputs.changed == 'true'
+        working-directory: control
+        run: |
+          npm ci --ignore-scripts
+          npm run spec:check -- --source ../source --base "$BASE"
   codeql:
     name: CI / CodeQL
     runs-on: ubuntu-latest

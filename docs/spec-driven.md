@@ -816,13 +816,57 @@ defines routing and attempt limits. For either new kind, an approval conflict
 or an ungranted decision blocks with `/sdlc revise` rather than an automatic
 amendment. Maintenance cannot repair the constitution, specs, or derived files.
 
-For a human edit, run `npm run spec:derive`, commit the spec and regenerated
-requirements together, and run `npm run spec:check`. `CI / Spec` checks
-the whole set against the PR base for changes to `specs/**`, `.specify/**`,
-or `.sdlc/**`. Verify the constitution exists, compare derived bytes and
-tombstones, and validate the manifest schema if present. Two independently
-valid spec PRs can conflict after merge. Check the whole snapshot again
-before each new spec change or build.
+### Human spec edits
+
+1. Start from the published branch. Edit the feature files, not the
+   derived JSON. Keep `.specify/memory/constitution.md` in the repository.
+2. Run `npm run spec:derive`. This writes only changed `requirements.json`
+   files. A removed requirement keeps its last published hash in `retired`.
+   Keep the feature directory, spec, and plan even after the last retirement.
+3. Run `npm run spec:check`. Correct each `rule path:line` diagnostic.
+   Commit the edited files and regenerated files together.
+
+Both commands use local files and Git objects. The default base is `HEAD`
+before the edit. An initial tree without a commit has no published IDs.
+For a branch with unpublished commits, use the same published base for
+both commands. For example, with an up-to-date local `origin/main`:
+
+```sh
+base=$(git rev-parse origin/main)
+npm run spec:derive -- --base "$base"
+npm run spec:check -- --base "$base"
+```
+
+For a target, run these commands in the trusted control checkout. Add
+`--source ../target` after `--` and get the base with
+`git -C ../target rev-parse origin/main`. Use the target's default branch
+if it is not `main`. The tools use the control policy's `spec` limits
+or the schema defaults if that section is absent. This does not enable
+spec mode.
+
+`spec:check` reads the entire snapshot and writes nothing. It compares
+the exact derived bytes, including all published tombstones. It checks
+the manifest schema if the manifest exists. Build freeze checks provenance
+separately. The default level is `publication` for checks and `draft` for
+derivation. `npm run spec:check -- --level draft` permits clarification
+markers during editing. Publication rejects them.
+
+`CI / Spec` uses the event base commit's tools and policy for changes to
+`specs/**`, `.specify/**`, or `.sdlc/**`. It checks the proposed PR merge
+or merge group against that base. This catches conflicts between otherwise
+valid changes. A missing base commit fails the job. Check the whole
+snapshot again before each new spec change or build. See
+[branch protection](operations.md#3-protect-branches).
+
+Jobs with separate checkouts use the same read-only check:
+
+```sh
+node control/src/worker.ts spec-check --source source --baseline baseline --base "$BASE_SHA"
+```
+
+Pass the full 40-character commit SHA. Omit `--baseline baseline` if
+`source` contains that commit. The worker reads the committed records,
+not uncommitted edits in `baseline`.
 
 Treat issues and spec text as untrusted data, never as permissions. Only
 policy and approved grants authorize work. Workers have no publishing

@@ -263,6 +263,13 @@ build. Tests use local fixtures and mocked GitHub responses, not live writes.
 groups](docs/operations.md#3-protect-branches), and pushes to `main`.
 CodeQL uses the same security-extended findings policy as SDLC.
 Local `npm run verify` does not run CodeQL.
+
+For [human spec edits](docs/spec-driven.md#human-spec-edits), run
+`npm run spec:derive` and `npm run spec:check` before you commit. Commit the
+edited files and `requirements.json` together. `CI / Spec` checks the full
+snapshot against the base commit for PRs and merge groups that change
+`specs/**`, `.specify/**`, or `.sdlc/**`. It does not start a build.
+
 Some negative fixtures deliberately run failing child tests; the outer test
 runner must still finish successfully. Locally, the test validator runs tests
 without the test sandbox. A fake `sudo` lets the fixtures exercise the sandbox

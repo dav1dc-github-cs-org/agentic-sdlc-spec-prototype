@@ -3,9 +3,10 @@ import { execFileSync } from 'node:child_process';
 import { appendFileSync, closeSync, constants, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
 import { z } from 'zod';
 import { assessChanges, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges, type Capabilities } from './changes.ts';
-import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
+import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, specPolicySchema, workerReportSchema, type Blocker, type Change,
   type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { feedbackFixes } from './feedback.ts';
@@ -14,6 +15,8 @@ import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, execu
   type TargetRef } from './lifecycle.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory,
   verifyManifest, workerTarget } from './source.ts';
+import { checkSpecSnapshot, specIssue, type SpecIssue } from './spec.ts';
+import { readSpecBase, readSpecFiles, SpecInputError } from './spec-io.ts';
 import { registryPath } from './targets.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -383,6 +386,32 @@ function dependencies(): void {
   verifyDependencyFiles(context.state, source);
 }
 
+function specCommand(derive: boolean): SpecIssue[] {
+  let failure = specIssue('arguments', 'specs/');
+  try {
+    const { values } = parseArgs({ args: process.argv.slice(3), options: {
+      source: { type: 'string', default: process.cwd() === root ? '.' : 'source' },
+      baseline: { type: 'string' }, base: { type: 'string' }, level: { type: 'string', default: derive ? 'draft' : 'publication' },
+    } });
+    if (!values.source || values.level !== 'draft' && values.level !== 'publication' ||
+        values.baseline !== undefined && (!values.baseline || !values.base)) return [failure];
+    const policyPath = '.github/sdlc/policy.json';
+    failure = specIssue('policy', policyPath);
+    const policy = resolvePolicy(JSON.parse(readFileSync(join(root, policyPath), 'utf8'))).spec ?? specPolicySchema.parse({});
+    failure = specIssue('read-error', 'specs/');
+    const directory = realpathSync(values.source);
+    const base = readSpecBase(values.baseline ?? directory, policy, values.base);
+    const { issues, derived } = checkSpecSnapshot(readSpecFiles(directory, policy), policy, { base, level: values.level, derive });
+    if (derive && !issues.length) {
+      failure = specIssue('write-error', 'specs/');
+      writeDraft(directory, Array.from(derived, ([path, content]) => ({ path, content })));
+    }
+    return issues;
+  } catch (error) {
+    return [error instanceof SpecInputError ? error.issue : failure];
+  }
+}
+
 if (import.meta.main) {
   const operation = process.argv[2];
   if (operation === 'prepare') await prepare();
@@ -393,5 +422,11 @@ if (import.meta.main) {
   else if (operation === 'dependencies') dependencies();
   else if (operation === 'source') await source();
   else if (operation === 'materialize') materializeSource();
-  else throw new Error('Expected prepare, collect, check, checks, integrate, dependencies, source, or materialize');
+  else if (operation === 'spec-check' || operation === 'spec-derive') {
+    for (const issue of specCommand(operation === 'spec-derive')) {
+      console.error(`${issue.rule} ${issue.path}:${issue.line}`);
+      process.exitCode = 1;
+    }
+  }
+  else throw new Error('Expected prepare, collect, check, checks, integrate, dependencies, source, materialize, spec-check, or spec-derive');
 }
