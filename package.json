@@ -8,6 +8,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "spec:derive": "node src/worker.ts spec-derive",
+    "spec:check": "node src/worker.ts spec-check",
     "test": "node --test 'test/**/*.test.ts'",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test:coverage": "c8 --config .github/sdlc/coverage.json --include 'src/**/*.ts' --check-coverage --lines 80 --branches 70 node --test 'test/**/*.test.ts'",

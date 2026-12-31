@@ -774,6 +774,13 @@ installed bytes must pass preflight before feature tasks proceed. Ordinary
 default-branch pushes. For PRs and merge groups, CI checks the candidate
 with the validator from the event's base commit.
 
+`CI / Spec` is a separate PR and merge group check. For changes under
+`specs/`, `.specify/`, or `.sdlc/`, it reads the full candidate snapshot
+with the base commit's worker and policy. It compares derived records with
+the published IDs and hashes from Git. It does not run candidate code,
+write files, or produce lifecycle gate evidence. See
+[Human spec edits](spec-driven.md#human-spec-edits).
+
 The current checks include:
 
 - **CodeQL:** JavaScript/TypeScript, `security-extended` queries, and build mode
@@ -1408,6 +1415,8 @@ flowchart LR
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
 | [Lifecycle](../src/lifecycle.ts) | Domain | Ledger | Jobs, tasks, evidence, cost observations |
 | [Contracts](../src/contracts.ts) | Validation | Schemas | Parse untrusted data |
+| [Spec](../src/spec.ts) | Validation | Rules | Derive and check requirement hashes, retired IDs, and the build manifest schema |
+| [Spec input](../src/spec-io.ts) | Execution | Adapter | Read candidate files and local Git records for the worker |
 | [Changes](../src/changes.ts) | Validation | Policy | Restrict paths and sizes |
 | [Recovery](../src/recovery.ts) | Domain | Rules | Bound remedies, proposals, amendments and task steps |
 | [Dependencies](../src/dependencies.ts) | Validation | Provenance | Stage pinned public npm files and enforce exact patch authority |

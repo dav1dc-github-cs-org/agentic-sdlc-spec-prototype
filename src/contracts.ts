@@ -13,7 +13,7 @@ const modelSchema = modelSelectorSchema.refine(model => !['auto', 'unknown'].inc
 // Validation must never rewrite stored text: persisted plan hashes are computed over the exact body.
 const text = z.string().min(1).regex(/\S/);
 const taskIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
-const featureSchema = z.string().regex(/^(?:\d{3}|[1-9]\d{3,15})$/)
+export const featureSchema = z.string().regex(/^(?:\d{3}|[1-9]\d{3,15})$/)
   .refine(value => numberSchema.safeParse(Number(value)).success);
 const placeholderSchema = z.string().regex(/^NEW-[1-9]\d{0,15}$/).refine(id => Number.isSafeInteger(Number(id.slice(4))));
 const finalIdSchema = z.string().regex(/^REQ-\d+-(?!000)\d{3}$/).refine(id => featureSchema.safeParse(id.split('-')[1]).success);
@@ -71,7 +71,7 @@ export const specProposalSchema = z.array(proposalEntrySchema.refine(entry =>
 export type SpecProposal = z.infer<typeof specProposalSchema>;
 
 const features = z.array(featureSchema).max(50);
-const sortedUnique = (ids: string[]) => ids.every((id, index) => index === 0 || ids[index - 1]! < id);
+export const sortedUnique = (ids: string[]) => ids.every((id, index) => index === 0 || ids[index - 1]! < id);
 const specStateSchema = z.object({
   changeType: changeTypeSchema, features, allocation: z.record(placeholderSchema, finalIdSchema),
   fix: fixSchema.optional(),
@@ -80,7 +80,7 @@ const specStateSchema = z.object({
     'Each placeholder needs a distinct requirement ID');
 export type SpecState = z.infer<typeof specStateSchema>;
 const scopeIds = z.array(finalIdSchema).max(maxPlanRequirements);
-const buildStateSchema = z.object({
+export const buildStateSchema = z.object({
   specSha: shaSchema, specHash: hashSchema, manifestHash: hashSchema.nullable(), constitutionHash: hashSchema,
   scope: z.object({ added: scopeIds, modified: scopeIds, retired: scopeIds, rework: features }).strict()
     .refine(scope => Object.values(scope).every(sortedUnique), 'Build scope lists must be sorted and unique'),

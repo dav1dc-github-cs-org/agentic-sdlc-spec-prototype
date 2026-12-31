@@ -1,19 +1,114 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { policySchema } from '../src/contracts.ts';
+import { policySchema, specPolicySchema } from '../src/contracts.ts';
 import { createLifecycle, executionHash, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { describeCapabilities } from '../src/changes.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
+import { readSpecFiles } from '../src/spec-io.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
+
+test('offline worker detects a stale edit, derives only changed files and checks against the published commit', t => {
+  const workspace = mkdtempSync(join(tmpdir(), 'sdlc-spec-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const source = join(workspace, 'source');
+  const feature = join(source, 'specs/012-read-note');
+  const record = join(feature, 'requirements.json');
+  const markdown = join(feature, 'spec.md');
+  cpSync('test/fixtures/spec/012-read-note', feature, { recursive: true });
+  mkdirSync(join(source, '.specify/memory'), { recursive: true });
+  writeFileSync(join(source, '.specify/memory/constitution.md'), 'Rules');
+  const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Published');
+  const base = git('rev-parse', 'HEAD');
+  const before = readFileSync(record, 'utf8');
+  const preload = join(workspace, 'offline.mjs');
+  writeFileSync(preload, 'globalThis.fetch = () => { throw new Error("Unexpected network request"); };\n');
+  const run = (operation: string, ...args: string[]) => {
+    const result = spawnSync(process.execPath, ['--import', pathToFileURL(preload).href,
+      resolve('src/worker.ts'), operation, ...args], { cwd: workspace, encoding: 'utf8' });
+    assert.equal(result.error, undefined);
+    assert.equal(result.stdout, '');
+    return { status: result.status, error: result.stderr };
+  };
+  const pass = { status: 0, error: '' };
+  writeFileSync(markdown, readFileSync(markdown, 'utf8').replace('saved note.', 'changed note.'));
+  const snapshot = () => readdirSync(feature).map(name => [name, statSync(join(feature, name), { bigint: true }).mtimeNs]);
+  const edited = snapshot();
+  assert.deepEqual(run('spec-check'), { status: 1, error: 'stale-requirements specs/012-read-note/requirements.json:1\n' });
+  assert.deepEqual(snapshot(), edited);
+  assert.equal(readFileSync(record, 'utf8'), before);
+  assert.deepEqual(run('spec-derive'), pass);
+  const generated = snapshot();
+  assert.notEqual(readFileSync(record, 'utf8'), before);
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).retired, JSON.parse(before).retired);
+  assert.deepEqual(run('spec-derive'), pass);
+  assert.deepEqual(run('spec-check', '--source', source, '--base', base), pass);
+  assert.deepEqual(snapshot(), generated);
+  assert.equal(git('status', '--porcelain'), 'M specs/012-read-note/requirements.json\n M specs/012-read-note/spec.md');
+
+  const baseline = join(workspace, 'baseline');
+  execFileSync('git', ['clone', '--quiet', '--no-local', source, baseline]);
+  const modified = JSON.parse(readFileSync(record, 'utf8'));
+  writeFileSync(record, JSON.stringify({ ...modified, retired: {} }, null, 2) + '\n');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qam', 'Omit the tombstone');
+  assert.deepEqual(run('spec-check', '--baseline', baseline, '--base', base),
+    { status: 1, error: 'tombstone specs/012-read-note/requirements.json:1\n' });
+  assert.deepEqual(run('spec-check', '--base', 'f'.repeat(40)), { status: 1, error: 'git-read specs/:1\n' });
+  assert.deepEqual(run('spec-check', '--level', 'typo'), { status: 1, error: 'arguments specs/:1\n' });
+});
+
+test('spec inputs reject invalid UTF-8, symlinks, executable files and oversized reads before derivation', t => {
+  const root = mkdtempSync(join(tmpdir(), 'sdlc-spec-input-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const read = () => readSpecFiles(root, specPolicySchema.parse({ maxSpecBytes: 8 }));
+  mkdirSync(join(root, 'specs'));
+  const path = join(root, 'specs', 'bad\nname');
+  writeFileSync(path, Buffer.from([0xff]));
+  assert.throws(read, { issue: { rule: 'invalid-utf8', path: 'specs/bad?name', line: 1 } });
+  writeFileSync(path, '123456789');
+  assert.throws(read, /spec-bytes/);
+  rmSync(path);
+  writeFileSync(path, 'run', { mode: 0o755 });
+  assert.throws(read, /file-mode/);
+  rmSync(path);
+  symlinkSync(root, path);
+  assert.throws(read, /file-mode/);
+  rmSync(path);
+  mkdirSync(join(root, '.specify'));
+  symlinkSync(root, join(root, '.specify/memory'));
+  assert.throws(read, /file-mode/);
+});
+
+test('first derivation needs no prior commit and never creates a partial record on invalid input', t => {
+  const root = mkdtempSync(join(tmpdir(), 'sdlc-first-spec-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const feature = join(root, 'specs/012-read-note');
+  cpSync('test/fixtures/spec/012-read-note', feature, { recursive: true });
+  const record = join(feature, 'requirements.json');
+  rmSync(record);
+  execFileSync('git', ['init', '--quiet', root]);
+  const derive = () => spawnSync(process.execPath, ['src/worker.ts', 'spec-derive', '--source', root], { encoding: 'utf8' });
+  const missing = derive();
+  assert.equal(missing.status, 1);
+  assert.equal(missing.stderr, 'missing-constitution .specify/memory/constitution.md:1\n');
+  assert.throws(() => readFileSync(record), /ENOENT/);
+  mkdirSync(join(root, '.specify/memory'), { recursive: true });
+  writeFileSync(join(root, '.specify/memory/constitution.md'), 'Rules');
+  assert.equal(derive().status, 0);
+  assert.deepEqual(JSON.parse(readFileSync(record, 'utf8')).retired, {});
+  execFileSync(process.execPath, ['src/worker.ts', 'spec-check', '--source', root]);
+});
 
 test('workers accept only registered jobs at the exact trusted and source revisions', () => {
   const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40));

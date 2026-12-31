@@ -364,17 +364,22 @@ Do not require a PR for state updates, and do not require signed commits on
 either ruleset. The isolated root commit carries no signature, so a signing rule
 in the unbypassed ruleset permanently blocks branch creation.
 
-For the default branch, require pull requests, `CI / Verify`, `CI / CodeQL`, and human review.
+For the default branch, require pull requests, `CI / Verify`, `CI / CodeQL`,
+`CI / Spec`, and human review. Add `CI / Spec` to the ruleset only after
+the workflow and tools are on the default branch and the check has run.
+The workflow does not change GitHub settings.
 Protect automation and policy changes with code-owner or designated maintainer
 review. Do not permit the controller App to bypass these requirements.
 
 Before you require the [merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue),
-merge [CI](../.github/workflows/ci.yml) into `main`, confirm that both checks
+merge [CI](../.github/workflows/ci.yml) into `main`, confirm that all three checks
 run, and verify that the repository permits squash merges. A maintainer adds
 each reviewed PR to the queue. The `merge_group` event with activity type
-`checks_requested` runs both checks on the proposed merge commit. CodeQL
-reads the validator and policy from `merge_group.base_sha`, not that commit.
-The queue can check five entries in parallel. Each entry must pass both
+`checks_requested` runs all three checks on the proposed merge commit. CodeQL
+and Spec use tools and policy from `merge_group.base_sha`, not that commit.
+`CI / Spec` reports success without running the validator for unrelated paths.
+For [spec edits](spec-driven.md#human-spec-edits), it checks the combined tree.
+The queue can check five entries in parallel. Each entry must pass all three
 checks within 60 minutes. GitHub squash-merges groups of one to five PRs.
 
 ```sh
@@ -396,7 +401,8 @@ gh api -X POST "/repos/$repo/rulesets" --input - <<'JSON'
         "required_review_thread_resolution": false } },
     { "type": "required_status_checks", "parameters": {
         "strict_required_status_checks_policy": true,
-        "required_status_checks": [{ "context": "CI / Verify" }, { "context": "CI / CodeQL" }] } },
+        "required_status_checks": [{ "context": "CI / Verify" }, { "context": "CI / CodeQL" },
+          { "context": "CI / Spec" }] } },
     { "type": "merge_queue", "parameters": {
         "merge_method": "SQUASH",
         "grouping_strategy": "ALLGREEN",
@@ -927,6 +933,11 @@ run generated code with whatever secrets and token permissions the target
 grants. Review the target's workflows before registering it: keep `push` and
 `pull_request` CI low-privilege, keep deployment credentials behind protected
 environments, and never run candidate code from `pull_request_target`.
+
+For a target with specs, use the same [human edit procedure](spec-driven.md#human-spec-edits).
+Run the trusted control tools against the target checkout. Supply the target
+PR or merge group base SHA, not the control repository SHA. The control
+repository's CI does not run automatically on a target PR.
 
 ### Manual Target Runs
 

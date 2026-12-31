@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { costSchema, policySchema, resolvePolicy } from '../src/contracts.ts';
@@ -192,6 +192,61 @@ test('merge queue checks scan the candidate with the trusted base policy', () =>
   assert.equal(checkouts[0].with.ref, '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}');
   assert.equal(checkouts[1].with.path, 'source');
   assert.equal(checkouts[1].with.ref, undefined);
+});
+
+test('CI / Spec filters PR and merge group paths and checks the candidate with trusted base tools', t => {
+  const job = read('ci.yml').jobs.spec;
+  assert.equal(job.name, 'CI / Spec');
+  assert.equal(job.if, "github.event_name == 'pull_request' || github.event_name == 'merge_group'");
+  assert.equal(job.env.BASE, '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}');
+  const [candidate, filter, trusted, setup, check] = job.steps;
+  assert.equal(candidate.with.path, 'source');
+  assert.equal(candidate.with['fetch-depth'], 0);
+  assert.equal(candidate.with.ref, undefined);
+  assert.equal(trusted.with.path, 'control');
+  assert.equal(trusted.with.ref, '${{ env.BASE }}');
+  for (const step of [trusted, setup, check]) assert.equal(step.if, "steps.paths.outputs.changed == 'true'");
+  assert.equal(check['continue-on-error'], undefined);
+  assert.equal(check['working-directory'], 'control');
+  assert.equal(check.run.trim(), 'npm ci --ignore-scripts\nnpm run spec:check -- --source ../source --base "$BASE"');
+
+  const workspace = mkdtempSync(join(tmpdir(), 'sdlc-spec-ci-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const source = join(workspace, 'source');
+  const control = join(workspace, 'control');
+  mkdirSync(source);
+  mkdirSync(control);
+  symlinkSync(resolve('src'), join(control, 'src'));
+  symlinkSync(resolve('package.json'), join(control, 'package.json'));
+  const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.invalid');
+  git('commit', '-qm', 'Initial', '--allow-empty');
+  const output = join(workspace, 'output');
+  const run = (script: string, base: string, cwd = workspace) => spawnSync('bash', ['-ec', script], {
+    cwd, encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output, BASE: base },
+  });
+  for (const directory of ['src', '.specify/memory', 'specs/changes', '.sdlc']) {
+    const base = git('rev-parse', 'HEAD');
+    mkdirSync(join(source, directory), { recursive: true });
+    const file = directory === '.specify/memory' ? 'constitution.md' : directory === 'specs/changes' ? 'issue-1.md' : 'file';
+    writeFileSync(join(source, directory, file), 'text');
+    git('add', '.');
+    git('commit', '-qm', directory);
+    writeFileSync(output, '');
+    assert.equal(run(filter.run, base).status, 0);
+    assert.equal(readFileSync(output, 'utf8'), directory === 'src' ? '' : 'changed=true\n');
+  }
+  assert.notEqual(run(filter.run, '').status, 0);
+  assert.notEqual(run(filter.run, 'f'.repeat(40)).status, 0);
+  const base = git('rev-parse', 'HEAD');
+  const command = check.run.split('\n')[1];
+  assert.equal(run(command, base, control).status, 0);
+  writeFileSync(join(source, 'specs/changes/issue-1.md'), '[NEEDS CLARIFICATION]');
+  const invalid = run(command, base, control);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /clarification specs\/changes\/issue-1.md:1/);
 });
 
 test('manual workflows pin actions to immutable commits and never persist git credentials', () => {
