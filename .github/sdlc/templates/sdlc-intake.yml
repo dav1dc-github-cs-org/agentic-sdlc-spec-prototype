@@ -6,10 +6,11 @@ name: SDLC Intake
 on:
   issues:
     types: [labeled]
+  # __COMMENT_TRIGGER__
 
 permissions: {}
 
 jobs:
   receipt:
-    if: github.event.label.name == '__LABEL__' || github.event.label.name == '__BUILD_LABEL__'
+    if: github.event.label.name == '__LABEL__' || github.event.label.name == '__BUILD_LABEL__'__COMMENT_FILTER__
     uses: __CONTROL_REPOSITORY__/.github/workflows/sdlc-intake-receipt.yml@__RECEIPT_REF__

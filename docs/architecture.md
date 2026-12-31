@@ -75,7 +75,7 @@ flowchart TD
     ArchIssue -->|"Issue events and new comments, including local build intake"| ArchEvents
     ArchEvents -->|"Reconcile current state"| ArchController
     ArchApp -.->|"Repository-scoped write authority"| ArchController
-    ArchTargetIssue -->|"Pinned caller on labeled"| ArchReceipt
+    ArchTargetIssue -->|"Pinned caller on label or supported build comment"| ArchReceipt
     ArchTargetToken -.->|"Only while a target is enabled"| ArchController
     ArchController -->|"Poll and authenticate receipts"| ArchReceipt
     ArchController -->|"Recheck issue, commands, and progress"| ArchTargetIssue
@@ -434,9 +434,9 @@ sequenceDiagram
     ApHuman->>ApIssue: Describe the request and have a writer apply the label
     ApIssue-)ApControl: Label event or authenticated target receipt
     ApControl->>ApControl: Verify writer, map the labels to one kind, and bind the issue snapshot
-  else Comment intake in the spec-enabled control repository
+  else Comment intake in a spec-enabled repository
     ApHuman->>ApIssue: Writer posts new /sdlc build comment on an open issue
-    ApIssue-)ApControl: Comment created event
+    ApIssue-)ApControl: Local comment event or authenticated target receipt
     ApControl->>ApControl: Verify current writer and unedited comment, require no lifecycle, and bind the issue snapshot
   end
     opt Build only, first lock read does not find another owner
@@ -1679,7 +1679,7 @@ flowchart LR
     ComponentReconcile -->|"Authenticate new target receipts"| ComponentReceipts
     ComponentReconcile -->|"Report scheduled build debt"| ComponentGitHub
     ComponentReceipts -->|"Start intake through the normal tick"| ComponentController
-    ComponentReceipts -->|"Cursor, target API, and control revision"| ComponentGitHub
+    ComponentReceipts -->|"Cursor, live target issue and comment, and control revision"| ComponentGitHub
     ComponentGitHub -->|"Target state paths, run titles, and exposure rank"| ComponentTargets
     ComponentController -->|"Parse commands and approve exact plans"| ComponentDomain
     ComponentController -->|"Command authority and controls"| ComponentCommands
@@ -2287,7 +2287,8 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Registered foreign targets | 100 |
 | Target receipt lookback | 24 hours; older receipts are never accepted |
 | Target receipts inspected per reconciliation | 50; the rest are deferred |
-| Remembered receipt runs per target | 1,000 within the scan window |
+| Receipt cursor per target | 1,000 label run decisions, 1,000 comment run decisions, and 1,000 refused-author watermarks, each a separate limit |
+| Comment receipts inspected per reconciliation | 50, separate from the label budget |
 | Receipt artifact retention and size | 3 days requested; 1,000,000 bytes |
 | Target source bundle | 256 MiB, with full history of the registered commits |
 | Source job timeout and source artifact retention | 10 minutes; 1 day requested |
@@ -2305,33 +2306,35 @@ separate billing controls.
 A registered target repository holds no controller credentials. Its intake
 file is `.github/workflows/sdlc-intake.yml`, rendered from
 [the caller template](../.github/sdlc/templates/sdlc-intake.yml). On an
-`issues: labeled` event for either configured label, that caller runs the
+`issues: labeled` event for either configured label, or on a matching new
+build comment with a version 2 caller and pin, that caller runs the
 [receipt workflow](../.github/workflows/sdlc-intake-receipt.yml) from this
 repository, pinned to a full commit SHA. The receipt job has no permissions and
-no secrets: it copies an allowlisted snapshot of the event (action, label,
-repository ID, issue number, title, body, author, and sender) into a short-lived
-`sdlc-intake` artifact. Comments in the target are never trusted on their own;
-the controller reads them later through a target-scoped token.
+no secrets. It copies an allowlisted event snapshot into a short-lived
+`sdlc-intake` artifact. A comment receipt adds the comment ID, author,
+creation time, and body digest, not the comment text. Label receipts remain valid at version 1.
+The controller reads the comment through a target-scoped token.
 
 The controller does not trust the artifact because it exists. A target writer can
 edit the caller, re-run a run, or upload artifacts from another workflow, so a
 receipt is accepted only when every check below holds:
 
-- The run belongs to the target's `sdlc-intake.yml`, is an `issues` event in the
+- The run belongs to the target's `sdlc-intake.yml`, is an `issues` or
+  `issue_comment` event in the
   registered repository ID, is first attempt, completed successfully, and was
   created after the target's `activatedAt` and within the last 24 hours.
 - The run's actor equals its triggering actor, and its only referenced workflow is
   the receipt workflow at the registered `receiptRef` from this control repository.
 - The caller file at the run's commit is byte-identical, after line-ending
   normalization, to the template rendered with this repository, `receiptRef`, and
-  both label filters. The exact legacy rendering with only the original
-  label is valid for that label only.
+  the configured filters. The exact single-label and two-label renderings
+  are valid for their label routes only.
 - `receiptRef` is an ancestor of, or equal to, the control default branch. A
   commit reachable only through a fork network cannot be registered as the pin.
 - Exactly one unexpired `sdlc-intake` artifact exists, within the size limit, and
-  its strict snapshot names this repository ID, a `labeled` action, an intake
-  label that the policy defines (the intake label, or the build label when the
-  policy has a `policy.spec` section), and a `User` sender equal to the run actor.
+  its strict snapshot names the target repository and a `User` sender equal
+  to the run actor. A label receipt must match a `labeled` event and name an
+  intake label. A comment receipt must match a `created` comment event.
 
 An accepted receipt is only an intake request. It passes through the same
 `tick` as a local label: the controller rereads the target issue, and starts a
@@ -2346,6 +2349,17 @@ target without the flag is ignored.
 For a build, the sender becomes the requester. A different live label
 cannot convert a receipt into another kind of request.
 
+A comment receipt uses the same comment build path as a local build event.
+Before intake, the controller gets the comment and issue from GitHub. It
+requires an open issue that is not a PR, a matching issue and comment author,
+an unedited comment, a body digest that matches the creation event, and current
+write access. It parses only the live comment text. A mismatch starts no
+lifecycle and gets no reply. After these checks pass, a target writer gets the
+same replies as in the control repository: a malformed build command or a
+build command on an existing lifecycle gets one `Command rejected` comment. A
+valid start acquires the target build lock and does not require the issue to
+have a label.
+
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
 sequenceDiagram
@@ -2355,7 +2369,7 @@ sequenceDiagram
   participant CriControl as "Controller"
   participant CriState as "State branch"
 
-  CriWriter->>CriTarget: Apply the delivery or build label to an open issue
+  CriWriter->>CriTarget: Apply an intake label or post a new build comment
   CriTarget-)CriReceipt: Rendered caller invokes the SHA-pinned callee
   CriReceipt->>CriTarget: Upload the allowlisted event snapshot artifact
   CriControl->>CriControl: Mint a token for this target ID only
@@ -2368,7 +2382,11 @@ sequenceDiagram
       CriControl->>CriTarget: Download and validate the receipt artifact
       end
       opt Receipt authenticated
-      CriControl->>CriTarget: Recheck issue state, author, event label, and writer access
+      CriControl->>CriTarget: Recheck the live issue and writer access
+      opt Comment receipt
+        CriControl->>CriTarget: Get the comment and check its ID, issue, author, edit status, and digest
+        CriControl->>CriControl: Parse the live command and check for a replay
+      end
         alt Authorized request with both intake labels present
         CriControl->>CriTarget: Post one refusal comment and create no lifecycle
         else Eligible build request in spec mode
@@ -2380,11 +2398,35 @@ sequenceDiagram
         end
       end
     end
-  CriControl->>CriState: Record decided runs by compare-and-swap
+  alt Pass completes
+  CriControl->>CriState: Record decided runs, comment IDs, and refused-author watermarks by compare-and-swap
+  else Pass fails after a refusal
+  CriControl->>CriState: Save the decisions and watermarks by compare-and-swap without moving the window
+  end
 ```
 
 The cursor at `targets/<repository-id>/intake.json` on the state branch records the
-scan window start and the run IDs already decided in it. A lifecycle is created
+scan window start and the run IDs already decided in it. Label runs and comment
+runs have separate capacities and separate inspection budgets, so comment
+traffic cannot delay label intake. Comment run decisions, with their comment
+IDs for deduplication, stay while their runs are in the scan window. A final
+comment refusal also sets a watermark for its author: the creation time of the
+refused comment, kept for the lookback. A comment from that author created at
+or before the watermark is refused without a new permission check, so a later
+permission change cannot revive it. The cursor keeps one watermark per author,
+not one entry per refused comment. A pass writes the cursor at most once. If
+the pass fails after a refusal, the controller saves the decisions and
+watermarks of that pass in one compare-and-swap write that does not move the
+window, then fails the pass. A pass that completes writes the cursor once at the
+end. Residual risk: if the runner stops abruptly during a pass, for example when
+it is killed, or if that one cursor write fails, the refusals of that pass are
+lost. If the author gets write
+access before the next pass, those commands are checked again and can be
+accepted.
+Comment receipts from one author are decided
+in run order: when one is deferred, later ones from that author wait. If the
+comment capacity or the watermark capacity is full, only new comment receipts
+wait; label receipts continue. A lifecycle is created
 before its run is recorded, so an interruption repeats an idempotent tick instead
 of losing intake. Rejected runs are recorded and never revisited. Incomplete runs,
 receipts whose artifact is not visible yet, inspection-budget overflow, and failed
@@ -2395,8 +2437,9 @@ Receipts are polled whenever the controller reconciles without a selected issue:
 the 10-minute schedule and manual runs that leave the issue empty. Target events
 do not reach this repository, so comment commands on target issues are read on
 the same cadence. A controller outage longer than the 24-hour lookback
-drops unscanned receipts; reapply the label after recovery. The runs listing
-returns at most 1,000 runs per window, so a burst larger than that can be missed.
+drops unscanned receipts. Reapply the label or post a new command after
+recovery. Each event listing returns at most 1,000 runs per window. A burst
+larger than that, including skipped runs, can cause missed receipts.
 
 For each enabled target, the controller signs an App JWT with the private key,
 finds the App installation on that repository, and requests an installation token

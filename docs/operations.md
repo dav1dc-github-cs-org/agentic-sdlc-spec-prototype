@@ -584,9 +584,10 @@ wanted label again. In spec mode, the build label alone registers a
 label `agentic-SDLC-build`. If the configured name differs, a writer must
 apply the configured label instead.
 
-In the spec-enabled control repository, a writer can instead post
-`/sdlc build [name]` in a new, unedited comment on an open issue with no
-lifecycle. Leave the build label off. The command sets the optional release
+In the spec-enabled control repository, or on a spec-enabled
+[registered target](#registered-targets) with the version 2 caller, a writer
+can instead post `/sdlc build [name]` in a new, unedited comment on an open
+issue with no lifecycle. Leave the build label off. The command sets the optional release
 name and requests the default build scope. It ignores the form's feature
 list. Use the label route for a partial build. The name follows the
 [release name rule](spec-driven.md#layout-and-names). The controller rejects
@@ -603,8 +604,8 @@ The controller's Actions concurrency group keeps at most one pending run.
 A later event can replace a pending build comment run. The controller then
 has no event to process and sends no reply. If no status or reply appears,
 post `/sdlc build` again in a new comment. Reconciliation does not scan for
-missed build commands. It finds labeled issues and polls authenticated target
-label receipts. For a missed local label event, have a writer reapply the label.
+missed local build commands. It finds labeled issues and polls authenticated
+target receipts. For a missed local label event, have a writer reapply the label.
 The registered-target build pilot uses the recoverable label receipt route.
 
 ## 5. Run a Bounded Pilot
@@ -861,19 +862,23 @@ repository cannot inherit the registration. `activatedAt` excludes earlier runs.
 `receiptRef` must be a commit on this repository's default branch that contains
 the receipt workflow; the controller refuses receipts when it is not.
 
-Render the caller by replacing `__CONTROL_REPOSITORY__` with this repository's
-`owner/name`, `__RECEIPT_REF__` with `receiptRef`, `__LABEL__` with the policy
-label, and `__BUILD_LABEL__` with `policy.spec.build.label` (default
-`agentic-SDLC-build`). Commit the result unchanged to the target's default branch: any edit,
-including whitespace other than line endings, makes every receipt fail
-authentication. Changing `receiptRef` requires re-rendering the caller in the
-same change window.
+Use setup to render the caller for the selected receipt pin and configured
+labels. Commit the result unchanged to the target's default branch. Edits
+other than line-ending changes make the caller fail authentication.
 
-An exact legacy caller still works for `agentic-SDLC` only. When the scripts
-report **upgrade available**, [upgrade the intake caller](target-setup.md#upgrading-the-intake-caller)
-at the registered pin. Check the configured label before you opt in a target.
-A build receipt requires spec mode, the matching live label, and a human
-sender who still has write access to the target.
+The exact single-label and two-label callers retain their label routes.
+The version 2 caller also accepts `/sdlc build [name]` in a new comment on an
+open issue with no lifecycle. Both build routes require spec mode and current
+write access. The label route requires the matching label. The comment route
+requires an unedited comment on the same issue and no label. The controller
+uses the live comment text, not the receipt. A mismatch or a missing write
+permission gets no reply. A writer's malformed command, or a command on an
+existing lifecycle, gets one `Command rejected` reply. Comment receipts use
+their own cursor capacity and inspection budget, so they cannot delay label
+intake. Before changing the pin,
+[drain old receipts](target-setup.md#upgrading-the-receipt-pin) and coordinate
+the caller and registry changes. Verify reports **upgrade available** for old
+callers and pins.
 
 Install the controller App on each target, with the same App permissions listed
 in [Create a Controller App](#1-create-a-controller-app). A target owned by a
@@ -1031,7 +1036,7 @@ Run the controller manually with the `target` input set to a repository ID to
 scan that target immediately, optionally with `issue` for one target issue.
 Receipts and target comment commands are otherwise read every 10 minutes.
 Receipts older than 24 hours are not accepted: after a longer controller outage,
-remove and reapply the label. Disabling a target freezes its lifecycles in place;
+reapply the label or post the build command in a new comment. Disabling a target freezes its lifecycles in place;
 re-enabling it resumes them. A manual run whose `target` input names a disabled
 or unregistered target fails with
 `Target <id> is not an enabled registered target`; scheduled runs and manual

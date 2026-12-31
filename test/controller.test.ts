@@ -4202,6 +4202,35 @@ test('comment intake persists the initiating writer, progresses without a label 
   assert.equal(platform.dispatched.length, 1);
 });
 
+test('a target comment build resumes after interruption and a target writer\'s refused command gets a reply', async () => {
+  const platform = new ForeignPlatform();
+  platform.input.labeled = false;
+  const controller = new Controller(platform, specPolicy, undefined, true);
+  const event = buildCommentEvent(platform);
+  const create = platform.createLock.bind(platform);
+  platform.createLock = async () => { throw new Error('Interrupted before lock create'); };
+  await assert.rejects(controller.tick(123, undefined, event), /Interrupted before lock create/);
+  assert.equal(platform.stored!.state.intake, 'comment');
+  assert.deepEqual(platform.stored!.state.target, platform.target);
+  platform.createLock = create;
+  await controller.tick(123, undefined, event);
+  assert.equal(platform.locks.get('targets/42/locks/build.json')?.owner.issueNumber, 123);
+  assert.deepEqual(platform.dispatched.map(job => job.stage), ['research']);
+  platform.finish({ plan: 'Implement the approved spec.' });
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  const second = buildCommentEvent(platform, '/sdlc build Another');
+  await controller.tick(123, undefined, second);
+  assert.match(platform.outputs.get(`comment:${second.commentId}`)!, /^Command rejected: /);
+  assert.equal(platform.stored!.state.build?.name, 'Release-1');
+  const fresh = new ForeignPlatform();
+  fresh.input.labeled = false;
+  const invalid = buildCommentEvent(fresh, '/sdlc build bad name');
+  await new Controller(fresh, specPolicy, undefined, true).tick(123, undefined, invalid);
+  assert.match(fresh.outputs.get(`comment:${invalid.commentId}`)!, /^Command rejected: .*post the corrected command in a new comment\.$/);
+  assert.equal(fresh.stored, undefined);
+});
+
 test('comment intake ignores non-writers, edited or deleted comments, closed issues and disabled spec mode', async () => {
   for (const reason of ['permission', 'edited', 'deleted', 'closed event', 'closed now', 'disabled']) {
     const platform = new FakePlatform();

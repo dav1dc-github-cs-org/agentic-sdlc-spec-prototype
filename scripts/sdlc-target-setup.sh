@@ -16,7 +16,7 @@ Usage: scripts/sdlc-target-setup.sh --target OWNER/REPO [options]
 
 Checks a target repository against this control plane and prepares it for intake. Without --apply the
 script only reads from GitHub and lists the changes it would make. A legacy single-label caller
-reports "upgrade available". Run with --apply to propose a two-label caller at the same pin.
+reports "upgrade available". The selected receipt pin determines which caller the script proposes.
 
 Options:
   --target OWNER/REPO   target repository (required)
@@ -24,6 +24,8 @@ Options:
   --registry FILE       target registry (default: .github/sdlc/targets.json in this checkout)
   --receipt-ref SHA     pin the receipt workflow to a commit on the control default branch; "default"
                         pins its current head (default: the registered pin, or the head for a new target)
+  --confirm-drained     confirm that old receipts for an enabled target were processed or expired
+                        before changing its pin with --apply (see docs/target-setup.md)
   --enable              enable a registered target after verifying it end to end
   --disable             disable a registered target in the local registry, without calling GitHub
   --skip-apps           skip the App installation checks, for tokens that cannot list installations
@@ -47,10 +49,12 @@ APPLY=0
 ENABLE=0
 DISABLE=0
 REF_ARG=''
+CONFIRM_DRAINED=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h | --help) usage; exit 0 ;;
     --apply) APPLY=1 ;;
+    --confirm-drained) CONFIRM_DRAINED=1 ;;
     --enable) ENABLE=1 ;;
     --disable) DISABLE=1 ;;
     --skip-apps) SKIP_APPS=1 ;;
@@ -118,6 +122,14 @@ elif [ -n "$ENTRY" ]; then
   REF=$(jq -r .intake.receiptRef <<<"$ENTRY")
 else
   REF=$CONTROL_HEAD
+fi
+
+if [ -n "$ENTRY" ] && [ "$(jq -r .enabled <<<"$ENTRY")" = true ] &&
+   [ "$REF" != "$(jq -r .intake.receiptRef <<<"$ENTRY")" ]; then
+  note 'Before moving the pin, drain old receipts: keep the old caller and pin until each old run is processed or expires.'
+  if [ "$APPLY" = 1 ] && [ "$CONFIRM_DRAINED" = 0 ]; then
+    abort 'Confirm the drain with --confirm-drained before applying a pin change to an enabled target'
+  fi
 fi
 
 if [ "$ENABLE" = 1 ]; then

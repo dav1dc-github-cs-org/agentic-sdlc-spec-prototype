@@ -273,6 +273,7 @@ check_control_config() {
 
 check_receipt_ref() { # REF
   local rc=0 status
+  COMMENT_RECEIPTS=0
   section 'Receipt pin'
   api_get "repos/$CONTROL/contents/$RECEIPT_WORKFLOW?ref=$1" "$SDLC_WORK/receipt.json" || rc=$?
   case $rc in
@@ -280,6 +281,9 @@ check_receipt_ref() { # REF
     4) fail "$CONTROL has no $RECEIPT_WORKFLOW at $1"; return ;;
     *) fail "Cannot read $RECEIPT_WORKFLOW at $1: $API_ERROR"; return ;;
   esac
+  if decode_content "$SDLC_WORK/receipt.json" | grep -Fxq '# sdlc-intake-comment-receipt: v2'; then
+    COMMENT_RECEIPTS=1
+  fi
   rc=0
   api_get "repos/$CONTROL/compare/$1...$CONTROL_HEAD" "$SDLC_WORK/compare.json" || rc=$?
   if [ "$rc" -ne 0 ]; then fail "Pin $1 is not a commit on $CONTROL: $API_ERROR"; return; fi
@@ -388,17 +392,22 @@ check_label() { # [LABEL DESCRIPTION]
   esac
 }
 
-render_caller() { # REF OUT [legacy]
+render_caller() { # REF OUT [current|label|legacy]
   [[ $1 =~ $SHA_PATTERN ]] || abort "Receipt pin $1 is not a full commit SHA"
   [[ $CONTROL =~ $REPOSITORY_PATTERN ]] || abort "Control repository name $CONTROL is invalid"
   # Mirrors renderIntakeWorkflow in src/receipts.ts; the controller compares the target's file to it byte for byte.
   jq -Rsj --arg control "$CONTROL" --arg ref "$1" --arg label "$LABEL" --arg build "$BUILD_LABEL" \
+    --arg comments "$COMMENT_RECEIPTS" \
     --arg filter " || github.event.label.name == '__BUILD_LABEL__'" --arg mode "${3:-current}" '
     . as $template
     | if (["__CONTROL_REPOSITORY__", "__RECEIPT_REF__", "__LABEL__", $filter] | all(. as $p | $template | contains($p)))
       then (if $mode == "legacy" then split($filter) | join("") else . end)
         | gsub("__CONTROL_REPOSITORY__"; $control) | gsub("__RECEIPT_REF__"; $ref)
         | gsub("__LABEL__"; $label) | gsub("__BUILD_LABEL__"; $build)
+        | if $mode == "current" and $comments == "1" then
+            sub("  # __COMMENT_TRIGGER__\n"; "  issue_comment:\n    types: [created]\n")
+            | sub("__COMMENT_FILTER__"; " || (github.event_name == \u0027issue_comment\u0027 && !github.event.issue.pull_request && startsWith(github.event.comment.body, \u0027/sdlc build\u0027) && contains(fromJSON(\u0027[\"OWNER\",\"MEMBER\",\"COLLABORATOR\"]\u0027), github.event.comment.author_association))")
+          else gsub("  # __COMMENT_TRIGGER__\n|__COMMENT_FILTER__"; "") end
       else error("the intake template is missing a placeholder") end' "$SDLC_WORK/template.yml" >"$2"
 }
 
@@ -414,13 +423,21 @@ check_caller() { # REF
       jq -j '.content | gsub("\n"; "") | @base64d | gsub("\r\n"; "\n")' "$SDLC_WORK/current.json" >"$current"
       if cmp -s "$expected" "$current"; then
         ok "$INTAKE_WORKFLOW on $TARGET_BRANCH matches the template pinned to $ref"
+        [ "$COMMENT_RECEIPTS" = 1 ] || note 'Label-only receipt pin; upgrade available'
         return
       fi
       render_caller "$ref" "$SDLC_WORK/legacy.yml" legacy
+      render_caller "$ref" "$SDLC_WORK/label.yml" label
       if cmp -s "$SDLC_WORK/legacy.yml" "$current"; then
         message="$INTAKE_WORKFLOW on $TARGET_BRANCH matches the legacy single-label caller; upgrade available"
         if [ "$SDLC_MODE" = verify ]; then
           LEGACY_CALLER=1
+          note "$message"
+          return
+        fi
+      elif cmp -s "$SDLC_WORK/label.yml" "$current"; then
+        message="$INTAKE_WORKFLOW on $TARGET_BRANCH matches the two-label caller; upgrade available"
+        if [ "$SDLC_MODE" = verify ]; then
           note "$message"
           return
         fi

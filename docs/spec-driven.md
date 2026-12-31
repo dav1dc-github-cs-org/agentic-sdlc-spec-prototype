@@ -30,7 +30,7 @@ The alternatives in the third column are not part of this release.
 | ID | Confirmed decision | Alternative | Consequence |
 | --- | --- | --- | --- |
 | D1 | **Confirmed:** maintain a living `spec.md`, retain `plan.md`, and record each change. | Keep a separate spec and `tasks.md` for each request. | The current contract is in one place. Plans and change records preserve the reasons for changes. Builds derive fresh tasks. |
-| D2 | **Confirmed:** a writer starts a Build issue by label first, or by `/sdlc build [name]` on a new open issue when supported. | Build automatically on each merge. | The writer chooses the release point. Targets use the label until authenticated comment receipts are available. |
+| D2 | **Confirmed:** a writer starts a Build issue by label first, or by `/sdlc build [name]` on a new open issue when supported. | Build automatically on each merge. | The writer chooses the release point. Targets need a version 2 receipt pin and matching caller for comments. |
 | D3 | **Confirmed:** keep a pinned copy of protected Spec Kit templates and prompts. Adapt them for agent roles. | Run the `specify` CLI in jobs. | Upstream updates need a reviewed PR. The controller keeps control of branches and IDs. |
 | D4 | **Confirmed:** run the pilot by label in a registered target. | Run it in the controller repository. | The pilot tests target isolation without making the controller build itself. |
 | D5 | **Confirmed:** build incrementally per requirement, with an optional feature list. Include retirements and feature rework. | Rebuild everything or compare only one snapshot hash. | A partial build leaves other work visible. No `full` rebuild in this release. |
@@ -563,7 +563,8 @@ means `false`. Without `policy.spec`, the policy defines no build label, so a
 label of that name is an ordinary label and the intake label starts `delivery`.
 The `build` row starts the [freeze and approval process](#build). A writer can
 also post `/sdlc build [name]` on a new open issue in the spec-enabled control
-repository. This route needs no label. It uses the same lock and freeze.
+repository or a spec-enabled target with [comment receipts](target-setup.md#upgrading-the-intake-caller).
+This route needs no label. It uses the same lock and freeze.
 
 Register the kind at intake. A later policy change or a worker input cannot
 change it. Delivery keeps its original record format without `kind` or
@@ -587,11 +588,11 @@ label. After a missed label event, remove the label and apply it again.
 Discovery does not scan comments for `/sdlc build`. The controller concurrency
 group keeps only one pending run. A later event can replace a pending comment
 run without a reply. If no status or reply appears, the writer posts the
-command again in a new comment. In the
-spec-enabled control repository, a new build command is the comment route.
-Registered targets use the label route. Reconciliation can recover a missed
-authenticated label receipt, and the pinned target caller does not forward
-comments.
+command again in a new comment. In the spec-enabled control repository, the
+controller reads the comment event. A registered target with the version 2
+caller sends an authenticated comment receipt, and reconciliation can recover
+recent label or comment receipts from it. Older target callers keep the label
+route.
 
 ### Spec change
 
@@ -1083,9 +1084,9 @@ The build requester is the writer who started the build, not necessarily
 the issue author. A non-writer's build command gets no reply or state change.
 Bind a valid start to the open issue's title and body at that time. Reject
 `build` on an existing lifecycle, even when paused. Never interpret it as
-`resume` or `retry`. Start with comments in the control repository only.
-Targets use the label route until authenticated comment receipts have a
-separate security review.
+`resume` or `retry`. On a registered target, the controller ignores mismatched
+comment receipts without a reply. A target writer's refused build command gets
+the same `Command rejected` reply as in the control repository.
 
 The table covers existing records. A writer can revise or cancel a refused
 build. For `spec_baseline_defect`, a writer can also retry the freeze after

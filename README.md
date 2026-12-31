@@ -137,7 +137,8 @@ repository writer for **every** command.
 Issue authorship does not grant build access. `/sdlc build [name]` cannot
 start or resume work on an existing record. In the spec-enabled control
 repository, a writer can post it on a new open issue without a build label.
-Registered targets still use label intake.
+A registered target accepts it through an authenticated comment receipt when
+it has the version 2 caller. Older callers keep label intake.
 See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 
 In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)
@@ -182,7 +183,7 @@ After it verifies the merge, the issue status says **Spec merged. Not yet built.
 
 | Command | Who | Effect |
 | --- | --- | --- |
-| `/sdlc build [name]` | Repository writer | Start a build on a new open issue in the spec-enabled control repository |
+| `/sdlc build [name]` | Repository writer | Start a build on a new open issue in the spec-enabled control repository or a [spec-enabled target with comment receipts](docs/target-setup.md#upgrading-the-intake-caller) |
 | `/sdlc approve vN` | Requester or writer | Approve the current plan |
 | `/sdlc revise <feedback>` | Requester or writer; writer only for builds | Replan and require new approval; in `pr_open`, supersede only an open spec PR at the controller-owned head |
 | `/sdlc amend <feedback>` | Requester or writer; writer for trusted-baseline changes or unresolved maintainer prerequisites | Propose a source-preserving amendment to an already approved plan |
@@ -370,8 +371,8 @@ Authoritative JSON state is stored on `sdlc-state`. Writes use the previous
 content SHA to reject conflicting updates. The controller is serialized;
 scheduled reconciliation recovers established lifecycles after events are
 coalesced by Actions concurrency or callbacks are missed. Initial intake still
-requires an authorized label event, an authenticated target label receipt, or
-a fresh build command event in the spec-enabled control repository. Jobs are persisted before dispatch and accepted only from the
+requires an authorized local label or build comment event, or an authenticated
+target receipt. Jobs are persisted before dispatch and accepted only from the
 configured App, trusted workflow revision, expected job, and exact source SHA.
 
 Spec changes and builds use [create-only locks](docs/architecture.md#spec-and-build-locks)
@@ -379,9 +380,10 @@ on the same state branch. A cancelled owner keeps its locks while its PR is
 open or its publication is uncertain. Delivery does not take locks.
 
 Registered target repositories can request work without holding any controller
-credential: a pinned, permission-free caller workflow records the label event,
-and the controller authenticates that receipt with a token scoped to the
-target's repository ID. Commands are comments on the target issue. Workers run
+credential: a pinned, permission-free workflow records the label or build
+comment event. The controller authenticates the receipt with a token scoped to
+the target's repository ID and reads the build command from the live comment.
+Commands are comments on the target issue. Workers run
 here: a separate `sdlc-reader` job uses a read-only Reader App to fetch the
 target's registered commits without executing them, and hands agent and check
 jobs a digest-bound Git bundle that they restore offline. Agent and test jobs
