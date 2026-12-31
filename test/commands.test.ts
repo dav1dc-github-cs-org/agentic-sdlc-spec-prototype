@@ -16,6 +16,16 @@ const operations = ['approve', 'revise', 'amend', 'approve-amendment', 'reject-a
   'resume', 'retry', 'address', 'propose-maintenance', 'build', 'invalid'] as const;
 type Operation = Command['kind'];
 
+function commandState(kind: LifecycleKind) {
+  const state = createLifecycle(123, 'author', 'Request', sha, 'main', sha, undefined,
+    kind === 'spec_change' ? kind : 'delivery');
+  if (kind === 'build') {
+    state.kind = kind;
+    state.branch = branchFor(kind, 123, 1);
+  }
+  return state;
+}
+
 function expected(kind: LifecycleKind, phase: Phase): Operation[] {
   if (phase === 'merged' || phase === 'cancelled') return [];
   if (phase === 'pr_open') return kind === 'spec_change' ? ['address', 'revise'] : ['address'];
@@ -34,8 +44,7 @@ function expected(kind: LifecycleKind, phase: Phase): Operation[] {
 
 test('command authority and displayed controls cover all registered kinds, roles and phases', () => {
   for (const kind of lifecycleKinds) for (const phase of phaseSchema.options) {
-    const state = createLifecycle(123, 'author', 'Request', sha);
-    state.kind = kind === 'delivery' ? undefined : kind;
+    const state = commandState(kind);
     state.phase = phase;
     state.plan = makePlan('Proposal', 0);
     state.resumePhase = 'researching';
@@ -65,9 +74,7 @@ test('command authority and displayed controls cover all registered kinds, roles
 test('every blocker has a bounded action and operator guidance for each registered kind', () => {
   for (const kind of lifecycleKinds) for (const category of blockerSchema.shape.category.options) {
     const label = `${kind}/${category}`;
-    const state = createLifecycle(123, 'author', 'Request', sha);
-    state.kind = kind === 'delivery' ? undefined : kind;
-    state.branch = branchFor(kind, 123, 1);
+    const state = commandState(kind);
     const job = startJob(state, 'research', at);
     const report: Report = { jobId: job.id, inputSha: sha, outcome: 'blocked', summary: 'Check failed', changes: [],
       blocker: { category, scope: 'repository', paths: [], constraint: 'Constraint', diagnostics: [], remedies: ['Inspect'] } };
@@ -102,8 +109,7 @@ test('every blocker has a bounded action and operator guidance for each register
 
 test('reserved baseline files never start maintenance, and an amendment cannot masquerade as research', () => {
   for (const kind of lifecycleKinds) {
-    const state = createLifecycle(123, 'author', 'Request', sha);
-    state.kind = kind === 'delivery' ? undefined : kind;
+    const state = commandState(kind);
     const job = startJob(state, 'research', at);
     if (state.kind) assert.throws(() => assertJobAuthorization(state, { ...job, purpose: 'amendment' }), /registered profile/);
     const recovery = routeRecovery(state, job, { jobId: job.id, inputSha: sha, outcome: 'blocked', summary: 'Invalid baseline',
