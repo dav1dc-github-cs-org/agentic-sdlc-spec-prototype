@@ -77,9 +77,9 @@ export function buildHash({ grants: _grants, ...inputs }: FrozenBuild): string {
 }
 
 export function hasFrozenInputs(build?: BuildState): build is FrozenBuild & Required<Pick<FrozenBuild,
-  'controlConstitutionHash' | 'requirements' | 'conflicts' | 'planChanges'>> {
+  'controlConstitutionHash' | 'requirements' | 'conflicts' | 'automatic' | 'removable' | 'planChanges'>> {
   return !!build && 'scope' in build && !!build.controlConstitutionHash && !!build.requirements &&
-    !!build.conflicts && !!build.planChanges;
+    !!build.conflicts && !!build.automatic && !!build.removable && !!build.planChanges;
 }
 
 export function matchesBuildPlan(build: FrozenBuild, plan: Plan): boolean {

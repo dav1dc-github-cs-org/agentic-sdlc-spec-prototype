@@ -150,6 +150,10 @@ preflight is the spec check, not the scan (see
 [Security and Testing](#security-and-testing)).
 The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
 which requires a [build lock and freeze](#spec-and-build-locks) before any job.
+After approval, a build runs these stages with its own task, job, file and
+byte budgets, read-only specs, and whole-file test authority. A build cannot
+pass `validate` until its planned traceability gate exists. See
+[Worker Handoff](#worker-handoff) and the [build rules](spec-driven.md#build).
 The registered lifecycle selects the profile. An
 omitted kind means `delivery`. Changing the policy cannot change an existing
 profile.
@@ -401,7 +405,7 @@ sequenceDiagram
   ApIssue-)ApControl: Issue event
   ApControl->>ApControl: Verify label-event sender, map the labels to one kind, and bind its issue snapshot
     opt Build only
-  ApControl->>ApState: Acquire the build lock and persist the validated freeze, scope and test conflicts or block
+  ApControl->>ApState: Acquire the build lock and persist the validated freeze, scope and baseline test lists or block
     end
   Note over ApControl,ApChecks: A spec change always checks the baseline. Delivery and build run code preflight when policy.preflight is on
     opt Baseline preflight applies
@@ -464,7 +468,7 @@ sequenceDiagram
     ApControl->>ApControl: Recheck trusted revision, source constitution and base hashes before allocating IDs
       end
       opt Build only
-    ApControl->>ApControl: Require a writer, compare frozen hashes before moving the base, and verify all test grants
+    ApControl->>ApControl: Require a writer, compare frozen hashes before moving the base, and verify all test grants and the frozen automatic and removable test lists
       end
     ApControl->>ApControl: Require the trusted revision check to pass
         alt Approval is valid
@@ -560,9 +564,11 @@ The registered kind and stage select the [write permissions](spec-driven.md#path
 An absent kind means delivery, even if the policy now enables specs.
 `changeAuthority` takes the feature numbers and baseline test permissions
 from lifecycle state, not from the report. The worker lists `writablePaths`,
-`specPaths`, `derivedPaths`, `mutableBaselineTests` and `immutableTests` in
-`.sdlc-context.json`. The controller checks proposals again, including drafts,
-feedback fixes, dependency files and integration resolutions.
+`specPaths`, `derivedPaths`, `mutableBaselineTests`, `removableTests` and
+`immutableTests` in `.sdlc-context.json`, with the `maxFiles` and
+`maxChangeBytes` limits of the registered kind. The controller checks
+proposals again, including drafts, feedback fixes, dependency files and
+integration resolutions.
 
 For `spec_change`, the research, code and read-only analyze roles use the trusted Spec Kit
 references in `control/.specify/` and read the source inventory in `sourceSpec`.
@@ -584,6 +590,17 @@ comparison for it. The reduced gates require only approved feature
 artifacts and permitted controller records in the diff. The separate
 `validateControllerChanges` entry point does not give agents write access
 to these records or the build manifest.
+
+For a `build`, the decompose, code and test roles use the trusted overlays in
+`control/.github/agents/`. They read `specInputs` in the context: the bounded
+in-scope feature files and the constitution at the frozen snapshot, as
+untrusted data. Preparation first derives the spec and manifest hashes from
+the restored checkout, and it refuses a difference from the frozen values.
+The frozen `build.automatic` list and the approved grants give
+`mutableBaselineTests`. The frozen `build.removable` list gives
+`removableTests`, and a grant never adds a deletion. The task, job, file and
+byte limits come from `policy.spec.build`. The controller applies these rules
+to each result, and `applyChanges` applies them again before it commits.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -641,7 +658,10 @@ sequenceDiagram
     opt Spec change code job
     HwWorker->>HwWorker: Render approved blocks from the immutable proposal and allocation
     end
-  HwWorker->>HwWorker: Derive capabilities: immutable baseline tests, coverage gate, and any current baseline numbers
+    opt Build agent job
+    HwWorker->>HwWorker: Derive the spec and manifest hashes from the checkout, refuse a difference from the frozen snapshot, and add bounded specInputs as untrusted data
+    end
+  HwWorker->>HwWorker: Derive capabilities: immutable, editable and removable baseline tests, change limits, coverage gate, and any current baseline numbers
     opt PR feedback
     HwWorker->>HwWorker: Supply findings only to triage and accepted fixes only to coding and final review
     end
@@ -690,8 +710,8 @@ sequenceDiagram
     HwControl->>HwIssue: Report unavailable telemetry and stop collection
     HwControl->>HwState: Retain attributed usage, charge observed values, and mark incomplete history
     end
+  HwControl->>HwControl: For builds, compare the current default branch with the frozen inputs before it reads any result, failure or checkpoint, and block the build on a difference
     alt Workflow permits result acceptance
-    HwControl->>HwControl: For builds, compare the current default branch with the frozen inputs
     HwControl->>HwArtifacts: Download exactly one eligible result artifact
     HwArtifacts-->>HwControl: Untrusted result JSON
     HwControl->>HwControl: Check schema, current job, kind, required job conclusions, plan, source, snapshot hash, policy and any feedback binding
@@ -733,7 +753,9 @@ sequenceDiagram
         else Spec change analyze findings
         HwControl->>HwState: Block for revision on bound text, otherwise request bounded prose or plan repair
         else Structured non-passing result
-        HwControl->>HwState: Validate blocker authority and record bounded recovery
+        HwControl->>HwState: Validate blocker authority and record bounded recovery, with suggested issue text for a build spec defect
+        else Build result over its task, file or byte budget
+        HwControl->>HwState: Block with a Build stopped status and accept no change, without truncating the scope
         else Rejected PR feedback result
         HwControl->>HwState: Block without accepting changes or replying to threads
         else Legacy non-passing result or other invalid output
@@ -1331,6 +1353,8 @@ flowchart TD
     RecoveryIntegrate -->|"Unresolved overlap"| RecoveryBlocked
     RecoveryCode --> RecoveryActive
     RecoveryActive -->|"Legacy blocked report or total job limit"| RecoveryBlocked
+    RecoveryActive -->|"Build: a task, job, file or byte budget is exceeded"| RecoveryBlocked
+    RecoveryActive -->|"Build: a frozen spec, manifest or constitution input changed, seen on any result"| RecoveryInvalidate
     RecoveryActive -->|"Issue, base branch, or protected paths changed"| RecoveryInvalidate
     RecoveryBlocked -->|"Eligible legacy or infrastructure retry, or feedback retry after the cause is fixed"| RecoveryRetry
     RecoveryBlocked -->|"Writer retries eligible exhausted feedback gate repair"| RecoveryCode
@@ -1342,7 +1366,7 @@ flowchart TD
     RecoveryBlocked -->|"Authorized revision of an open spec PR"| RecoverySupersede
     RecoveryRevise -->|"Spec change, or delivery with policy.preflight on"| RecoveryPreflight -->|"Pass"| RecoveryResearch --> RecoveryActive
     RecoveryRevise -->|"Delivery with policy.preflight off"| RecoveryResearch
-    RecoveryRevise -->|"Build"| RecoveryFreeze["Validate the complete snapshot and recompute scope and conflicts"]
+    RecoveryRevise -->|"Build"| RecoveryFreeze["Validate the complete snapshot and recompute scope and baseline test lists"]
     RecoveryBlocked -->|"Writer retries a repaired build spec baseline"| RecoveryFreeze
     RecoveryFreeze -->|"Invalid or refused"| RecoveryBlocked
     RecoveryFreeze -->|"Pass, code preflight enabled"| RecoveryPreflight
@@ -1405,11 +1429,21 @@ flowchart TD
   amendment path for delivery. Spec changes and builds block for revision.
   Decisions never approve a plan or change permissions.
 - **Spec and build recovery:** see the [recovery matrix](operations.md#recovery-matrix).
-  Spec defects and conflicts stop all tasks. A build can propose a separate
-  spec change issue, not edit the spec. A failed spec baseline check retains
+  Spec defects and conflicts stop all tasks. A build suggests text for a
+  separate spec change issue in its recovery comment. The controller creates
+  no issue and does not edit the spec. A failed spec baseline check retains
   the preflight record. A human repairs the default branch. A writer can
   repeat the check on the repaired base before approval. This does not
   grant authority to resume candidate work or override another blocker.
+- **Build budgets:** a build uses the task, job, file and byte limits of
+  `policy.spec.build`. A decomposition over the task limit, a total job count
+  at the limit and a result over a file or byte limit block the build with a
+  `Build stopped` status. A worker that breaches a file or byte limit fails at
+  collection and follows the normal failure rules. The controller never
+  truncates the scope, drops a requirement or changes how delivery is limited.
+  `/sdlc retry` cannot continue the stop. A writer restricts the scope and uses
+  `/sdlc revise`. The job count includes earlier plan versions, so a maintainer
+  raises `maxJobs` first after a jobs stop.
 - **Capability prerequisites:** a `capability_gap` remains a maintainer wait,
   not a baseline defect, even when paths are protected. Task-local gaps may let
   unrelated dependency-ready work continue. After supplying the prerequisite,
@@ -1514,8 +1548,10 @@ The standalone `src/spec.ts` module is not part of the delivery flow below.
 It accepts file contents in memory. It does not fetch files or run tests.
 Its test scanner uses the TypeScript tokenizer and accepts only static test
 registrations. Unsupported syntax cannot make a file fully annotated.
-The delivery flow also excludes `src/spec-proposal.ts` and `src/locks.ts`. Only spec changes and builds
-use the lock protocol through the controller and its GitHub adapter.
+The delivery flow also excludes `src/spec-proposal.ts`, `src/locks.ts` and `src/build.ts`.
+Only spec changes and builds use the lock protocol through the controller and its GitHub adapter.
+Only builds use `src/build.ts`: the controller for the freeze and the approval, and the worker
+for the bounded spec inputs.
 
 <!-- mermaid-checked: safe quoted labels, unique IDs, closed subgraphs -->
 ```mermaid
@@ -1615,7 +1651,7 @@ flowchart LR
 | [Installation](../src/installation.ts) | Control | Credentials | Mint per-target tokens with exact permissions |
 | [Controller](../src/controller.ts) | Control | Orchestrator | Reconcile stages and pending costs |
 | [Locks](../src/locks.ts) | Control | Recovery | Acquire feature and build locks, reconcile intent, and decide release |
-| [Build](../src/build.ts) | Control | Rules | Validate the freeze, compute requirement scope and check test grants before approval |
+| [Build](../src/build.ts) | Control | Rules | Validate the freeze, compute requirement scope, the automatic and removable baseline tests and the test grants before approval. Give a build worker its bounded spec inputs and the text of a budget stop |
 | [Domain](../src/domain.ts) | Domain | Rules | Parse commands and hash plans |
 | [Commands](../src/commands.ts) | Domain | Rules | Authorize commands and generate controls by registered kind, role, phase and state |
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
@@ -1708,8 +1744,9 @@ It stores references and paths, not spec text. The [build plan](spec-driven.md#b
 shows text from `specSha`. The plan hash binds the snapshot, source and
 control constitution hashes, manifest hash, scope and proposed permissions.
 `assertFrozen` checks the proposed base before approval and checks the
-current base before result acceptance and publication. A mismatch blocks
-the build without moving the base. Only a writer can request a new freeze.
+current base before the controller reads any result, accepted or failed, and
+before publication. A mismatch blocks the build without moving the base.
+Only a writer can request a new freeze.
 
 The serialized controller counts the feature directory against
 `policy.spec.maxFeatures`. It takes paths in sorted order without waiting.
@@ -1849,6 +1886,7 @@ Deploy only after older controller and worker runs are idle, following
 | `approval.specBinding` | Spec change kind, source commit, plan hash, features, type, fix details and allocation digest. The job execution hash also covers these inputs. |
 | `spec.specHash` | Hash of all candidate feature records. A new spec head invalidates this hash and prior evidence. |
 | `job.specSha`, `job.specHash`, `evidence[].specHash` | Required snapshot references for spec candidate gates and frozen builds. Spec candidate jobs use the current head as `specSha`. |
+| `build.conflicts`, `build.automatic`, `build.removable`, `build.grants` | Frozen whole-file baseline test lists: mixed files that need a grant, files a build edits without one, the part of them it may delete, and the approved grants. The plan hash covers the first three. A grant never adds a deletion right. |
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind the execution breakdown and optional split step; during feedback also bind the round, original head, finding hash, and verdicts |
 | `job.findingsHash` | Bind the read-only triage result to the exact collected findings |
@@ -1918,7 +1956,9 @@ Trusted-revision detection uses `isProtectedPath`: the protected patterns in
 agent-instruction exclusions in [changes.ts](../src/changes.ts). This is not the
 complete set of agent edit restrictions. Delivery workers cannot change tests
 present at `baseSha`, even when their paths are not protected. A build can
-exempt only exact baseline test files in `mutableBaselineTests`. A
+exempt only exact baseline test files in `mutableBaselineTests`: the frozen
+automatic files and the approved grants. It can delete only the frozen
+removable files. A
 default-branch change confined to such a test is not itself protected-path drift;
 adopting its workflow revision does not update `baseSha` or incorporate that edit
 into the feature. A full revision or approved amendment is needed to change the
@@ -2297,7 +2337,7 @@ sequenceDiagram
       end
     TeWorker->>TeArtifacts: Upload the result and evidence
     end
-  TeControl->>TeArtifacts: Authenticate the run and check any build freeze before accepting the result
+  TeControl->>TeArtifacts: Authenticate the run and check any build freeze before it reads a result or a failure
     opt Spec change publication
     TeControl->>TeTarget: Check base movement, require revision on overlap or trusted drift, integrate unrelated specs and repeat gates
     TeControl->>TeTarget: Recheck the complete candidate and the snapshot hash against the gated head
@@ -2329,6 +2369,9 @@ A different constitution stops the job and requires `/sdlc revise`.
 A missing constitution at baseline preflight reaches the
 spec check so it can report `missing-constitution`. Preparation exposes
 verified metadata as `sourceSpec` in the worker context, not as write grants.
+For a build agent job, preparation also derives the spec and manifest hashes
+from the restored tree. It supplies `specInputs` only when they match the
+frozen values.
 
 Consumers verify the manifest against their own registered job and the bundle
 against its size and SHA-256 digest, then restore the commit they need into

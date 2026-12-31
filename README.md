@@ -185,8 +185,16 @@ label. The controller locks the build and checks the full spec, manifest,
 constitutions and baseline tests before any job. A partial build leaves
 other features in debt. Review the snapshot, scope, test grants and plan
 hash before `/sdlc approve vN`. Use `/sdlc revise <feedback>` for a new
-freeze or `/sdlc cancel` to release the lock. Build execution and release
-publication are not complete. The committed policy does not enable spec mode.
+freeze or `/sdlc cancel` to release the lock. After approval, the controller
+runs the build stages against the frozen spec: decomposition, coding, scanning,
+security, testing, validation and documentation. Specs and the constitution are
+read-only in every stage. The tasks must cover the scope exactly, with a
+removal task for each retired requirement. A build uses the task, job, file
+and byte limits of `policy.spec.build`. It never truncates the scope and
+stops with a `Build stopped` status when a limit is reached. Validation also
+requires a traceability gate, and that gate is not complete. Until it exists,
+a build cannot pass validation, so it does not reach release publication.
+The committed policy does not enable spec mode.
 
 For a [spec change](docs/spec-driven.md#spec-change), check the request type,
 fix classification, requirement text, scenarios, and controller hashes before
@@ -259,7 +267,10 @@ comment on the issue, not the PR.
 
 For a spec change or a build with a frozen snapshot, use `/sdlc revise <feedback>`
 for a conflict or an unapproved decision. For a `spec_baseline_defect`, a human must repair
-the default branch. A writer then uses `/sdlc retry` to repeat preflight.
+the default branch. A writer then uses `/sdlc retry` to repeat preflight. A build that
+finds a `spec_defect` blocks and suggests text for a new spec change issue. The controller
+creates no issue and edits no spec. A build over a limit needs `/sdlc revise <feedback>`
+with a smaller scope; see [Blocked Build](docs/operations.md#blocked-build).
 See the [recovery matrix](docs/operations.md#recovery-matrix) for each limit.
 
 Structured blockers distinguish temporary failures, candidate defects, incomplete
@@ -285,7 +296,10 @@ Workers use the same path checker as publication. Run
 paths for the registered stage and lifecycle kind. The
 [path matrix](docs/spec-driven.md#path-matrix) limits `spec_change` writes to
 approved feature artifacts. A `build` cannot edit specs. Only the controller
-can write derived files for these two kinds. Existing delivery jobs keep their
+can write derived files for these two kinds. A build edits a baseline test file
+as a whole: only when the freeze marks every test in it as modified or retired
+in this build, or when the approved plan grants it, and it deletes one only when
+all its requirements are retired. Existing delivery jobs keep their
 delivery permissions. Approved task splitting preserves every original acceptance
 criterion; it cannot add scope or evade total job limits.
 
@@ -428,8 +442,10 @@ flag. In spec mode, the intake label starts a `spec_change` lifecycle, and the
 controller records that kind once: a later policy change cannot change it.
 Without the policy section, intake and delivery behave as before. The committed
 policy has no `policy.spec` section, so it still starts only delivery.
-Spec review, publication and build approval are available for local tests.
-Keep spec mode off until the separate build flow is complete.
+Spec review, publication and build approval are available for local tests. The
+controller runs the build stages from decomposition on. The build traceability
+gate, the convergence review and build publication are not complete. Keep spec
+mode off until the separate build flow is complete.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their

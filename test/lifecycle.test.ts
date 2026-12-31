@@ -3,12 +3,12 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { registerFrozenBuild } from './fixtures/build.ts';
-import { lifecycleSchema, policySchema, type Cost, type PlanPolicy } from '../src/contracts.ts';
+import { lifecycleSchema, policySchema, type Cost, type FrozenBuild, type PlanPolicy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, describeAmendment, recordRevision, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask, validateMaintenance,
   validateRequirementCoverage } from '../src/recovery.ts';
 import {
-  acceptDelegatedDecision, activeDecisions, assertCurrentResult, assertPublishable, createLifecycle, deferCost, executionHash, forgetCost, formatObservedModels, nextTask, observeCost, recordChange, recordSpend,
+  acceptDelegatedDecision, activeDecisions, assertCurrentResult, assertPublishable, BudgetExceeded, createLifecycle, deferCost, executionHash, forgetCost, formatObservedModels, nextTask, observeCost, recordChange, recordSpend,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Task,
 } from '../src/lifecycle.ts';
 
@@ -677,6 +677,12 @@ test('task graphs reject cycles, duplicates, missing dependencies, and excess ta
   assert.throws(() => validateTasks([tasks[0]!, { ...tasks[1]!, dependsOn: ['api'] }], 5), /Cyclic/);
 });
 
+test('an exhausted task budget is a budget error, and an empty task list is not', () => {
+  assert.throws(() => validateTasks(tasks, 1), (error: unknown) => error instanceof BudgetExceeded && /count/.test(error.message));
+  assert.throws(() => validateTasks([], 5), (error: unknown) => !(error instanceof BudgetExceeded) && /count/.test(String(error)));
+  validateTasks(tasks, 2);
+});
+
 test('coding cannot start without approval or in the wrong phase', () => {
   const state = approvedState();
   assert.throws(() => startJob(state, 'code', at), /phase/);
@@ -703,6 +709,36 @@ test('paused lifecycles reject in-flight output', () => {
   job.runId = 10;
   state.phase = 'paused';
   assert.throws(() => assertCurrentResult(state, job.id, baseSha, 10), /not running/);
+});
+
+test('build results are bound to the frozen snapshot and lists, and a pause or a changed freeze rejects them', () => {
+  const state = approvedState();
+  registerFrozenBuild(state);
+  state.phase = 'coding';
+  const job = startJob(state, 'code', at);
+  job.runId = 10;
+  assert.equal(assertCurrentResult(state, job.id, baseSha, 10), job);
+  const frozen = (value: typeof state) => value.build as FrozenBuild;
+  const stale: [string, (value: typeof state) => void, RegExp][] = [
+    ['job snapshot', value => { value.job!.specSha = 'c'.repeat(40); }, /Stale or missing frozen build inputs/],
+    ['job spec hash', value => { value.job!.specHash = digest('other'); }, /Stale or missing frozen build inputs/],
+    ['frozen spec hash', value => { frozen(value).specHash = digest('other'); }, /Execution breakdown changed/],
+    ['automatic list', value => { frozen(value).automatic = ['test/auto.test.ts']; }, /Execution breakdown changed/],
+    ['removable list', value => { frozen(value).removable = ['test/auto.test.ts']; }, /Execution breakdown changed/],
+    ['requirements', value => { frozen(value).requirements = []; }, /Execution breakdown changed/],
+  ];
+  for (const [name, change, message] of stale) {
+    const copy = structuredClone(state);
+    change(copy);
+    assert.throws(() => assertCurrentResult(copy, job.id, baseSha, 10), message, name);
+  }
+  // A job that was registered before a pause never becomes current again.
+  state.phase = 'paused';
+  assert.throws(() => assertCurrentResult(state, job.id, baseSha, 10), /not running/);
+  state.phase = 'coding';
+  const unfrozen = structuredClone(state);
+  delete frozen(unfrozen).automatic;
+  assert.throws(() => startJob({ ...unfrozen, job: undefined }, 'code', at), /Stale or missing frozen build inputs/);
 });
 
 test('new code invalidates all prior gate evidence', () => {

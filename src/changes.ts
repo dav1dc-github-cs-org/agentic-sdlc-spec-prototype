@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Change, IntegrationResolution, Policy } from './contracts.ts';
 import { digest } from './domain.ts';
-import { hasApprovedPlan, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
+import { BudgetExceeded, hasApprovedPlan, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 import { isSpecArtifact, specArtifactPatterns, specFeature, specIssue } from './spec.ts';
 
 export function isTestPath(path: string, policy: Policy): boolean {
@@ -55,16 +55,28 @@ export interface BaselineCoverage { lines: number; branches: number; sha: string
 export interface ChangeContext {
   baselineTests?: readonly string[];
   mutableBaselineTests?: readonly string[];
+  // The part of the mutable files that a build may delete, because every requirement of the file is retired.
+  removableBaselineTests?: readonly string[];
   features?: readonly string[];
   issueNumber?: number;
 }
 
+// A build runs under its own task, job, file and byte budgets. Every other kind keeps the global limits.
+export function changeLimits(policy: Policy, kind: LifecycleKind | undefined) {
+  const { maxTasks, maxJobs, maxFiles, maxChangeBytes } = kind === 'build' && policy.spec ? policy.spec.build : policy;
+  return { maxTasks, maxJobs, maxFiles, maxChangeBytes };
+}
+
+// Frozen automatic files and approved grants make the whole-file mutable list. A grant never adds a deletion right.
 export function changeAuthority(state: Lifecycle, baselineTests: readonly string[] = []): [LifecycleKind, ChangeContext] {
   const approved = state.kind && hasApprovedPlan(state);
   const proposal = state.plan?.specProposal;
   const features = state.spec?.features.filter(feature => proposal?.some(entry => entry.feature === feature));
+  const build = approved && state.build && 'scope' in state.build ? state.build : undefined;
   return [state.kind ?? 'delivery', { baselineTests, issueNumber: approved ? state.issueNumber : undefined,
-    features: approved ? features : [], mutableBaselineTests: approved ? state.build?.grants : [] }];
+    features: approved ? features : [],
+    mutableBaselineTests: build ? [...new Set([...build.automatic ?? [], ...build.grants])].sort() : [],
+    removableBaselineTests: build?.removable ?? [] }];
 }
 
 type AgentPermission = 'unprotected' | 'application' | 'tests' | 'docs' | 'artifacts';
@@ -89,6 +101,7 @@ export interface Capabilities {
   specPaths: string[];
   derivedPaths: string[];
   mutableBaselineTests: string[];
+  removableTests: string[];
   protectedPaths: string[];
   immutableTests: string[];
   testPaths: string[];
@@ -107,15 +120,17 @@ export function describeCapabilities(stage: Stage, policy: Policy, kind: Lifecyc
   const baseline = [...new Set(context.baselineTests)].sort();
   const mutableBaselineTests = baseline.filter(path => kind === 'build' && context.mutableBaselineTests?.includes(path) &&
     isTestPath(path, policy) && !isProtectedPath(path, policy) && !isReservedForSpec(path, policy));
+  const limits = changeLimits(policy, kind);
   const writablePaths = permission === 'artifacts' ? (context.features ?? []).flatMap(feature =>
     specArtifactPatterns.map(file => `specs/${feature}-*/${file}`)) :
     permission === 'tests' ? policy.testPaths : permission === 'docs' ? policy.docsPaths : permission ? ['**'] : [];
   return {
     kind, stage, canProposeChanges: writablePaths.length > 0, writablePaths, specPaths, derivedPaths, mutableBaselineTests,
+    removableTests: mutableBaselineTests.filter(path => context.removableBaselineTests?.includes(path)),
     protectedPaths: [...new Set(['.github/**', '.sdlc*', '.specify/**', '**/AGENTS.md', ...policy.protectedPaths,
       ...(policy.spec?.constitutionPaths ?? []), ...derivedPaths, ...(kind === 'build' ? ['specs/**', ...specPaths] : [])])],
     immutableTests: baseline.filter(path => !mutableBaselineTests.includes(path)), testPaths: policy.testPaths, docsPaths: policy.docsPaths,
-    maxFiles: policy.maxFiles, maxChangeBytes: policy.maxChangeBytes,
+    maxFiles: limits.maxFiles, maxChangeBytes: limits.maxChangeBytes,
     coverage: { sourcePaths: policy.sourcePaths, minimum: { lines: policy.coverage.lines, branches: policy.coverage.branches },
       maxDrop: policy.coverage.maxDrop, ...(baselineCoverage ? { baseline: { ...baselineCoverage } } : {}) },
   };
@@ -248,7 +263,8 @@ function validateSpecWrite({ path, mode, content }: ProposedChange, permission: 
 
 function validateBatch(changes: ProposedChange[], permission: Permission, policy: Policy,
   kind: LifecycleKind, context: ChangeContext): void {
-  if (permission !== 'candidate' && changes.length > policy.maxFiles) throw new Error('Changed-file budget exceeded');
+  const limits = changeLimits(policy, kind);
+  if (permission !== 'candidate' && changes.length > limits.maxFiles) throw new BudgetExceeded('Changed-file budget exceeded');
   if (kind !== 'delivery' && !policy.spec && (changes.length || permission === 'candidate')) {
     if (permission === 'candidate') throw new SpecGateError('candidate-diff');
     throw new Error('Spec policy is required for spec and build changes');
@@ -278,6 +294,10 @@ function validateBatch(changes: ProposedChange[], permission: Permission, policy
     seen.add(normalized);
     if (permission !== 'manifest' && isProtectedPath(path, policy)) reject(`Protected file: ${path}`);
     if (isImmutableTest(path, policy, kind, context)) reject('Existing baseline tests are immutable');
+    if (kind === 'build' && change.content === null && isTestPath(path, policy) && context.baselineTests?.includes(path) &&
+        !context.removableBaselineTests?.includes(path)) {
+      reject('A baseline test can be deleted only when all its requirements are retired');
+    }
     if (permission === 'tests' && !isTestPath(path, policy)) throw new Error('Testing agent may only change tests');
     if (permission === 'docs' && !isDocsPath(path, policy)) {
       throw new Error('Documentation agent may only change documentation');
@@ -288,6 +308,6 @@ function validateBatch(changes: ProposedChange[], permission: Permission, policy
     }
     if (change.content?.includes('\0')) throw new Error('Binary files are not supported');
     bytes += Buffer.byteLength(change.content ?? '', 'utf8');
-    if (bytes > policy.maxChangeBytes) throw new Error('Change-size budget exceeded');
+    if (bytes > limits.maxChangeBytes) throw new BudgetExceeded('Change-size budget exceeded');
   }
 }

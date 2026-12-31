@@ -19,6 +19,7 @@ import { buildManifestPath, checkSpecSnapshot, computeDelta, constitutionPath, p
   requirementHash, requirementsSchema, specHash, type BuildManifest } from '../src/spec.ts';
 import { renderProposal, type ProposalSnapshot } from '../src/spec-proposal.ts';
 import { validateRequirementCoverage } from '../src/recovery.ts';
+import { isCheck, stagePhases, type Stage } from '../src/profiles.ts';
 import { SourceConstitutionChanged, SpecGateError } from '../src/changes.ts';
 
 const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
@@ -5326,4 +5327,283 @@ test('a writer retry after a spec baseline defect checks the repaired default br
   await controller.tick(123);
   state = platform.stored!.state;
   assert.deepEqual([state.phase, state.job!.stage, state.preflight, state.recoveries![0]!.status], ['researching', 'research', undefined, 'resolved']);
+});
+
+// The build execution tests start from a writer-approved build and drive its jobs one stage at a time.
+const annotation = (...ids: string[]) => `// ${ids.map(id => `@req ${id}`).join(' ')}\ntest('${ids.join(' ')}', () => {});`;
+// REQ-012-001 changed since the last build and REQ-012-002 is retired, so a build has a live and a retired requirement.
+const changedManifest = JSON.stringify({ ...manifest, built: { 'REQ-012-001': 'd'.repeat(64), ...readerRecord.retired } });
+type BuildSetup = (input: Awaited<ReturnType<typeof buildInput>>) => void;
+const scopeOfChanged = { added: [], modified: ['REQ-012-001'], retired: ['REQ-012-002'], rework: [] };
+const bothIds = ['REQ-012-001', 'REQ-012-002'];
+
+function buildTask(id: string, requirementIds: string[], dependsOn: string[] = []) {
+  return { id, title: id, description: `Do ${id}`, acceptance: ['Works'], dependsOn, requirementIds };
+}
+
+// A build that a writer approved. Its decomposition job runs next.
+async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, controllerPolicy: Policy = specPolicy) {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, controllerPolicy);
+  const input = await buildInput(platform);
+  setup?.(input);
+  platform.immutableTests = [...input.tests.keys()].sort();
+  await controller.tick(123, buildEvent(platform));
+  platform.finish({ plan: 'Implement the frozen build.', ...plan });
+  await controller.tick(123);
+  platform.reply('/sdlc approve v1', 'maintainer');
+  await controller.tick(123);
+  return { platform, controller };
+}
+
+async function buildCoding(setup?: BuildSetup, plan?: Partial<Report>, controllerPolicy?: Policy, ids = ['REQ-012-001']) {
+  const context = await approvedBuild(setup, plan, controllerPolicy);
+  context.platform.finish({ tasks: [buildTask('implement', ids)] });
+  await context.controller.tick(123);
+  assert.equal(context.platform.stored!.state.job!.stage, 'code');
+  return context;
+}
+
+test('build decomposition accepts exactly the frozen scope and needs a removal task for every retired requirement', async () => {
+  const setup: BuildSetup = input => { input.files.set(buildManifestPath, changedManifest); };
+  const rejected: [string, ReturnType<typeof buildTask>[]][] = [
+    ['no requirement', [buildTask('first', [])]],
+    ['the retired requirement has no task', [buildTask('modify', ['REQ-012-001'])]],
+    ['the live requirement has no task', [buildTask('remove', ['REQ-012-002'])]],
+    ['a requirement outside the scope', [buildTask('all', [...bothIds, 'REQ-012-003'])]],
+  ];
+  for (const [name, tasks] of rejected) {
+    const { platform, controller } = await approvedBuild(setup);
+    assert.deepEqual(frozenBuild(platform.stored!.state).scope, scopeOfChanged);
+    platform.finish({ tasks });
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.match(state.error!, /Worker output rejected: Task breakdown must cover the approved requirement identifiers exactly/, name);
+    assert.deepEqual([state.phase, state.tasks.length], ['decomposing', 0], name);
+  }
+  const { platform, controller } = await approvedBuild(setup);
+  platform.finish({ tasks: [buildTask('modify', ['REQ-012-001']), buildTask('remove', ['REQ-012-002'], ['modify'])] });
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  assert.deepEqual([state.phase, state.job!.stage, state.tasks.map(task => task.requirementIds)], ['coding', 'code', [['REQ-012-001'], ['REQ-012-002']]]);
+});
+
+test('an approved build edits only automatic tests and granted files, and deletes only files whose requirements are retired', async () => {
+  const tests = { 'test/modified.test.ts': annotation('REQ-012-001'), 'test/retired.test.ts': annotation('REQ-012-002'),
+    'test/mixed.test.ts': `${annotation('REQ-012-001')}\n${annotation('REQ-012-003')}`, 'test/regression.test.ts': annotation('REQ-012-003') };
+  const setup: BuildSetup = input => {
+    input.files.set(buildManifestPath, changedManifest);
+    for (const [path, text] of Object.entries(tests)) input.tests.set(path, text);
+  };
+  const grant = { planPolicy: { ...buildPermissions, mutableTests: ['test/mixed.test.ts'] } };
+  const results: [string, string | null, RegExp | undefined][] = [
+    ['test/modified.test.ts', 'changed', undefined], ['test/retired.test.ts', 'changed', undefined],
+    ['test/retired.test.ts', null, undefined], ['test/mixed.test.ts', 'changed', undefined],
+    ['test/new.test.ts', 'new', undefined], ['test/new.test.ts', null, undefined],
+    ['test/modified.test.ts', null, /deleted only when all its requirements are retired/],
+    ['test/mixed.test.ts', null, /deleted only when all its requirements are retired/],
+    ['test/regression.test.ts', 'changed', /baseline tests are immutable/], ['test/regression.test.ts', null, /baseline tests are immutable/],
+  ];
+  for (const [path, content, refusal] of results) {
+    const { platform, controller } = await buildCoding(setup, grant, undefined, bothIds);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.build!.grants, frozenBuild(state).automatic, frozenBuild(state).removable],
+      [['test/mixed.test.ts'], ['test/modified.test.ts', 'test/retired.test.ts'], ['test/retired.test.ts']]);
+    platform.finish({ changes: [{ path, content }] });
+    await controller.tick(123);
+    assert.equal(platform.changed, refusal ? 0 : 1, `${path} ${content}`);
+    if (refusal) assert.match(platform.stored!.state.error!, refusal, `${path} ${content}`);
+    else assert.equal(platform.stored!.state.phase, 'scanning', `${path} ${content}`);
+  }
+});
+
+test('a fully annotated test file with an out-of-scope requirement needs a grant before the build is approved', async () => {
+  const setup: BuildSetup = input => {
+    input.files.set(buildManifestPath, changedManifest);
+    input.tests.set('test/mixed.test.ts', `${annotation('REQ-012-001')}\n${annotation('REQ-012-003')}`);
+  };
+  for (const [grants, approved] of [[[], false], [['test/mixed.test.ts'], true]] as const) {
+    const { platform } = await approvedBuild(setup, { planPolicy: { ...buildPermissions, mutableTests: [...grants] } });
+    assert.equal(platform.stored!.state.phase === 'decomposing', approved);
+    assert.equal(platform.stored!.state.approval !== undefined, approved);
+  }
+});
+
+test('no build stage can write a spec, the constitution or the manifest, even when the worker result is otherwise valid', async () => {
+  const paths = ['specs/012-read-note/spec.md', 'specs/012-read-note/requirements.json', 'specs/012-read-note/contracts/api.json',
+    '.specify/memory/constitution.md', buildManifestPath];
+  const stages = ['research', 'decompose', 'code', 'scan', 'security', 'test', 'validate', 'document', 'review'] as const;
+  for (const stage of stages) {
+    for (const path of paths) {
+      const { platform, controller } = stage === 'research' ? await (async () => {
+        const platform = new FakePlatform();
+        const controller = new Controller(platform, specPolicy);
+        await controller.tick(123, buildEvent(platform));
+        return { platform, controller };
+      })() : await buildCoding();
+      if (stage !== 'research' && stage !== 'code') {
+        platform.patch(state => {
+          state.job = undefined;
+          state.phase = stagePhases[stage as Stage];
+          for (const task of state.tasks) task.completed = true;
+        });
+        await controller.tick(123);
+      }
+      const job = platform.stored!.state.job!;
+      assert.equal(job.stage, stage);
+      platform.finish({ ...(isCheck(stage) ? { kind: 'build' as const } : {}), changes: [{ path, content: 'edited' }] });
+      await controller.tick(123);
+      assert.equal(platform.changed, 0, `${stage} ${path}`);
+      assert.match(platform.stored!.state.error!, new RegExp('Worker output rejected: (Read-only stage proposed changes|Build cannot change spec files|' +
+        'Protected file|Testing agent may only change tests|Documentation agent may only change documentation)'), `${stage} ${path}`);
+      // The rejected result is never accepted: no evidence and no completed task, and only a new job can follow.
+      assert.notEqual(platform.stored!.state.job?.id, job.id, `${stage} ${path}`);
+      assert.deepEqual(platform.stored!.state.evidence, [], `${stage} ${path}`);
+    }
+  }
+});
+
+test('the result of a build job that a pause interrupted is never accepted after the build resumes', async () => {
+  const { platform, controller } = await buildCoding();
+  const interrupted = platform.stored!.state.job!;
+  platform.finish({ changes: [{ path: 'apps/notes/main.js', content: 'feature' }] });
+  const late = [...platform.reports.values()].at(-1)!;
+  platform.reply('/sdlc pause', 'maintainer');
+  await controller.tick(123);
+  assert.deepEqual([platform.stored!.state.phase, platform.stored!.state.job, platform.changed], ['paused', undefined, 0]);
+  platform.reply('/sdlc resume', 'maintainer');
+  await controller.tick(123);
+  const fresh = platform.stored!.state.job!;
+  assert.notEqual(fresh.id, interrupted.id);
+  assert.equal(platform.changed, 0);
+  // The result of the interrupted job arrives as the result of the new run.
+  platform.runs.set(fresh.id, { id: 99, status: 'completed', conclusion: 'success', url: 'https://github.com/owner/repo/actions/runs/99' });
+  platform.reports.set(99, late);
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Worker output rejected: Stale or unrecognized worker result/);
+  assert.equal(platform.changed, 0);
+});
+
+test('a stale spec snapshot rejects every result of a job: accepted, interrupted checkpoint and failed run', async () => {
+  const changes = [{ path: 'apps/notes/main.js', content: 'feature' }];
+  const checkpoint = { outcome: 'blocked' as const, summary: 'Time limit', changes, blocker: { category: 'incomplete_work' as const,
+    scope: 'task' as const, paths: [], constraint: 'Time limit', diagnostics: [], remedies: ['Continue'] } };
+  for (const [mode, report, conclusion] of [['accepted', { changes }, 'success'], ['checkpoint', checkpoint, 'failure'],
+    ['failed', undefined, 'failure']] as const) {
+    const { platform, controller } = await buildCoding();
+    const job = platform.stored!.state.job!;
+    if (report) platform.finish(report, conclusion);
+    else platform.runs.set(job.id, { id: 7, status: 'completed', conclusion, url: 'https://github.com/owner/repo/actions/runs/7' });
+    // The default branch changes the spec after the freeze.
+    platform.baselineSha = 'd'.repeat(40);
+    (await buildInput(platform, platform.baselineSha)).files.set(buildManifestPath, retirement);
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.error, state.resumePhase, state.job, platform.changed], ['blocked', staleBuild, undefined, undefined, 0], mode);
+    assert.equal(state.recoveries, undefined, mode);
+    assert.equal(state.failures, 0, mode);
+    platform.reply('/sdlc retry', 'maintainer');
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked', mode);
+    assert.equal(platform.dispatched.at(-1)!.id, job.id, mode);
+  }
+});
+
+const budgeted = (build: Partial<Record<'maxTasks' | 'maxJobs' | 'maxFiles' | 'maxChangeBytes', number>>) =>
+  policySchema.parse({ ...policy, spec: { build } });
+const featureChanges = (count: number, content = 'feature') =>
+  Array.from({ length: count }, (_, n) => ({ path: `apps/notes/f${n}.js`, content }));
+
+test('an exhausted build budget stops the lifecycle without truncating the scope, and a revision under a raised limit continues', async () => {
+  const one = [buildTask('implement', ['REQ-012-001'])];
+  type Reach = (platform: FakePlatform, controller: Controller) => Promise<void>;
+  const decompose = (tasks: ReturnType<typeof buildTask>[]): Reach => async (platform, controller) => {
+    platform.finish({ tasks });
+    await controller.tick(123);
+  };
+  const code = (changes: Change[]): Reach => async (platform, controller) => {
+    await decompose(one)(platform, controller);
+    platform.finish({ changes });
+    await controller.tick(123);
+  };
+  // Each case reaches the step that breaches one limit of policy.spec.build.
+  const cases: [string, Parameters<typeof budgeted>[0], Reach, RegExp, number][] = [
+    ['tasks', { maxTasks: 1 }, decompose([buildTask('first', ['REQ-012-001']), buildTask('second', [])]),
+      /Task count exceeds policy \(build limits: 1 tasks, 80 jobs, 60 files, 1000000 bytes\)/, 0],
+    ['jobs', { maxJobs: 2 }, decompose(one), /The job budget of 2 is exhausted, and jobs of earlier plan versions count\./, 1],
+    ['files', { maxFiles: 2 }, code(featureChanges(3)),
+      /Changed-file budget exceeded \(build limits: 12 tasks, 80 jobs, 2 files, 1000000 bytes\)/, 1],
+    ['bytes', { maxChangeBytes: 10 }, code(featureChanges(1, 'x'.repeat(11))),
+      /Change-size budget exceeded \(build limits: 12 tasks, 80 jobs, 60 files, 10 bytes\)/, 1],
+  ];
+  for (const [name, limits, reach, message, tasks] of cases) {
+    const { platform, controller } = await approvedBuild(undefined, undefined, budgeted(limits));
+    await reach(platform, controller);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.resumePhase, state.job, state.failures, state.tasks.length],
+      ['blocked', undefined, undefined, 0, tasks], name);
+    assert.match(state.error!, message, name);
+    assert.match(state.error!, /^Build stopped: .* The controller never truncates the scope\. Restrict the scope by feature/, name);
+    assert.match(platform.outputs.get('status')!, /never truncates the scope/, name);
+    // Only an accepted decomposition links its tasks. A rejected one links none of them.
+    assert.deepEqual([platform.changed, platform.published, platform.linked], [0, 0, tasks], name);
+    // A retry cannot continue under the same budget. Only a revision continues, after a maintainer raises the limit.
+    platform.reply('/sdlc retry', 'maintainer');
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked', name);
+    platform.reply('/sdlc revise Restrict the scope to one feature', 'maintainer');
+    await new Controller(platform, specPolicy).tick(123);
+    const revised = platform.stored!.state;
+    assert.deepEqual([revised.phase, revised.error, revised.job?.stage, revised.tasks.length], ['researching', undefined, 'research', 0], name);
+  }
+});
+
+test('the build budgets leave a delivery under the same policy on its own limits', async () => {
+  const tight = budgeted({ maxTasks: 1, maxJobs: 1, maxFiles: 1, maxChangeBytes: 1 });
+  const { platform } = await planned();
+  const controller = new Controller(platform, tight);
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  platform.finish({ tasks: [
+    { id: 'second', title: 'Second task', description: 'Depends on first', acceptance: ['Works'], dependsOn: ['first'] },
+    { id: 'first', title: 'First task', description: 'Independent', acceptance: ['Works'], dependsOn: [] },
+  ] });
+  await controller.tick(123);
+  const stored = platform.stored!.state;
+  assert.deepEqual([stored.kind, stored.phase, stored.tasks.length, stored.job!.stage, stored.sequence > tight.spec!.build.maxJobs],
+    [undefined, 'coding', 2, 'code', true]);
+  platform.finish({ changes: featureChanges(3, 'a larger change than the build limit') });
+  await controller.tick(123);
+  const coded = platform.stored!.state;
+  assert.deepEqual([coded.phase, coded.error, platform.changed, coded.tasks.filter(item => item.completed).length], ['coding', undefined, 1, 1]);
+  assert.match(platform.outputs.get('status')!, /Jobs: \d+\/40\./);
+});
+
+test('a build spec defect blocks with suggested issue text, and the controller creates no issue and no task', async () => {
+  const { platform, controller } = await buildCoding();
+  const job = platform.stored!.state.job!;
+  const linked = platform.linked;
+  const created = { task: 0, publish: 0 };
+  const task = platform.task.bind(platform);
+  platform.task = async (...args) => { created.task += 1; return task(...args); };
+  const publish = platform.publish.bind(platform);
+  platform.publish = async state => { created.publish += 1; return publish(state); };
+  // The fence in the blocker text cannot close the suggested issue block.
+  const constraint = 'REQ-012-001 contradicts REQ-012-003\n```\nclosing fence';
+  platform.finish({ outcome: 'blocked', blocker: { category: 'spec_defect', scope: 'repository', paths: ['specs/012-read-note/spec.md'],
+    constraint, diagnostics: [], remedies: ['Clarify the requirement in a spec change'] } });
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  assert.deepEqual([state.phase, state.job, state.amendment, state.maintenanceRecovery], ['blocked', undefined, undefined, undefined]);
+  const comment = platform.outputs.get(`recovery:${job.id}`)!;
+  assert.match(comment, /Category: \*\*spec_defect\*\*/);
+  assert.match(comment, /Suggested text for a new spec change issue\. The controller did not create it:\n\n````text\nTitle: Spec defect found by the build of issue #123/);
+  assert.match(comment, new RegExp(`Spec snapshot: ${frozenBuild(state).specSha}\\. Spec hash: ${frozenBuild(state).specHash}\\.`));
+  assert.match(comment, /Stage: code\. Job: 123-3\. Task: implement\. Requirements: REQ-012-001\./);
+  assert.match(comment, /Defect: REQ-012-001 contradicts REQ-012-003\n```\nclosing fence/);
+  assert.match(comment, /After this spec change merges, a writer can use `\/sdlc revise <feedback>` on issue #123\.\n````$/);
+  assert.deepEqual([created.task, created.publish, platform.linked, platform.published, platform.changed], [0, 0, linked, 0, 0]);
+  assert.equal(platform.dispatched.at(-1)!.id, job.id);
+  // The same report from any other stage blocks the same way.
+  assert.match(platform.outputs.get('status')!, /\/sdlc revise/);
 });

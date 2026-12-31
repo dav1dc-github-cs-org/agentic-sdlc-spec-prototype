@@ -284,8 +284,12 @@ export function formatObservedModels(models: readonly string[] = []): string {
   return displayed + (models.length > 20 ? ` (+${models.length - 20} more recorded)` : '');
 }
 
+// A budget stop is final for a build: the controller never drops or merges work to fit.
+export class BudgetExceeded extends Error {}
+
 export function validateTasks(tasks: Task[], maximum: number): void {
-  if (!tasks.length || tasks.length > maximum) throw new Error('Task count exceeds policy');
+  if (tasks.length > maximum) throw new BudgetExceeded('Task count exceeds policy');
+  if (!tasks.length) throw new Error('Task count exceeds policy');
   const byId = new Map(tasks.map(task => [task.id, task]));
   if (byId.size !== tasks.length) throw new Error('Duplicate task IDs');
   const visiting = new Set<string>();

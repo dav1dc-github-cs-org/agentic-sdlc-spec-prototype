@@ -1,20 +1,22 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
-import { approvedGrants, assertFrozen, bindBuildPlan, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild,
+import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild,
   SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
-import { changeAuthority, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
+import { changeAuthority, changeLimits, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
 import { allocate, changeRecord, checkFeatures, classifyFindings, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
   type ProposalSnapshot } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
   validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { activateVendorRepair, baselineRecheck, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight, exhaustedFeedbackRepair,
-  recordRevision, recoveryGuidance, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
+  recordRevision, recoveryGuidance, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, specDefectIssue, validateMaintenance,
+  validateRequirementCoverage } from './recovery.ts';
 import {
-  acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
+  acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, BudgetExceeded, createLifecycle, deferCost, forgetCost,
+  formatObservedModels,
   branchFor, createTaskIssues, hasEvidence, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
   recordUsageResult, requestRepair, resolvedRequirements, settleCost, specBinding, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
   type Task,
@@ -599,10 +601,14 @@ export class Controller {
     }
     const stage = stageForPhase(profileFor(state.kind), state.phase);
     if (stage) {
-      if (state.sequence >= this.policy.maxJobs) {
-        state.resumePhase = state.phase;
+      const limits = changeLimits(this.policy, state.kind);
+      if (state.sequence >= limits.maxJobs) {
+        // A build cannot continue under another budget: only a revised scope starts new work.
+        state.resumePhase = state.kind === 'build' ? undefined : state.phase;
         state.phase = 'blocked';
-        state.error = 'Total job budget exhausted. A maintainer must assess the remaining work.';
+        state.error = state.kind === 'build' ?
+          budgetStop(`The job budget of ${limits.maxJobs} is exhausted, and jobs of earlier plan versions count`) :
+          'Total job budget exhausted. A maintainer must assess the remaining work.';
         await this.platform.save(record);
       } else {
         if (state.kind === 'spec_change' && !state.preflight && !state.spec!.specHash &&
@@ -987,6 +993,8 @@ export class Controller {
         await this.finishCost(record, pending, run, 'Telemetry remained incomplete past the collection deadline.');
       } else await this.platform.save(record);
     }
+    // A stale freeze rejects every result of the job: an accepted one, a failed one and an interrupted checkpoint.
+    if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
     if (failed) {
       if (await this.recoverCheckpoint(record, job, run)) return;
       // The worker's strict schema can reject a malformed delta before a result artifact exists.
@@ -1002,7 +1010,6 @@ export class Controller {
     let baselineTests: string[] | undefined;
     let researchPlan: Lifecycle['plan'];
     let boundFinding: string | undefined;
-    if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
     try {
       report = reportSchema.parse(await this.platform.report(run, job, state.kind));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
@@ -1070,7 +1077,7 @@ export class Controller {
       }
       if (job.stage === 'decompose' && report.outcome === 'pass') {
         const tasks = (report.tasks ?? []).map(task => ({ ...task, completed: false }));
-        validateTasks(tasks, this.policy.maxTasks);
+        validateTasks(tasks, changeLimits(this.policy, state.kind).maxTasks);
         validateRequirementCoverage(tasks, state);
       }
       if (report.planPolicy && job.stage !== 'research') throw new Error('Only research may propose plan permissions');
@@ -1106,6 +1113,12 @@ export class Controller {
     } catch (error) {
       if (error instanceof BuildRefusal) {
         state.error = error.message;
+        return this.interrupt(record, 'blocked', false);
+      }
+      if (state.kind === 'build' && error instanceof BudgetExceeded) {
+        const { maxTasks, maxJobs, maxFiles, maxChangeBytes } = changeLimits(this.policy, state.kind);
+        state.error = budgetStop(`${error.message} (build limits: ${maxTasks} tasks, ${maxJobs} jobs, ${maxFiles} files, ` +
+          `${maxChangeBytes} bytes)`);
         return this.interrupt(record, 'blocked', false);
       }
       if (transientPlatformError(error)) {
@@ -1245,7 +1258,8 @@ export class Controller {
         `Status: **${recovery.status}**. Automatic attempts: ${recovery.attempts}.\n\n` +
         `Source: \`${job.inputSha}\`. Trusted revision: \`${job.controlSha}\`. Plan: \`${job.planHash ?? 'not yet approved'}\`.\n\n` +
         `${recoveryGuidance(state, recovery, this.policy)}\n\n${report.summary}\n\nConstraint: ${recovery.blocker.constraint}\n\n` +
-        `Proposed remedies (not authorization):\n${recovery.blocker.remedies.map(remedy => `- ${remedy}`).join('\n')}`);
+        `Proposed remedies (not authorization):\n${recovery.blocker.remedies.map(remedy => `- ${remedy}`).join('\n')}` +
+        (state.kind === 'build' && recovery.blocker.category === 'spec_defect' ? `\n\n${specDefectIssue(state, recovery)}` : ''));
       return;
     }
     if (report.outcome === 'blocked') {
@@ -1590,7 +1604,7 @@ export class Controller {
       (state.spec?.mergeSha ? `Spec merged. Not yet built.\n\nMerge commit: \`${state.spec.mergeSha}\`.\n\n` : '') +
       (state.approval?.specBinding ? `Approved v${state.plan!.version}. Requirement allocation: \`${JSON.stringify(state.spec!.allocation)}\`.\n\n` : '') +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
-      `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
+      `Jobs: ${state.sequence}/${changeLimits(this.policy, state.kind).maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
       (state.retention && state.retention.version === state.plan?.version
         ? `Amendment v${state.retention.version} kept ${describeRetention(state.retention.kept, state.retention.dropped)}\n\n` : '') +
       `${this.spend(state)}\n\n` +

@@ -88,10 +88,14 @@ export type SpecState = z.infer<typeof specStateSchema>;
 const scopeIds = z.array(finalIdSchema).max(maxPlanRequirements);
 const buildReference = z.object({ id: requirementIdSchema.build, hash: hashSchema }).strict();
 const testGrants = z.array(text.max(240)).max(60).refine(sortedUnique);
+// Whole baseline test files that a build may edit or delete without a grant, frozen with the scope.
+export const maxAutomaticTests = 200;
+const automaticTests = z.array(text.max(240)).max(maxAutomaticTests).refine(sortedUnique);
 export const buildStateSchema = z.object({
   specSha: shaSchema, specHash: hashSchema, manifestHash: hashSchema.nullable(), constitutionHash: hashSchema,
   controlConstitutionHash: hashSchema.optional(), requirements: z.array(buildReference).max(maxPlanRequirements).optional(),
-  conflicts: testGrants.optional(), planChanges: features.optional(),
+  conflicts: testGrants.optional(), automatic: automaticTests.optional(), removable: automaticTests.optional(),
+  planChanges: features.optional(),
   scope: z.object({ added: scopeIds, modified: scopeIds, retired: scopeIds, rework: features }).strict()
     .refine(scope => Object.values(scope).every(sortedUnique), 'Build scope lists must be sorted and unique'),
   features: features.min(1).optional(), name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(),

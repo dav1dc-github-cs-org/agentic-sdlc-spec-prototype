@@ -346,6 +346,35 @@ export function recoveryGuidance(state: Lifecycle, recovery: Recovery, policy: P
   }
 }
 
+// A build never edits a spec and never opens an issue. This text is for a human to file as a spec change, so it states
+// the frozen snapshot and the exact defect. The untrusted blocker text stays inside one fence that it cannot close.
+export function specDefectIssue(state: Lifecycle, recovery: Recovery): string {
+  const { blocker, job } = recovery;
+  const build = state.build && 'scope' in state.build ? state.build : undefined;
+  const ids = state.tasks.find(task => task.id === job.taskId)?.requirementIds ?? [];
+  const list = (items: readonly string[]) => items.length ? items.join(', ') : 'none';
+  const body = [
+    `Title: Spec defect found by the build of issue #${state.issueNumber}`,
+    '',
+    'A build stopped because the frozen spec cannot be implemented as written. The controller changed no spec file and opened no issue.',
+    '',
+    `Build issue: #${state.issueNumber}. Release: ${build?.name ?? 'unnamed'}.`,
+    `Spec snapshot: ${build?.specSha ?? 'unknown'}. Spec hash: ${build?.specHash ?? 'unknown'}.`,
+    `Stage: ${job.stage}. Job: ${job.id}. Task: ${job.taskId ?? 'none'}. Requirements: ${list(ids)}.`,
+    `Paths: ${list(blocker.paths)}.`,
+    '',
+    `Defect: ${blocker.constraint}`,
+    ...blocker.diagnostics.slice(0, 5).map(item => `Diagnostic (${item.tool}${item.path ? ` ${item.path}` : ''}): ${item.message}`),
+    '',
+    'Proposed remedies:',
+    ...blocker.remedies.map(remedy => `- ${remedy}`),
+    '',
+    `After this spec change merges, a writer can use \`/sdlc revise <feedback>\` on issue #${state.issueNumber}.`,
+  ].join('\n').slice(0, 6000);
+  const fence = '`'.repeat(Math.max(3, ...[...body.matchAll(/`+/g)].map(match => match[0].length + 1)));
+  return `Suggested text for a new spec change issue. The controller did not create it:\n\n${fence}text\n${body}\n${fence}`;
+}
+
 export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy: Policy,
   baselineTests: readonly string[], at: string): Recovery {
   if (!report.blocker) throw new Error('Structured recovery requires a blocker');
