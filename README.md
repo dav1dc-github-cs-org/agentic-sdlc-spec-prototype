@@ -255,7 +255,9 @@ job to check each finding against the approved plan.
 Only `fix` findings go to `coding`. The controller makes the same PR a draft
 before any repair push. It runs all six gates again and publishes the advisory
 review and `SDLC / Complete` on the new head before marking the PR ready.
-It then replies to the collected Copilot threads and can resolve fixed ones.
+For a build PR, the repair commit also contains the regenerated build
+manifest, and a round starts only with `/sdlc address rN`. The controller
+then replies to the collected Copilot threads and can resolve fixed ones.
 If a push changes the head during either the ready change or thread
 resolution, the controller retries any failed rollback before discarding
 the round.

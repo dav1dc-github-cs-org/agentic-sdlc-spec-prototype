@@ -5,7 +5,7 @@ import { assertSourceConstitution, SourceConstitutionChanged, constitutionHash, 
 import { buildStateSchema, maxAutomaticTests, planPolicySchema, type BuildRequest, type FrozenBuild, type PlanPolicy, type Policy,
   type SpecPolicy, type Change } from './contracts.ts';
 import { buildHash, digest, hasFrozenInputs, matchesBuildPlan, planHash, type Plan } from './domain.ts';
-import type { Lifecycle } from './lifecycle.ts';
+import type { Job, Lifecycle } from './lifecycle.ts';
 import { buildManifestPath, buildManifestSchema, checkSpecSnapshot, constitutionPath, isSpecArtifact, parseSpec, requirementsSchema,
   scanAnnotations, specFeature, specHash, type BuildManifest, type RequirementsByFeature, type SpecFiles } from './spec.ts';
 
@@ -151,6 +151,14 @@ export async function freezeBuild(request: BuildRequest, baseline: BuildBaseline
 export function frozenBuild(state: Lifecycle) {
   if (state.kind !== 'build' || !hasFrozenInputs(state.build)) throw new BuildRefusal(staleBuild);
   return state.build;
+}
+
+// The first accepted coding result of an approved, nonempty build commits the controller-generated manifest, even when the
+// existing code already meets the scope. A later empty result or an empty feedback repair never writes.
+export function initialBuildWrite(state: Lifecycle, job: Pick<Job, 'stage'>): boolean {
+  if (state.kind !== 'build' || job.stage !== 'code' || state.buildOutput || state.prNumber !== undefined || state.prFeedback) return false;
+  const build = frozenBuild(state);
+  return build.requirements.length > 0 || build.scope.rework.length > 0;
 }
 
 export async function assertFrozen(state: Lifecycle, baseline: BuildBaseline): Promise<void> {

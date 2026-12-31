@@ -792,7 +792,7 @@ flowchart TD
   Code -->|Frozen input changed| Stale
   Code -->|Over a job, file or byte limit| Budget
   Code -->|Spec defect| Defect["Block and suggest text for a spec change issue"]
-  Code --> Commit["Commit the current manifest with edits, or alone for rework"]
+  Code --> Commit["Commit the current manifest with edits, or alone when the first task needs no edit"]
   Commit --> Gates["Scan, security, tests, coverage and traceability"]
   Gates -->|Pass| Docs["Update documentation"]
   Docs -->|New changes| Commit
@@ -933,14 +933,27 @@ Gaps use the existing `maxRepairs` bound. Traceability does not replace coverage
 
 **Publication.** Regenerate the manifest in `applyChanges` for each accepted
 change set, including repairs. Include its bytes in the replay digest and
-expected tree. A rework-only build can require a manifest-only commit even
-when the agent proposes no changes. Run the gates on that commit. Publish
+expected tree. The first accepted coding result of a nonempty approved build
+commits the manifest alone when the agent proposes no changes. This applies
+to rework, retirement-only and modified-only scopes. Later empty results do
+not write. Run the gates on that commit. Publish
 `agentic/build-<N>-v<K>` with the snapshot link, scope, trace summary, change
 records, evidence, and cost. Record `Built from spec <specSha>` only after
 verification. Close the task issues and reconcile pending effects. The
 worker compares a candidate's manifest with the hash recorded for that head.
 Baseline validation still compares against the frozen manifest, so the new
 manifest cannot hide unbuilt work or change baseline test authority.
+
+**Feedback on a build PR.** With `prFeedback` configured, the requester or a
+writer can post `/sdlc address rN` on an open build PR. A repair uses the
+original owned draft PR only. It must change files on the verified gated
+head. The controller regenerates the manifest in the same commit, records
+the pending push before it moves the branch, and repeats all six gates on
+the new head. Publication checks the freeze, the exclusive lock, D7 test
+authority and the draft at that head. It then adds a new review and a new
+`SDLC / Complete` check before the PR is ready again. It never opens a second
+PR. Triage sees the findings, a repair sees the accepted fixes, and the
+traceability job rechecks the round binding. Other contexts omit the round.
 
 **Debt and tags.** Scheduled reconciliation computes debt from the default
 branch with the same per-requirement and per-feature comparisons. After a

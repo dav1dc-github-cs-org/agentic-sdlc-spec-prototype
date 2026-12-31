@@ -751,13 +751,13 @@ sequenceDiagram
         HwControl->>HwState: Retain a separate patch proposal and wait for a writer hash command
         Note over HwControl,HwBranch: Maintenance pass does not publish feature changes or satisfy a gate
           end
-            opt Proposed text changes or build rework that needs only the manifest
+            opt Proposed text changes, or a first build coding result that needs only the manifest
               opt Spec change writer
         HwControl->>HwControl: Verify cumulative blocks, operations, IDs and hashes against approval
         HwControl->>HwControl: Validate generated requirements and issue record separately and include both in the commit and replay checks
               end
               opt Build
-        HwControl->>HwControl: Generate the static manifest from frozen records and candidate tests, then include it in change limits and replay checks
+        HwControl->>HwControl: Generate the static manifest from frozen records and candidate tests, also for a feedback repair, then include it in change limits and replay checks
               end
               opt Feedback repair on an existing PR
         HwControl->>HwState: Persist the job and exact proposed commit before the ref update
@@ -1821,7 +1821,9 @@ the reported merge commit in the source repository before it stores
 merge ends the lifecycle without credit.
 
 For a build, the controller writes the manifest in the same commit as the
-accepted edit. It can write only the manifest for a design rework. The
+accepted edit. The first accepted coding result of a nonempty build can
+write only the manifest when the existing code already meets the scope. A
+feedback repair on the original draft build PR regenerates it too. The
 manifest hash is bound to the candidate head in state. The manifest records
 the static test paths and per-ID and per-feature hashes. It carries forward
 unselected hashes and removes retired IDs in scope. It contains no gate

@@ -4,8 +4,8 @@ import { unzipSync } from 'fflate';
 import { buildHash, digest } from './domain.ts';
 import { assertSourceConstitution, baselineTestPaths, changeAuthority, changeLimits, isBuildManifest, isProtectedPath, isTestPath,
   maintenanceForbidden, mergeSnapshots, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
-import { approvedGrants, assertFrozen, budgetStop, buildDebt, buildManifest, BuildRefusal, checkedBuildSnapshot, frozenBuild, manifestHash, SpecBaselineDefect,
-  type BuildBaseline } from './build.ts';
+import { approvedGrants, assertFrozen, budgetStop, buildDebt, buildManifest, BuildRefusal, checkedBuildSnapshot, frozenBuild, initialBuildWrite, manifestHash,
+  SpecBaselineDefect, type BuildBaseline } from './build.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
 import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, shaSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
@@ -836,9 +836,13 @@ export class GitHub implements Platform {
     validateDependencyChanges(state, job, agentChanges);
     if (state.headSha !== job.inputSha) throw new Error('Source commit changed during publication');
     if (state.kind === 'build') {
-      if (derived.length || !this.ownsState(state) || !validBranch(state) || state.prNumber || state.job?.id !== job.id ||
+      // An open build PR accepts only a registered feedback repair that changes files on its verified gated head.
+      const repair = state.prNumber !== undefined;
+      if (derived.length || !this.ownsState(state) || !validBranch(state) || state.job?.id !== job.id ||
           !['code', 'test', 'document'].includes(job.stage) ||
-          !agentChanges.length && (job.stage !== 'code' || state.buildOutput || !frozenBuild(state).scope.rework.length)) {
+          repair && (state.prFeedback?.status !== 'repairing' || state.publishIntent || !agentChanges.length ||
+            state.buildOutput?.headSha !== state.headSha) ||
+          !agentChanges.length && !initialBuildWrite(state, job)) {
         throw new Error('Invalid build manifest write');
       }
       assertApproved(state);
@@ -991,9 +995,12 @@ export class GitHub implements Platform {
   }
 
   private async buildPublication(state: Lifecycle, expectedBase: string | undefined, issueUrl: string) {
+    // A new PR needs the saved publication intent. A feedback repair republishes the original draft, which
+    // assertPublishable has bound to the completed round on a new head.
+    const authority = state.prNumber !== undefined ? state.prFeedback?.status === 'repairing' && !state.publishIntent :
+      state.publishIntent?.branch === state.branch && state.publishIntent.headSha === state.headSha;
     if (!this.ownsState(state) || !validBranch(state) || !this.policy.spec || !expectedBase ||
-        state.buildOutput?.headSha !== state.headSha || state.publishIntent?.branch !== state.branch ||
-        state.publishIntent.headSha !== state.headSha) throw new Error('Missing build publication authority');
+        state.buildOutput?.headSha !== state.headSha || !authority) throw new Error('Missing build publication authority');
     await this.requireBuildLock(state);
     const build = frozenBuild(state);
     if (this.policy.spec.build.tag && build.name && !validBuildTagName(build.name)) {

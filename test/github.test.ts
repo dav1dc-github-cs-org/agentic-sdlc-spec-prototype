@@ -1847,6 +1847,162 @@ test('a maximum-scope build reuses an interrupted publication and credits only t
   assert.equal((await github.feedbackPull(state)).mergeSha, undefined);
 });
 
+test('the first empty coding result of a retirement-only or modified-only build commits only the manifest', async () => {
+  const cases = [['retirement', { ...readerRecord.active, ...readerRecord.retired }, 'REQ-012-002', 'retired'],
+    ['modified', { 'REQ-012-001': 'd'.repeat(64) }, 'REQ-012-001', 'modified']] as const;
+  for (const [name, built, id, kind] of cases) {
+    const baseline = fixtureBaseline({}, built);
+    const state = await approvedBuild(baseline, []);
+    assert.deepEqual(frozenBuild(state).scope, { added: [], modified: [], retired: [], rework: [], [kind]: [id] }, name);
+    state.tasks = [{ id: 'task', title: 'Task', description: 'Confirm the existing code', requirementIds: [id],
+      acceptance: ['The scope is met'], completed: false, dependsOn: [] }];
+    state.locks = { acquired: ['locks/build.json'], desired: ['locks/build.json'] };
+    const job = startJob(state, 'code', '2026-09-08T12:00:00Z');
+    const fixture = recoveryRepository(state, undefined, specPolicy);
+    fixture.github.buildBaseline = async () => baseline;
+    fixture.github.readLock = async () => ({ owner: { kind: 'build', issueNumber: state.issueNumber, intake: 'label' }, sha: baseSha });
+    const expected = buildManifest(state, baseline, baseline, []);
+    assert.equal(JSON.parse(expected).built[id], kind === 'retired' ? undefined : readerRecord.active[id], name);
+    const sha = await fixture.github.applyChanges(state, job, []);
+    assert.notEqual(sha, baseSha, name);
+    const commit = fixture.commits.get(sha)!;
+    assert.equal(commit.message, `SDLC ${job.id} ${digest([{ path: buildManifestPath, content: expected }])}`, name);
+    const written = fixture.trees.get(commit.tree.sha)!.find(file => file.path === buildManifestPath)!;
+    assert.equal(written.sha, createHash('sha1').update(`blob ${Buffer.byteLength(expected)}\0${expected}`).digest('hex'), name);
+    assert.equal(fixture.commitWrites(), 1, name);
+    // A later empty result and an empty feedback repair never write.
+    state.buildOutput = { headSha: baseSha, manifestHash: manifestHash(expected)! };
+    await assert.rejects(fixture.github.applyChanges(state, job, []), /Invalid build manifest write/, name);
+    state.buildOutput = undefined;
+    state.prNumber = 126;
+    await assert.rejects(fixture.github.applyChanges(state, job, []), /Invalid build manifest write/, name);
+    assert.equal(fixture.commitWrites(), 1, name);
+  }
+});
+
+test('a build PR feedback repair regenerates the manifest on the original draft and republishes it without a second PR', async () => {
+  const settings = policySchema.parse({ ...specPolicy, prFeedback: { autoRound: false, sources: ['copilot_review'], maxRounds: 2,
+    resolveFixedBotThreads: false } });
+  const baseline = fixtureBaseline({}, { 'REQ-012-001': 'd'.repeat(64) });
+  const state = await approvedBuild(baseline, []);
+  const id = 'REQ-012-001';
+  const code = 'apps/reader.js';
+  const tests = 'test/reader.test.ts';
+  state.tasks = [{ id: 'implement', title: 'Implement', description: 'Implement', requirementIds: [id], acceptance: ['Works'],
+    completed: false, dependsOn: [] }];
+  state.locks = { acquired: ['locks/build.json'], desired: ['locks/build.json'] };
+  const repo = { full_name: 'owner/repo' };
+  const pull = { number: 126, node_id: 'PR_126', user: { login: 'sdlc[bot]' }, draft: true, state: 'open',
+    body: `<!-- sdlc:build:${state.issueNumber}:${state.plan!.hash} -->\nApproved`,
+    base: { ref: 'main', repo }, head: { ref: state.branch, sha: '', repo } };
+  const fixture = recoveryRepository(state, pull as unknown as ReturnType<typeof featurePull>, settings);
+  const { github } = fixture;
+  const files = new Map<string, Map<string, string>>([[baseSha, baseline.files]]);
+  github.buildBaseline = async ({ sha }) => ({ ...baseline, sha, files: files.get(sha) ?? baseline.files });
+  github.readLock = async () => ({ owner: { kind: 'build', issueNumber: state.issueNumber, intake: 'label' }, sha: baseSha });
+  // The gated head of the open PR, with its controller-generated manifest.
+  const first = startJob(state, 'code', '2026-09-08T12:00:00Z');
+  const gated = await github.applyChanges(state, first, [{ path: code, content: 'first' }]);
+  const gatedManifest = buildManifest(state, baseline, baseline, [{ path: code, content: 'first' }]);
+  files.set(gated, new Map(baseline.files).set(buildManifestPath, gatedManifest));
+  state.job = undefined;
+  state.tasks[0]!.completed = true;
+  recordChange(state, gated);
+  state.buildOutput = { headSha: gated, manifestHash: manifestHash(gatedManifest)! };
+  state.phase = 'pr_open';
+  state.prNumber = 126;
+  pull.head.sha = gated;
+  beginFeedback(state, settings, 1, { actor: 'maintainer', commentId: 9, at: '2026-09-08T12:10:00Z' }, '2026-09-08T12:10:00Z');
+  const round = state.prFeedback!;
+  await collectFindings(round, (async function* () { yield { thread, path: code, text: 'Handle a blank note' }; })());
+  state.phase = 'triaging';
+  startJob(state, 'review', round.startedAt);
+  state.job = undefined;
+  acceptTriage(state, [{ id: 'F1', verdict: 'fix', rationale: 'Within scope', evidence: ['line 1'] }]);
+  const job = startJob(state, 'code', round.startedAt);
+  const changes = [{ path: code, content: 'fixed' }];
+  const record = async (sha: string) => { round.pendingPush = { jobId: job.id, sha }; };
+  for (const [change, refusal] of [
+    [() => { round.status = 'replying'; }, () => { round.status = 'repairing'; }],
+    [() => { state.publishIntent = { branch: state.branch, headSha: gated }; }, () => { delete state.publishIntent; }],
+    [() => { state.buildOutput = undefined; }, () => { state.buildOutput = { headSha: gated, manifestHash: manifestHash(gatedManifest)! }; }],
+  ] as const) {
+    change();
+    await assert.rejects(github.applyChanges(state, job, changes, record), /Invalid build manifest write/);
+    refusal();
+  }
+  await assert.rejects(github.applyChanges(state, job, [], record), /Invalid build manifest write/);
+  const writes = fixture.commitWrites();
+  const repaired = await github.applyChanges(state, job, changes, record);
+  assert.equal(fixture.commitWrites(), writes + 1);
+  assert.equal(round.pendingPush?.sha, repaired);
+  assert.equal(fixture.refs.get(`heads/${state.branch}`), repaired);
+  const repairedManifest = buildManifest(state, baseline, { ...baseline, files: files.get(gated)! }, changes);
+  const blob = (text: string) => createHash('sha1').update(`blob ${Buffer.byteLength(text)}\0${text}`).digest('hex');
+  const tree = fixture.trees.get(fixture.commits.get(repaired)!.tree.sha)!;
+  assert.equal(tree.find(file => file.path === buildManifestPath)!.sha, blob(repairedManifest));
+  assert.equal(tree.find(file => file.path === code)!.sha, blob('fixed'));
+  // An interrupted push replays the registered commit without another write.
+  assert.equal(await github.applyChanges(state, job, changes, record), repaired);
+  assert.equal(fixture.commitWrites(), writes + 1);
+
+  // The repaired head passes all six gates, and publication reuses the original draft PR.
+  round.pendingPush = undefined;
+  round.repairJobId = job.id;
+  state.job = undefined;
+  recordChange(state, repaired);
+  state.buildOutput = { headSha: repaired, manifestHash: manifestHash(repairedManifest)! };
+  state.phase = 'publishing';
+  state.evidence = (['scan', 'security', 'test', 'validate', 'document', 'review'] as const).map((stage, i) => ({
+    stage, kind: 'build', specHash: frozenBuild(state).specHash, sha: repaired, jobId: `7-${i + 20}`, runId: i + 20, summary: 'Passed',
+    ...(stage === 'validate' ? { traceability: { buildHash: buildHash(frozenBuild(state)), planHash: state.plan!.hash,
+      tests: { [id]: [{ path: tests, name: [id] }] } } } : {}),
+    ...(stage === 'review' ? { trace: { [id]: { code: [code], tests: [tests] } } } : {}),
+  }));
+  const source = new Map([...baseline.source, ...[code, tests, buildManifestPath].map(name =>
+    [name, { type: 'blob', mode: '100644', size: 10, sha: baseSha }] as const)]);
+  const candidate = { ...baseline, sha: repaired, source, files: new Map(baseline.files).set(buildManifestPath, repairedManifest) };
+  const created: string[] = [];
+  const reviews: Record<string, unknown>[] = [];
+  const checks: Record<string, unknown>[] = [];
+  const published = { ...pull, head: { ...pull.head, sha: repaired } };
+  const publisher = new GitHub(repo.full_name, settings, 'sdlc[bot]', api((method, path, body) => {
+    if (path.endsWith(`/git/ref/heads/${state.branch}`)) return { object: { sha: repaired } };
+    if (path.endsWith('/git/ref/heads/main')) return { object: { sha: baseSha } };
+    if (path.endsWith('/pulls')) {
+      if (method !== 'GET') created.push(String(body.head));
+      return [published];
+    }
+    if (path.endsWith('/reviews')) {
+      if (method === 'GET') return reviews;
+      reviews.push({ ...body, user: { login: 'sdlc[bot]' } });
+      return reviews.at(-1);
+    }
+    if (path.endsWith('/check-runs')) {
+      if (method === 'GET') return { total_count: checks.length, check_runs: checks };
+      checks.push({ ...body, app: { slug: 'sdlc' } });
+      return checks.at(-1);
+    }
+    throw new Error(`Unexpected request: ${method} ${path}`);
+  }));
+  publisher.readLock = github.readLock;
+  publisher.buildBaseline = async ({ sha }) => sha === repaired ? candidate : { ...baseline, sha };
+  publisher.load = async () => undefined;
+  state.publishIntent = { branch: state.branch, headSha: repaired };
+  await assert.rejects(publisher.publish(state, baseSha), /Missing build publication authority/);
+  delete state.publishIntent;
+  published.draft = false;
+  await assert.rejects(publisher.publish(state, baseSha), /original draft PR at the gated head/);
+  published.draft = true;
+  assert.equal(await publisher.publish(state, baseSha), 126);
+  assert.equal(await publisher.publish(state, baseSha), 126);
+  assert.deepEqual(created, []);
+  assert.deepEqual([reviews.length, checks.length], [1, 1]);
+  assert.equal(reviews[0]!.commit_id, repaired);
+  assert.deepEqual([checks[0]!.name, checks[0]!.head_sha, checks[0]!.conclusion], ['SDLC / Complete', repaired, 'success']);
+  assert.match(String((checks[0]!.output as { summary: string }).summary), /REQ-012-001 \| Modify/);
+});
+
 test('new PRs distinguish partial cost totals from the full lifecycle cost', async () => {
   const state = publishable();
   state.spend = { runs: 2, runnerMs: 120_000, credits: 12.5, nearLimit: 0, preempted: 0, historyComplete: false };

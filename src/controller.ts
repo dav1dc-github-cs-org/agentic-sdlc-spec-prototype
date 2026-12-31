@@ -1,6 +1,6 @@
 import { approvePlan, buildHash, digest, makePlan, parseCommand, type Phase } from './domain.ts';
-import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild, manifestHash,
-  SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
+import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild, initialBuildWrite,
+  manifestHash, SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
@@ -1335,8 +1335,7 @@ export class Controller {
     if (job.stage === 'integrate') {
       const sha = await this.platform.applyIntegration(state, job, report.integrationHash!);
       recordChange(state, sha);
-    } else if (report.changes.length || state.kind === 'build' && job.stage === 'code' &&
-        !state.buildOutput && frozenBuild(state).scope.rework.length > 0) {
+    } else if (report.changes.length || initialBuildWrite(state, job)) {
       const round = state.prFeedback;
       try {
         const patches = validateDependencyChanges(state, job, report.changes);

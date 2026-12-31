@@ -660,6 +660,8 @@ This works even with feedback disabled. The controller checks ownership and
 the head, closes the old PR, and posts a supersession notice. Do not reopen
 that PR. Review and approve the next plan version before work continues.
 Delivery and build PRs accept only the feedback command in `pr_open`.
+A build repair changes the original draft PR, regenerates the build
+manifest and repeats all gates and the completion check on the new head.
 
 ### What to Expect
 

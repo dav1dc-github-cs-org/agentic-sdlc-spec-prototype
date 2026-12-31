@@ -239,6 +239,8 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     decisions: job.purpose && job.purpose !== 'pr_feedback' ? [] : activeDecisions(record.state),
     ...(job.purpose === 'pr_feedback' ? { findings: prFeedback!.findings } : {}),
     ...(prFeedback?.status === 'repairing' && ['code', 'review'].includes(job.stage) ? { repairs: feedbackFixes(prFeedback) } : {}),
+    // No agent reads the build validation context. Its traceability job rechecks the repair binding with the round.
+    ...(prFeedback && state.kind === 'build' && job.stage === 'validate' ? { prFeedback } : {}),
   }, null, 2));
   mkdirSync(join(workspace, '.sdlc-output'), { recursive: true });
   if (input.stage === 'security' || input.stage === 'code') {
@@ -470,8 +472,11 @@ function checks(): void {
 }
 
 function checkTraceability() {
-  const { state, policy } = z.object({ state: lifecycleSchema, policy: policySchema })
-    .parse(JSON.parse(readFileSync('.sdlc-context.json', 'utf8')));
+  const context = z.object({ state: z.record(z.string(), z.unknown()), policy: z.unknown(), prFeedback: z.unknown().optional() })
+    .loose().parse(JSON.parse(readFileSync('.sdlc-context.json', 'utf8')));
+  if ('prFeedback' in context.state) throw new Error('Unexpected PR feedback in the ordinary state');
+  const state = lifecycleSchema.parse({ ...context.state, ...(context.prFeedback === undefined ? {} : { prFeedback: context.prFeedback }) });
+  const policy = policySchema.parse(context.policy);
   prepareContext(state, { issue: Number(process.env.SDLC_ISSUE), job: process.env.SDLC_JOB ?? '',
     sourceSha: process.env.SDLC_SOURCE_SHA ?? '', controlSha: process.env.SDLC_CONTROL_SHA ?? '', stage: 'validate', kind: 'build' });
   if (!policy.spec || !state.job?.planHash) throw new Error('Missing build validation policy or plan');
