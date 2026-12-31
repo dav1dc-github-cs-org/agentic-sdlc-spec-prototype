@@ -16,6 +16,15 @@ const controlSha = 'c'.repeat(40);
 const receiptRef = 'd'.repeat(40);
 const template = readFileSync(intakeTemplate, 'utf8');
 const now = new Date('2026-09-10T12:00:00Z');
+const writer = { login: 'maintainer', type: 'User' };
+const commentEvent = {
+  action: 'created', repository: { full_name: 'owner/control' }, sender: writer, issue: issueSnapshot(),
+  comment: { id: 21, user: writer, body: '/sdlc build release-1', created_at: now.toISOString(), updated_at: now.toISOString() },
+};
+
+function issueSnapshot() {
+  return { number: 7, state: 'open', title: 'Build', body: 'Original scope', user: { login: 'requester' }, labels: [] };
+}
 
 const entry = (id: number, repository: string, enabled = true): Target =>
   ({ id, repository, enabled, activatedAt: '2026-09-01T00:00:00Z', intake: { workflow: intakeWorkflow, receiptRef } });
@@ -57,6 +66,7 @@ interface Fixture {
   liveLabel?: string;
   targetPermission?: string;
   buildDebt?: boolean;
+  commentIntake?: boolean;
 }
 
 function fixture(options: Fixture = {}) {
@@ -100,6 +110,20 @@ function fixture(options: Fixture = {}) {
     if (path === `/repos/owner/control/compare/${receiptRef}...${controlSha}`) return { status: 'ahead' };
     if (path === '/repos/owner/control/contents/issues') return listing(options.selfActive ?? []);
     if (path === '/repos/owner/control/issues') return [];
+    if (options.commentIntake) {
+      if (path === '/repos/owner/control/issues/7') return issueSnapshot();
+      if (path === '/repos/owner/control/issues/7/comments') {
+        if (method === 'POST') comments.push(String(body.body));
+        return [commentEvent.comment];
+      }
+      if (path === '/repos/owner/control/contents/locks/build.json') {
+        if (method === 'GET') return status(404);
+        assert.equal(method, 'PUT');
+        assert.deepEqual(JSON.parse(Buffer.from(String(body.content), 'base64').toString('utf8')),
+          { owner: { kind: 'build', issueNumber: 7, intake: 'comment' } });
+        return { content: { sha: 'lock-version' } };
+      }
+    }
     const active = /^\/repos\/owner\/control\/contents\/targets\/(\d+)\/issues$/.exec(path);
     if (active) return listing(options.targetActive?.[Number(active[1])] ?? []);
     if (path === '/repos/owner/control/contents/targets/42/locks/build.json') {
@@ -179,6 +203,28 @@ function fixture(options: Fixture = {}) {
   });
   return { run, requests, logs, errors, minted, states, comments, debtComments };
 }
+
+test('reconciliation takes only control-repository build comments as intake', async () => {
+  const spec = policySchema.parse({ ...policy, spec: {} });
+  const context = fixture({ commentIntake: true });
+  const foreign = { ...commentEvent, repository: { full_name: 'octo/app' } };
+  assert.equal(await context.run({ event: foreign, policy: spec }), true);
+  assert.deepEqual(context.minted, []);
+  assert.equal(context.states.length, 0);
+  assert.deepEqual(context.comments, []);
+  assert.ok(!context.requests.some(request => request.includes('/issues/7')));
+  assert.equal(await context.run({ event: commentEvent, policy: spec }), true);
+  assert.deepEqual(context.errors, []);
+  assert.deepEqual(context.minted, []);
+  const first = context.states[0]!;
+  assert.equal(first.intake, 'comment');
+  assert.equal(first.request, 'Build\n\nOriginal scope');
+  assert.equal(first.requester, 'maintainer');
+  assert.deepEqual(first.processedEvents, ['comment:21']);
+  const writes = context.requests.filter(request => request.includes(' PUT '));
+  assert.ok(writes[0]?.endsWith('/issues/7.json'));
+  assert.ok(writes[1]?.endsWith('/locks/build.json'));
+});
 
 const receiptRun = (id: number, overrides: Record<string, unknown> = {}) => ({
   id, event: 'issues', path: intakeWorkflow, status: 'completed', conclusion: 'success', run_attempt: 1,

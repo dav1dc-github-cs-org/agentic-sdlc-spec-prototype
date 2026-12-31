@@ -72,7 +72,7 @@ flowchart TD
         ArchPR["Feature PR, reviews, threads, and commit checks"]
         ArchMaintenance["Explicitly authorized draft maintenance PR"]
     end
-    ArchIssue --> ArchEvents
+    ArchIssue -->|"Issue events and new comments, including local build intake"| ArchEvents
     ArchEvents -->|"Reconcile current state"| ArchController
     ArchApp -.->|"Repository-scoped write authority"| ArchController
     ArchTargetIssue -->|"Pinned caller on labeled"| ArchReceipt
@@ -402,11 +402,18 @@ sequenceDiagram
   participant ApWorker as "Research worker"
   participant ApChecks as "Read-only preflight and integration jobs"
 
-  ApHuman->>ApIssue: Describe the feature and have a writer apply the label
-  ApIssue-)ApControl: Issue event
-  ApControl->>ApControl: Verify label-event sender, map the labels to one kind, and bind its issue snapshot
+  alt Label intake
+    ApHuman->>ApIssue: Describe the request and have a writer apply the label
+    ApIssue-)ApControl: Label event or authenticated target receipt
+    ApControl->>ApControl: Verify writer, map the labels to one kind, and bind the issue snapshot
+  else Comment intake in the spec-enabled control repository
+    ApHuman->>ApIssue: Writer posts new /sdlc build comment on an open issue
+    ApIssue-)ApControl: Comment created event
+    ApControl->>ApControl: Verify current writer and unedited comment, require no lifecycle, and bind the issue snapshot
+  end
     opt Build only
-  ApControl->>ApState: Acquire the build lock and persist the validated freeze, scope and baseline test lists or block
+  ApControl->>ApState: Persist the intake intent before acquiring the build lock
+  ApControl->>ApState: Persist the validated freeze, scope and baseline test lists or block
     end
   Note over ApControl,ApChecks: A spec change always checks the baseline. Delivery and build run code preflight when policy.preflight is on
     opt Baseline preflight applies
@@ -1631,7 +1638,7 @@ flowchart LR
     ComponentMain -->|"Resolve and validate runtime policy"| ComponentContracts
     ComponentMain -->|"Load the target registry"| ComponentTargets
     ComponentMain -->|"Mint per-target tokens"| ComponentInstallation
-    ComponentReconcile -->|"Select issues and targets, then reconcile"| ComponentController
+    ComponentReconcile -->|"Route control issue events and build comments, or reconcile targets"| ComponentController
     ComponentReconcile -->|"Construct a control or target-bound adapter and verify the target"| ComponentGitHub
     ComponentReconcile -->|"Authenticate new target receipts"| ComponentReceipts
     ComponentReconcile -->|"Report scheduled build debt"| ComponentGitHub

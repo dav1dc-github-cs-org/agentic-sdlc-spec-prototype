@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parseCommand, type Command } from './domain.ts';
 import { intakeDecision, labelPresence } from './intake.ts';
 import { validBranch, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 import { isCheck, lifecycleKinds, stages, usagePersona } from './profiles.ts';
@@ -494,6 +495,45 @@ export interface Intake {
 }
 
 const eventLabelsSchema = z.array(z.object({ name: z.string() }).passthrough());
+
+const buildCommentEventSchema = z.object({
+  action: z.literal('created'),
+  repository: z.object({ full_name: repositorySchema }),
+  sender: z.object({ login: text.max(100), type: z.literal('User') }),
+  issue: z.object({
+    number: numberSchema, state: z.enum(['open', 'closed']), title: text.max(256), body: z.string().max(65536).nullable(),
+    pull_request: z.never().optional(),
+  }),
+  comment: z.object({
+    id: numberSchema, body: z.string().max(65536),
+    created_at: z.iso.datetime(), updated_at: z.iso.datetime(),
+    user: z.object({ login: text.max(100), type: z.literal('User') }),
+  }),
+});
+
+export interface BuildCommentIntake {
+  issueNumber: number;
+  open: boolean;
+  title: string;
+  body: string;
+  actor: string;
+  commentId: number;
+  commentBody: string;
+  createdAt: string;
+  command: Extract<Command, { kind: 'build' | 'invalid' }>;
+}
+
+export function parseBuildCommentEvent(input: unknown, repository: string): BuildCommentIntake | undefined {
+  const parsed = buildCommentEventSchema.safeParse(input);
+  if (!parsed.success) return undefined;
+  const { sender, issue, comment } = parsed.data;
+  if (parsed.data.repository.full_name.toLowerCase() !== repository.toLowerCase() ||
+      sender.login.toLowerCase() !== comment.user.login.toLowerCase() || comment.created_at !== comment.updated_at) return undefined;
+  const command = parseCommand(comment.body);
+  if (command?.kind !== 'build' && !(command?.kind === 'invalid' && command.operation === 'build')) return undefined;
+  return { issueNumber: issue.number, open: issue.state === 'open', title: issue.title, body: issue.body ?? '',
+    actor: comment.user.login, commentId: comment.id, commentBody: comment.body, createdAt: comment.created_at, command };
+}
 
 // A policy and a spec-mode flag select intake through the shared label-to-kind mapping: the event label must be an
 // intake label, and the labels of the whole issue decide whether it starts, ignores, or refuses. A bare label name

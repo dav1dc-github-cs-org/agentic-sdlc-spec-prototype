@@ -13,7 +13,7 @@ import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
 import { acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertJobAuthorization, branchFor, createLifecycle,
   currentBaselineCoverage, resolvedRequirements, startJob, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import type { LockOwner } from '../src/locks.ts';
-import { approvePlan, buildHash, makePlan, planHash } from '../src/domain.ts';
+import { approvePlan, buildHash, makePlan, parseCommand, planHash } from '../src/domain.ts';
 import { fileDigest } from '../src/dependencies.ts';
 import { buildManifestPath, checkSpecSnapshot, computeDelta, constitutionPath, parseSpec, requirementBlocks,
   requirementHash, requirementsSchema, specHash, type BuildManifest } from '../src/spec.ts';
@@ -4153,6 +4153,126 @@ function buildEvent(platform: FakePlatform): Intake {
   return { ...intake(platform), label: specPolicy.spec!.build.label };
 }
 
+function buildCommentEvent(platform: FakePlatform, body = '/sdlc build Release-1', actor = 'maintainer') {
+  platform.reply(body, actor);
+  const comment = platform.messages.at(-1)!;
+  const command = parseCommand(body);
+  assert.ok(command?.kind === 'build' || command?.kind === 'invalid');
+  return { issueNumber: 123, open: platform.input.open, title: platform.input.title, body: platform.input.body,
+    actor, commentId: comment.id, commentBody: body, createdAt: comment.createdAt, command };
+}
+
+test('comment intake persists the initiating writer, progresses without a label and never restarts', async () => {
+  const platform = new FakePlatform();
+  platform.input.labeled = false;
+  const controller = new Controller(platform, specPolicy);
+  const event = buildCommentEvent(platform);
+  await controller.tick(123);
+  assert.equal(platform.stored, undefined);
+  await controller.tick(123, undefined, event);
+  await controller.tick(123, undefined, event);
+  assert.equal(platform.stored!.state.requester, 'maintainer');
+  assert.equal(platform.stored!.state.build?.name, 'Release-1');
+  assert.equal(platform.stored!.state.intake, 'comment');
+  assert.deepEqual(platform.stored!.state.processedEvents, [`comment:${event.commentId}`]);
+  assert.deepEqual(platform.locks.get('locks/build.json')?.owner, { kind: 'build', issueNumber: 123, intake: 'comment' });
+  assert.deepEqual(platform.dispatched.map(job => job.stage), ['research']);
+  platform.finish({ plan: 'Implement the approved spec.' });
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  assert.doesNotMatch(platform.outputs.get('status')!, /\/sdlc build/);
+  platform.input.open = false;
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.quiescent, true);
+  assert.equal(platform.locks.size, 0);
+  platform.input.open = true;
+  const again = buildCommentEvent(platform, '/sdlc build Another');
+  await controller.tick(123, undefined, again);
+  assert.equal(platform.outputs.get(`comment:${again.commentId}`), 'Command rejected: Command not valid in this phase.');
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.stored!.state.build?.name, 'Release-1');
+  assert.equal(platform.dispatched.length, 1);
+});
+
+test('comment intake ignores non-writers, edited or deleted comments, closed issues and disabled spec mode', async () => {
+  for (const reason of ['permission', 'edited', 'deleted', 'closed event', 'closed now', 'disabled']) {
+    const platform = new FakePlatform();
+    platform.input.open = reason !== 'closed event';
+    const event = buildCommentEvent(platform, '/sdlc build', reason === 'permission' ? 'requester' : 'maintainer');
+    platform.input.open = reason !== 'closed now';
+    if (reason === 'edited') platform.messages[0]!.human = false;
+    if (reason === 'deleted') platform.messages.pop();
+    await new Controller(platform, reason === 'disabled' ? policy : specPolicy).tick(123, undefined, event);
+    assert.equal(platform.stored, undefined, reason);
+    assert.equal(platform.outputs.size, 0, reason);
+    assert.equal(platform.locks.size, 0, reason);
+  }
+  const platform = new FakePlatform();
+  const invalid = buildCommentEvent(platform, '/sdlc build bad name');
+  await new Controller(platform, specPolicy).tick(123, undefined, invalid);
+  assert.equal(platform.stored, undefined);
+  assert.match(platform.outputs.get('comment:1')!, /accepts one optional name/);
+  assert.doesNotMatch(platform.outputs.get('comment:1')!, /bad name/);
+});
+
+test('an interrupted comment build keeps its original snapshot and the lock owner on replay', async () => {
+  const platform = new FakePlatform();
+  platform.input.labeled = false;
+  const event = buildCommentEvent(platform);
+  const create = platform.createLock.bind(platform);
+  platform.createLock = async (path, owner) => {
+    assert.equal(platform.stored!.state.intake, 'comment');
+    assert.deepEqual(platform.stored!.state.processedEvents, ['comment:1']);
+    await create(path, owner);
+    throw new Error('Lost lock response');
+  };
+  await assert.rejects(new Controller(platform, specPolicy).tick(123, undefined, event), /Lost lock response/);
+  platform.createLock = create;
+  platform.input.body = 'Changed after intake';
+  const controller = new Controller(platform, specPolicy);
+  await controller.tick(123, undefined, event);
+  assert.equal(platform.stored!.state.request, `${event.title}\n\n${event.body}`.trim());
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  assert.match(platform.outputs.get('status')!, /Issue text changed/);
+  assert.equal(platform.dispatched.length, 0);
+  assert.deepEqual(platform.stored!.state.locks?.acquired, ['locks/build.json']);
+});
+
+test('a concurrent label or comment build cannot erase or replace a stored comment intent', async () => {
+  const platform = new FakePlatform();
+  const event = buildCommentEvent(platform);
+  const create = platform.createLock.bind(platform);
+  platform.createLock = async (path, owner) => {
+    await create(path, { ...owner, issueNumber: 999, intake: 'label' });
+    throw Object.assign(new Error('Exists'), { status: 422 });
+  };
+  const controller = new Controller(platform, specPolicy);
+  await controller.tick(123, undefined, event);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.stored!.state.intake, 'comment');
+  assert.deepEqual(platform.stored!.state.processedEvents, ['comment:1']);
+  assert.deepEqual(platform.stored!.state.locks?.desired, []);
+  await controller.tick(123, undefined, event);
+  await controller.tick(123, buildEvent(platform));
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.locks.get('locks/build.json')?.owner.issueNumber, 999);
+  assert.equal(platform.dispatched.length, 0);
+});
+
+test('closing an interrupted comment build does not reacquire its provisional lock', async () => {
+  const platform = new FakePlatform();
+  const event = buildCommentEvent(platform, '/sdlc build');
+  platform.createLock = async () => { throw new Error('Interrupted before lock create'); };
+  const controller = new Controller(platform, specPolicy);
+  await assert.rejects(controller.tick(123, undefined, event), /Interrupted before lock create/);
+  platform.input.open = false;
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.deepEqual(platform.stored!.state.locks?.desired, []);
+  assert.equal(platform.dispatched.length, 0);
+});
+
 const buildPermissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
 const readerRecord = requirementsSchema.parse(JSON.parse(readNote('requirements.json')));
 const manifest: BuildManifest = { built: readerRecord.active,
@@ -5358,14 +5478,18 @@ function buildTask(id: string, requirementIds: string[], dependsOn: string[] = [
 const modifyAndRemove = [buildTask('modify', ['REQ-012-001']), buildTask('remove', ['REQ-012-002'], ['modify'])];
 
 // A build that a writer approved. Its decomposition job runs next.
-async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, controllerPolicy: Policy = specPolicy, sha = baseSha) {
+async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, controllerPolicy: Policy = specPolicy, sha = baseSha,
+  intake: 'label' | 'comment' = 'label') {
   const platform = new FakePlatform();
   platform.baselineSha = sha;
   const controller = new Controller(platform, controllerPolicy);
   const input = await buildInput(platform, sha);
   setup?.(input);
   platform.immutableTests = [...input.tests.keys()].sort();
-  await controller.tick(123, buildEvent(platform));
+  if (intake === 'comment') {
+    platform.input.labeled = false;
+    await controller.tick(123, undefined, buildCommentEvent(platform, '/sdlc build release-1'));
+  } else await controller.tick(123, buildEvent(platform));
   platform.finish({ plan: 'Implement the frozen build.', ...plan });
   await controller.tick(123);
   platform.reply('/sdlc approve v1', 'maintainer');
@@ -5374,8 +5498,8 @@ async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, con
 }
 
 async function buildCoding(setup?: BuildSetup, plan?: Partial<Report>, controllerPolicy?: Policy,
-  tasks = [buildTask('implement', ['REQ-012-001'])], sha?: string) {
-  const context = await approvedBuild(setup, plan, controllerPolicy, sha);
+  tasks = [buildTask('implement', ['REQ-012-001'])], sha?: string, intake?: 'label' | 'comment') {
+  const context = await approvedBuild(setup, plan, controllerPolicy, sha, intake);
   context.platform.finish({ tasks });
   await context.controller.tick(123);
   assert.equal(context.platform.stored!.state.job!.stage, 'code');
@@ -5488,7 +5612,7 @@ test('manifest-only rework passes current-head gates and reconciles verified rel
     const setup: BuildSetup = baseline => baseline.files.set(buildManifestPath, JSON.stringify({
       ...manifest, features: { '012': { ...manifest.features['012'], bodyHash: 'e'.repeat(64) } },
     }));
-    const { platform, controller } = await buildCoding(setup, undefined, policy);
+    const { platform, controller } = await buildCoding(setup, undefined, policy, undefined, undefined, mode === 'tag' ? 'comment' : 'label');
     platform.finish({});
     await controller.tick(123);
     const state = platform.stored!.state;
@@ -5508,10 +5632,11 @@ test('manifest-only rework passes current-head gates and reconciles verified rel
       await controller.tick(123);
     }
     assert.equal(platform.stored!.state.phase, 'pr_open');
+    assert.equal(platform.locks.get('locks/build.json')?.owner.intake, mode === 'tag' ? 'comment' : 'label');
     let tagCalls = 0;
     platform.releaseBuildTag = async (name, sha) => {
       assert.deepEqual(platform.stored!.state.buildRelease, { tag: name, mergeSha: sha, tasksClosed: true });
-      assert.equal(name, 'issue-123-v1');
+      assert.equal(name, 'release-1');
       if (++tagCalls === 1) throw new Error('Tag acknowledgement lost');
       return tagCalls === 2 ? 'conflict' : 'complete';
     };

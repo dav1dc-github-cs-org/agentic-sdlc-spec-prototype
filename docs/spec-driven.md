@@ -559,7 +559,9 @@ when `policy.spec` exists. A registered target is in spec mode when
 `policy.spec` exists and its registry entry has `spec: true`. A missing flag
 means `false`. Without `policy.spec`, the policy defines no build label, so a
 label of that name is an ordinary label and the intake label starts `delivery`.
-The `build` row starts the [freeze and approval process](#build).
+The `build` row starts the [freeze and approval process](#build). A writer can
+also post `/sdlc build [name]` on a new open issue in the spec-enabled control
+repository. This route needs no label. It uses the same lock and freeze.
 
 Register the kind at intake. A later policy change or a worker input cannot
 change it. Delivery keeps its original record format without `kind` or

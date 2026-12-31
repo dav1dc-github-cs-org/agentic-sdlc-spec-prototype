@@ -51,7 +51,8 @@ const commandUsage = new Map<string, string>([
 ]);
 const unknownCommand = 'Unknown `/sdlc` command. Use `/sdlc approve v<N>`, `/sdlc revise <feedback>`, `/sdlc amend <feedback>`, ' +
   '`/sdlc approve-amendment v<N>`, `/sdlc reject-amendment v<N>`, `/sdlc pause`, `/sdlc resume`, `/sdlc cancel`, ' +
-  '`/sdlc retry`, `/sdlc address r<N>`, or `/sdlc propose-maintenance <recovery-id> <patch-hash>`.';
+  '`/sdlc retry`, `/sdlc address r<N>`, `/sdlc propose-maintenance <recovery-id> <patch-hash>`, or ' +
+  '`/sdlc build [name]` on a new issue in the spec-enabled control repository.';
 
 export function digest(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex');

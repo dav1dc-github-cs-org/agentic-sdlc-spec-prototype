@@ -69,6 +69,7 @@ test('build takes at most one bounded name and never parses as a control', () =>
   for (const name of ['a b', 'x'.repeat(41), 'a/b', 'a\n/sdlc resume', 'a!']) {
     assert.equal(parseCommand(`/sdlc build ${name}`)?.kind, 'invalid');
   }
+  assert.equal(parseCommand('To start a build, post /sdlc build here.'), undefined);
 });
 
 test('a comment that starts with /sdlc but matches no command form returns a fixed usage reason', () => {

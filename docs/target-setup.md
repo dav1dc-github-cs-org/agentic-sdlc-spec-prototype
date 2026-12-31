@@ -403,7 +403,9 @@ require `/sdlc address rN` on the target's parent issue, not the PR.
 ## Upgrading the Intake Caller
 
 The current caller sends receipts for `agentic-SDLC` and the configured
-build label (default `agentic-SDLC-build`). An exact single-label caller
+build label (default `agentic-SDLC-build`). `/sdlc build [name]` is available
+only in the spec-enabled control repository. It does not start a build in a
+registered target; targets need authenticated comment receipts first. An exact single-label caller
 still works for the original label. Both scripts report **upgrade available**.
 To add the second label filter without changing the receipt pin:
 

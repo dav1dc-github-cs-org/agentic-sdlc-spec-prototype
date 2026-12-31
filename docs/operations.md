@@ -560,7 +560,7 @@ request another environment's. The controller, agent, check, source, and receipt
 workflows must already exist on the default branch, and the codeowners and
 label checks must return `0` and a non-null index respectively.
 
-First intake requires an `issues:labeled` event sent by a human with current
+Label intake requires an `issues:labeled` event sent by a human with current
 write access. Schedules and manual dispatches reconcile durable state but do not
 create a lifecycle from a pre-existing label. If an issue was labeled while the
 controller was disabled, remove the label and have a writer reapply it.
@@ -579,6 +579,21 @@ wanted label again. In spec mode, the build label alone registers a
 [issue form](../.github/ISSUE_TEMPLATE/agentic-build.yml) uses the default
 label `agentic-SDLC-build`. If the configured name differs, a writer must
 apply the configured label instead.
+
+In the spec-enabled control repository, a writer can instead post
+`/sdlc build [name]` in a new, unedited comment on an open issue with no
+lifecycle. Leave the build label off. The command sets the optional release
+name and requests the default build scope. The controller records the writer,
+comment, and event's issue title and body before it acquires the build lock.
+Closing the issue cancels the build; the absence of a build label does not.
+If another build takes the lock after this request is recorded, the
+controller cancels the recorded request. Use a new issue when the lock is free.
+
+If GitHub loses the comment event before the controller records the request,
+post `/sdlc build` again in a new comment. Reconciliation does not scan for
+missed build commands. It finds labeled issues and polls authenticated target
+label receipts. For a missed local label event, have a writer reapply the label.
+The registered-target build pilot uses the recoverable label receipt route.
 
 ## 5. Run a Bounded Pilot
 
@@ -1420,7 +1435,7 @@ For a build, only a current repository writer can act, including the
 writer in `build.requestedBy`. The issue author has no special access.
 The controller ignores `/sdlc build` from non-writers. On an existing
 record it rejects a writer's `/sdlc build [name]`, even when paused.
-Build intake by label records the writer, not the issue author, as requester.
+Both build intake routes record the writer, not the issue author, as requester.
 The build lock stays with the issue during revision and recovery. Before
 any job the controller checks the full spec set, both constitutions, the
 manifest and its ancestry, and baseline test annotations. The code scan
