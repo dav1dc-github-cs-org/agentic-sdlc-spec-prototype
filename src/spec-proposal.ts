@@ -1,4 +1,5 @@
-import { specProposalSchema, withinSpecBudget, type Change, type Report, type SpecPolicy, type SpecProposal, type SpecState } from './contracts.ts';
+import { maxFindingChars, specProposalSchema, withinSpecBudget, type Change, type Report, type SpecPolicy, type SpecProposal,
+  type SpecState } from './contracts.ts';
 import { makePlan, resolveRequirement } from './domain.ts';
 import { computeDelta, deriveRequirements, parseSpec, requirementBlocks, requirementHash, specFeature, validateSpecSet,
   type RequirementsByFeature } from './spec.ts';
@@ -141,6 +142,33 @@ export function verifySpecWrite(base: ProposalBase, documents: ReadonlyMap<strin
   const [error] = validateSpecSet(candidate, limits, { level: 'publication' });
   if (error) throw new ProposalError(`${error.rule} ${error.path}:${error.line}`);
   return derived;
+}
+
+// A reviewer can flag a bound block but cannot grant the writer permission to edit it.
+export function classifyFindings(findings: NonNullable<Report['findings']>, documents: ReadonlyMap<string, string>,
+  proposal: SpecProposal, allocation: Allocation) {
+  const bound = new Set(proposal.flatMap(({ id }) => [id, resolveRequirement(id, allocation)]));
+  const lineCount = (body: string) => body.split(/(?<=\n)|(?<=\r)(?!\n)/).length;
+  const classified = findings.map(finding => {
+    const { path, line, requirementIds, text } = finding;
+    const body = documents.get(path);
+    if (!body || line > lineCount(body)) throw new ProposalError('Invalid review location');
+    const ids = [...requirementIds, ...(text.match(/\b(?:REQ-\d+-\d{3}|NEW-\d+)\b/g) ?? [])];
+    const plan = path.endsWith('/plan.md');
+    if (!plan) {
+      const requirement = parseSpec(body).requirements.findLast(item => item.line <= line);
+      if (requirement && line < requirement.line + lineCount(requirementBlocks(body).get(requirement.id)!)) {
+        return { ...finding, target: 'bound_text' as const, requirementIds: [...new Set([...requirementIds, requirement.id])] };
+      }
+    }
+    const target: typeof finding.target = finding.target === 'bound_text' || ids.some(id => bound.has(id)) ?
+      'bound_text' : plan ? 'plan' : 'prose';
+    return { ...finding, target };
+  });
+  if (!classified.some(item => item.target === 'bound_text') && JSON.stringify(classified).length > maxFindingChars) {
+    throw new ProposalError('Review finding budget exceeded');
+  }
+  return classified;
 }
 
 export function checkFeatures(base: ProposalBase, features: string[], issue: number, limits: SpecPolicy): void {

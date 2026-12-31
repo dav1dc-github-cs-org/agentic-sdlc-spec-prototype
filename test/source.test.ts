@@ -187,6 +187,7 @@ test('the Reader binds spec paths and the target constitution to the bundle and 
   const head = commit(directory, { 'specs/012-note/spec.md': 'draft' }, 'feature');
   const state = createLifecycle(123, 'requester', 'Feature', base, 'main', controlSha, target, 'spec_change');
   state.headSha = head;
+  state.spec!.specHash = 'b'.repeat(64);
   state.plan = makePlan('Plan', 0);
   state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1,
     authorized: true, actor: 'requester', commentId: 1, at: '2026-09-17T12:00:00Z' });

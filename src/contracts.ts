@@ -77,7 +77,7 @@ const features = z.array(featureSchema).max(50);
 export const sortedUnique = (ids: string[]) => ids.every((id, index) => index === 0 || ids[index - 1]! < id);
 const specStateSchema = z.object({
   changeType: changeTypeSchema, features, allocation: z.record(placeholderSchema, finalIdSchema),
-  fix: fixSchema.optional(), proposalRepair: z.literal(true).optional(),
+  fix: fixSchema.optional(), proposalRepair: z.literal(true).optional(), specHash: hashSchema.optional(),
 }).strict().refine(spec => (spec.changeType === 'fix') === !!spec.fix, 'Only fixes require a classification')
   .refine(spec => new Set(Object.values(spec.allocation)).size === Object.keys(spec.allocation).length,
     'Each placeholder needs a distinct requirement ID');
@@ -335,6 +335,7 @@ const prFeedbackSchema = z.object({
 export type PrFeedback = z.infer<typeof prFeedbackSchema>;
 
 const reviewFindingSchema = z.object({
+  path: location.path, line: numberSchema,
   requirementIds: scopeIds, target: z.enum(['bound_text', 'prose', 'plan']), text: text.max(2000),
 }).strict();
 const traceSchema = z.record(finalIdSchema, z.object({ code: paths, tests: paths }).strict())
@@ -346,6 +347,7 @@ const reportObjectSchema = z.object({
   jobId: jobIdSchema,
   inputSha: shaSchema,
   kind: z.enum(lifecycleKinds).optional(),
+  specHash: hashSchema.optional(),
   outcome: z.enum(['pass', 'changes_requested', 'blocked']),
   summary: text.max(12000),
   blocker: blockerSchema.optional(),
@@ -356,7 +358,8 @@ const reportObjectSchema = z.object({
   fix: fixSchema.optional(),
   specDelta: z.array(deltaEntrySchema.refine(matchesOperation)).max(maxPlanRequirements)
     .refine(entries => withinProposalBudget(entries), 'Spec proposal budget exceeded').optional(),
-  findings: z.array(reviewFindingSchema).max(maxFindings).optional(),
+  findings: z.array(reviewFindingSchema).max(maxFindings)
+    .refine(items => JSON.stringify(items).length <= maxFindingChars, 'Review finding budget exceeded').optional(),
   trace: traceSchema.optional(),
   convergence: convergenceSchema.optional(),
   split: z.array(stepSchema).min(2).max(12).optional(),
@@ -371,7 +374,7 @@ const reportObjectSchema = z.object({
 }).strict();
 // Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors.
 export const workerReportSchema = reportObjectSchema.omit({
-  jobId: true, inputSha: true, kind: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
+  jobId: true, inputSha: true, kind: true, specHash: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
 });
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
@@ -395,11 +398,13 @@ function requirementsMatch(kind: LifecycleKind, policy?: PlanPolicy, tasks?: Rep
 
 // The registered lifecycle and job supply the context, never the report.
 export function assertReportFor(kind: LifecycleKind | undefined, stage: Stage, report: Report, limits = specDefaults): void {
-  if (isCheck(stage) ? (report.kind ?? 'delivery') !== (kind ?? 'delivery') : report.kind !== undefined) {
+  const registeredGate = isCheck(stage) || kind === 'spec_change' && stage === 'review';
+  if (registeredGate ? (report.kind ?? 'delivery') !== (kind ?? 'delivery') : report.kind !== undefined) {
     throw new Error('Report kind does not match registered lifecycle and stage');
   }
   if (!requirementsMatch(kind ?? 'delivery', report.planPolicy, report.tasks)) throw new Error('Wrong requirement kind');
-  if ((report.specDelta || report.fix || report.changeType) && (kind !== 'spec_change' || stage !== 'research') ||
+  if (report.specHash && (kind !== 'spec_change' || !registeredGate) ||
+      (report.specDelta || report.fix || report.changeType) && (kind !== 'spec_change' || stage !== 'research') ||
       report.findings && (kind !== 'spec_change' || stage !== 'review') ||
       (report.trace || report.convergence) && (kind !== 'build' || stage !== 'review') ||
       (!kind || kind === 'delivery') && report.blocker?.category.startsWith('spec_')) {

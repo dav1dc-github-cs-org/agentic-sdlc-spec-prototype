@@ -5,8 +5,8 @@ import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, t
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
-import { changeAuthority, SourceConstitutionChanged, validateChanges, validateControllerChanges } from './changes.ts';
-import { allocate, checkFeatures, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
+import { changeAuthority, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
+import { allocate, checkFeatures, classifyFindings, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
   type ProposalSnapshot } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
@@ -53,6 +53,7 @@ export interface Platform extends LockStore {
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
   proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalSnapshot>;
+  specCandidate(state: Lifecycle): Promise<string>;
   buildBaseline(base: Baseline, mode?: 'snapshot' | 'with-tests'): Promise<BuildBaseline>;
   baselineTests(state: Lifecycle): Promise<string[]>;
   integration(state: Lifecycle): Promise<string>;
@@ -350,6 +351,7 @@ export class Controller {
           state.approval = undefined;
           if (state.spec) {
             state.spec.allocation = {};
+            delete state.spec.specHash;
             delete state.spec.proposalRepair;
           }
           state.baseSha = baseline.sha;
@@ -556,7 +558,12 @@ export class Controller {
         state.publishIntent = { branch: state.branch, headSha: state.headSha };
         await this.platform.save(record);
       }
-      const number = await this.platform.publish(state);
+      let number: number;
+      try { number = await this.platform.publish(state); }
+      catch (error) {
+        if (!(error instanceof SpecGateError)) throw error;
+        return this.rejectCandidate(record, error);
+      }
       if (state.prNumber && state.prNumber !== number) throw new Error('Feedback cannot change the feature PR');
       state.prNumber = number;
       delete state.publishIntent;
@@ -581,6 +588,11 @@ export class Controller {
       }
       if (state.prFeedback.status === 'replying') await this.replyToFeedback(record, pull);
     }
+    // Recovery can clear prior evidence while retaining the failed gate's phase.
+    if (state.kind === 'spec_change' && (state.phase === 'validating' || state.phase === 'reviewing')) {
+      if (!hasEvidence(state, 'scan')) state.phase = 'scanning';
+      else if (!hasEvidence(state, 'validate')) state.phase = 'validating';
+    }
     const stage = stageForPhase(profileFor(state.kind), state.phase);
     if (stage) {
       if (state.sequence >= this.policy.maxJobs) {
@@ -589,6 +601,14 @@ export class Controller {
         state.error = 'Total job budget exhausted. A maintainer must assess the remaining work.';
         await this.platform.save(record);
       } else {
+        if (state.kind === 'spec_change' && !state.preflight && !state.spec!.specHash &&
+            profileFor(state.kind).publication.some(gate => gate === stage)) {
+          try { state.spec!.specHash = await this.platform.specCandidate(state); }
+          catch (error) {
+            if (!(error instanceof SpecGateError)) throw error;
+            return this.rejectCandidate(record, error);
+          }
+        }
         startJob(state, stage, this.clock().toISOString());
         await this.platform.save(record);
         await this.send(record);
@@ -797,7 +817,22 @@ export class Controller {
     const job = record.state.job!;
     job.dispatchedAt = this.clock().toISOString();
     await this.platform.save(record);
-    await this.platform.dispatch(job, record.state);
+    try { await this.platform.dispatch(job, record.state); }
+    catch (error) {
+      if (!(error instanceof SpecGateError)) throw error;
+      await this.rejectCandidate(record, error);
+    }
+  }
+
+  private async rejectCandidate(record: RecordState, error: SpecGateError): Promise<void> {
+    const state = record.state;
+    state.job = undefined;
+    state.evidence = [];
+    state.phase = 'blocked';
+    state.resumePhase = undefined;
+    state.error = `Spec gate rejected: ${error.message}. Use /sdlc revise <feedback>.`;
+    await this.platform.save(record);
+    await this.status(state);
   }
 
   private async collect(record: RecordState): Promise<void> {
@@ -865,19 +900,46 @@ export class Controller {
     let derived: Change[] | undefined;
     let baselineTests: string[] | undefined;
     let researchPlan: Lifecycle['plan'];
+    let boundFinding: string | undefined;
     if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
     try {
       report = reportSchema.parse(await this.platform.report(run, job, state.kind));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       assertReportFor(state.kind, job.stage, report, this.policy.spec);
+      if (state.kind === 'spec_change' && (report.specHash !== job.specHash || report.outcome === 'pass' && run.conclusion !== 'success' ||
+          job.purpose !== 'baseline_preflight' && report.blocker?.category === 'spec_baseline_defect')) {
+        throw new Error('Spec result does not match the registered snapshot or purpose');
+      }
       if (state.kind === 'build' && report.changes.length) baselineTests = await this.platform.baselineTests(state);
       validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state, baselineTests));
+      if (state.kind === 'spec_change' && job.stage === 'review' && job.purpose !== 'pr_feedback') {
+        if (report.outcome === 'changes_requested' && !report.findings?.length ||
+            report.outcome === 'pass' && report.findings?.length ||
+            !report.findings?.length && ['candidate_defect', 'baseline_defect'].includes(report.blocker?.category ?? '')) {
+          throw new Error('Spec review requires findings for changes and none for a pass');
+        }
+        if (report.findings?.length) {
+          const { features, allocation } = state.spec!;
+          const { documents } = await this.platform.proposalBase(job.inputSha, features, state.baseSha);
+          const findings = classifyFindings(report.findings, documents, state.plan!.specProposal!, allocation);
+          report.findings = findings;
+          const bound = findings.find(item => item.target === 'bound_text');
+          if (bound) {
+            boundFinding = `Approved text: ${bound.path}:${bound.line} ${bound.requirementIds.join(', ')}: ${bound.text}`;
+          } else if (report.outcome !== 'changes_requested' || report.blocker) {
+            throw new Error('Editable findings require changes_requested without a blocker');
+          }
+        }
+      }
       if (state.kind === 'spec_change' && job.stage === 'code' && report.outcome === 'pass') {
         const { features, allocation } = state.spec!;
         const base = await this.platform.proposalBase(state.baseSha, features);
         const current = job.inputSha === state.baseSha ? base :
           await this.platform.proposalBase(job.inputSha, features, state.baseSha);
         const documents = new Map(current.documents);
+        if (report.changes.every(change => documents.get(change.path) === change.content)) {
+          throw new ProposalError('The spec writer must change the candidate');
+        }
         for (const { path, content } of report.changes) {
           if (content === null || !/^specs\/[^/]+\/(spec|plan)\.md$/.test(path)) {
             throw new ProposalError('The spec writer can only update spec.md and plan.md');
@@ -935,7 +997,7 @@ export class Controller {
           if (inputs) bindBuildPlan(state, researchPlan, inputs);
         }
       }
-      if (report.blocker) {
+      if (report.blocker && !boundFinding) {
         baselineTests ??= await this.platform.baselineTests(state);
         routeRecovery(structuredClone(state), job, report, this.policy, baselineTests, this.clock().toISOString());
       }
@@ -969,6 +1031,15 @@ export class Controller {
       return;
     }
     if (report.outcome !== 'pass') recordUsageResult(state, job, report.outcome, state.headSha);
+    if (boundFinding) {
+      state.phase = 'blocked';
+      state.job = undefined;
+      state.resumePhase = undefined;
+      state.evidence = [];
+      state.error = `${boundFinding}. Use /sdlc revise <feedback> for a new approval.`;
+      await this.platform.save(record);
+      return;
+    }
     if (job.stage === 'maintain' && report.outcome === 'pass') {
       const recovery = validateMaintenance(state, report.maintenanceChanges!, this.policy);
       recovery.maintenance = { changes: report.maintenanceChanges!, summary: report.summary,
@@ -1085,7 +1156,7 @@ export class Controller {
     }
     if (report.outcome === 'changes_requested') {
       if (['research', 'decompose'].includes(job.stage)) return this.failed(record, report.summary);
-      requestRepair(state, report.summary, this.policy.maxRepairs);
+      requestRepair(state, report.findings?.length ? JSON.stringify(report.findings) : report.summary, this.policy.maxRepairs);
       await this.platform.save(record);
       return;
     }
@@ -1176,7 +1247,7 @@ export class Controller {
         ...(job.specHash ? { specHash: job.specHash } : {}),
         ...(state.kind ? { kind: state.kind } : {}),
         ...(report.advisories && this.policy.prFeedback?.sources.includes('pipeline_codeql') ? { advisories: report.advisories } : {}) });
-      if (state.decisionRecovery || state.prFeedback) {
+      if (state.decisionRecovery || state.prFeedback || state.kind === 'spec_change') {
         if (job.stage === 'document' && report.changes.length) {
           state.evidence = state.evidence.filter(item => item.stage !== 'document');
         }
@@ -1225,8 +1296,9 @@ export class Controller {
     let report: Report;
     let baseline: string[];
     try {
-      report = reportSchema.parse(await this.platform.report(run, job));
+      report = reportSchema.parse(await this.platform.report(run, job, record.state.kind));
       if (report.outcome !== 'blocked' || report.blocker?.category !== 'incomplete_work') return false;
+      if (record.state.kind === 'spec_change' && (report.specHash !== job.specHash || report.findings?.length)) return false;
       assertCurrentResult(record.state, report.jobId, report.inputSha, run.id);
       assertReportFor(record.state.kind, job.stage, report, this.policy.spec);
       baseline = await this.platform.baselineTests(record.state);

@@ -91,6 +91,7 @@ jobs:
       scan_sha: ${{ steps.context.outputs.scan_sha }}
       measure_baseline: ${{ steps.context.outputs.measure_baseline }}
       baseline_preflight: ${{ steps.context.outputs.baseline_preflight }}
+      spec_hash: ${{ steps.context.outputs.spec_hash }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -396,15 +397,16 @@ jobs:
         run: node control/src/worker.ts spec-check --source source --baseline baseline --base "$BASE_SHA"
         env:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          SDLC_SPEC_HASH: ${{ needs.prepare.outputs.spec_hash }}
           SDLC_SPEC_FAILURE: ${{ runner.temp }}/spec-failure.json
       - name: Require the selected validator to have run
         if: >-
           success() && !(needs.prepare.outputs.validation == 'tests' && steps.suite.outcome == 'success' ||
           needs.prepare.outputs.validation == 'spec-check' && steps.spec.outcome == 'success')
         run: exit 1
-      # Only a baseline preflight reports the rule and path of a failed check as a defect of the default branch.
+      # The result job distinguishes the baseline from a candidate using registered prepare outputs.
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: failure() && steps.spec.outcome == 'failure' && needs.prepare.outputs.baseline_preflight == 'true'
+        if: failure() && steps.spec.outcome == 'failure'
         with:
           name: sdlc-spec-failure
           path: ${{ runner.temp }}/spec-failure.json
@@ -466,8 +468,7 @@ jobs:
           merge-multiple: true
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         if: >-
-          !cancelled() && needs.tests.result == 'failure' && needs.prepare.outputs.validation == 'spec-check' &&
-          needs.prepare.outputs.baseline_preflight == 'true'
+          !cancelled() && needs.tests.result == 'failure' && needs.prepare.outputs.validation == 'spec-check'
         with:
           pattern: sdlc-spec-failure
           path: ${{ runner.temp }}/sdlc-spec

@@ -708,12 +708,30 @@ their hashes. It derives `requirements.json` with the new `bodyHash`,
 files to `applyChanges`. The commit, replay digest and expected tree include
 their exact bytes. The complete diff must qualify for the reduced gates.
 
-**Review and publication.** The human reviews the new prose and design
-in the PR. Publication also requires the [change record](#change-record).
+**Candidate gates.** Before each dispatch and again before publication,
+the controller compares the complete base and head trees, including file
+modes. It checks the blocks, operations and content hashes against approval
+and compares the generated record bytes. It registers `spec.specHash` over
+the records of **all** candidate features, not only the affected ones.
+The secret scan, deterministic `spec-check` and independent review must
+pass in that order. Each result must match the registered kind, job, head
+and snapshot hash. `spec-check` also computes the hash from the checked
+files. Baseline preflight supplies no candidate evidence.
 
-Analyze checks ambiguity, testability, conflicting features, and instructions
-addressed to agents. Findings on `prose` or `plan` can use bounded repair.
-Findings on `bound_text` require revision. `/sdlc address rN` cannot change
+**Review and publication.** The [analyze role](../.github/agents/review.spec_change.agent.md)
+checks consistency with the constitution, ambiguity, testability, conflicting
+features and instructions addressed to agents. It cannot change files.
+For `changes_requested`, return 1 to 30 findings in at most 24,000 JSON
+characters. Each finding gives the affected `path`, one-based `line`,
+`requirementIds`, `target` and `text`. The controller checks the location
+in the reviewed commit. A requirement block, a reference to a bound ID or
+an explicit `bound_text` finding stops the entire round for `/sdlc revise`.
+Otherwise the controller classifies the location as `prose` or `plan`.
+A bounded repair keeps the approval and allocation, invalidates the old
+evidence and repeats all three gates on the new head.
+
+The human reviews the new prose and design in the PR. Publication also
+requires the [change record](#change-record). `/sdlc address rN` cannot change
 bound text. `/sdlc revise` drops the allocation, not the locks. In `pr_open`
 it closes and marks the old spec PR as superseded. The new plan needs approval
 on the next version of `agentic/spec-<N>-v<K>`.

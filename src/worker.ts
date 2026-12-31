@@ -17,7 +17,8 @@ import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, execu
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, requireFrozenBuild,
   sourceCommits, sourceDirectory, sourceMetadata, verifyManifest, workerTarget } from './source.ts';
-import { checkSpecSnapshot, specInputRules, specIssue, type SpecIssue } from './spec.ts';
+import { checkSpecSnapshot, requirementsSchema, specFeature, specHash, specInputRules, specIssue,
+  type RequirementsByFeature, type SpecIssue } from './spec.ts';
 import { renderProposal } from './spec-proposal.ts';
 import { readSpecBase, readSpecFiles, SpecInputError } from './spec-io.ts';
 import { registryPath } from './targets.ts';
@@ -188,7 +189,8 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     // A baseline preflight reports a failed spec check as a defect of the default branch, so the result can name it.
     appendFileSync(process.env.GITHUB_OUTPUT, `kind=${profile.kind}\nscanners=${JSON.stringify(scanners)}\n` +
       `codeql=${profile.scan.includes('codeql')}\nvalidation=${profile.validate[0]}\n` +
-      `baseline_preflight=${job.purpose === 'baseline_preflight'}\n`);
+      `baseline_preflight=${job.purpose === 'baseline_preflight'}\n` +
+      (profile.kind === 'spec_change' && job.specHash ? `spec_hash=${job.specHash}\n` : ''));
   }
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
   if (!isCheck(job.stage)) {
@@ -243,6 +245,7 @@ function collect(): void {
   const changes = collectChanges(join(workspace, 'source'), job.inputSha, job.stage, context.policy,
     ...changeAuthority(context.state, context.capabilities?.immutableTests));
   const report = reportSchema.parse({ ...raw, jobId: job.id, inputSha: job.inputSha, changes,
+    ...(context.state.kind === 'spec_change' && job.stage === 'review' ? { kind: context.state.kind, specHash: job.specHash } : {}),
     ...(job.purpose === 'pr_feedback' ? { findingsHash: job.findingsHash } : {}) });
   assertReportFor(context.state.kind, job.stage, report, context.policy.spec);
   writeFileSync(join(workspace, '.sdlc-output/result.json'), JSON.stringify(report));
@@ -286,9 +289,8 @@ const specFailureSchema = z.array(z.object({
   rule: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), path: z.string().max(240), line: z.number().int().positive().max(1_000_000),
 }).strict()).min(1).max(20);
 
-// The spec check lists the failed rules and paths in a file. The check result reads it only for a baseline preflight of
-// a spec change, and it rebuilds a bounded blocker from validated fields instead of trusting any text in the file.
-function baselineDefect(file: string | undefined, url: string): { blocker: Blocker; summary: string } | undefined {
+// Rebuild diagnostics from bounded fields. Only the registered preflight can diagnose the default branch.
+function specDefect(file: string | undefined, url: string, baseline: boolean): { blocker: Blocker; summary: string } | undefined {
   if (!file || !existsSync(file)) return undefined;
   let issues: SpecIssue[];
   try {
@@ -299,15 +301,20 @@ function baselineDefect(file: string | undefined, url: string): { blocker: Block
   } catch { return undefined; }
   if (!issues.length) return undefined;
   const named = issues.map(issue => `${issue.rule} ${issue.path}:${issue.line}`);
+  const editable = issues.every(({ path }) => specFeature(path) && /^specs\/[^/]+\/(spec|plan)\.md$/.test(path));
   return {
-    summary: `The spec baseline check failed on the default branch: ${named.slice(0, 5).join('; ')}` +
+    summary: (baseline ? 'The spec baseline check failed on the default branch: ' : 'The candidate spec check failed: ') +
+      named.slice(0, 5).join('; ') +
       `${named.length > 5 ? `; ${named.length - 5} more` : ''}. Inspect ${url}.`,
-    blocker: blockerSchema.parse({ category: 'spec_baseline_defect', scope: 'repository',
+    blocker: blockerSchema.parse({ category: baseline ? 'spec_baseline_defect' : editable ? 'candidate_defect' : 'spec_defect',
+      scope: 'repository',
       paths: [...new Set(issues.map(issue => issue.path).filter(isSafePath))].sort(),
-      constraint: 'The default branch must pass the spec check before a spec change can start',
+      constraint: baseline ? 'The default branch must pass the spec check before a spec change can start' :
+        'The candidate must pass the spec check without changing approved requirements',
       diagnostics: issues.map((issue, index) => ({ tool: 'policy', ruleId: issue.rule, line: issue.line, message: named[index],
         ...isSafePath(issue.path) ? { path: issue.path } : {} })),
-      remedies: ['Repair the named rule and file on the default branch', 'Repeat the baseline preflight after the repair'] }),
+      remedies: baseline ? ['Repair the named rule and file on the default branch', 'Repeat the baseline preflight after the repair'] :
+        [editable ? 'Repair only the approved prose or plan and repeat all gates' : 'Use /sdlc revise for a new approval'] }),
   };
 }
 
@@ -317,7 +324,7 @@ function checks(): void {
   const stage = process.env.SDLC_STAGE ?? '';
   if (!isCheck(stage)) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
-    result?: string; outputs?: { kind?: string; baseline_preflight?: string; diagnostics?: string; blocker?: string; integration_hash?: string;
+    result?: string; outputs?: { kind?: string; baseline_preflight?: string; spec_hash?: string; diagnostics?: string; blocker?: string; integration_hash?: string;
       coverage?: string; advisories?: string };
   }>;
   const profile = profileFor(z.enum(lifecycleKinds).parse(results.prepare?.outputs?.kind ?? 'delivery'));
@@ -329,6 +336,11 @@ function checks(): void {
   const integrationJob = target ? 'source' : 'integration';
   const { required } = checkJobs(profile, stage, target);
   const failed = required.filter(name => results[name]?.result !== 'success');
+  const baseline = results.prepare?.outputs?.baseline_preflight === 'true';
+  const candidateHash = profile.kind === 'spec_change' && !baseline ? results.prepare?.outputs?.spec_hash : undefined;
+  if (profile.kind === 'spec_change' && (baseline ? stage !== 'validate' : !candidateHash)) {
+    throw new Error('Missing registered spec candidate hash');
+  }
   const integrationHash = stage === 'integrate' ? results[integrationJob]?.outputs?.integration_hash : undefined;
   if (stage === 'integrate' && !failed.length && !/^[a-f0-9]{64}$/.test(integrationHash ?? '')) {
     failed.push(target && results.source?.outputs?.blocker ? 'integration' : 'integration_receipt');
@@ -370,11 +382,10 @@ function checks(): void {
     }
   }
   if (!blocker && failed.includes('integration')) blocker = decode(results[integrationJob]?.outputs?.blocker);
-  // A failed spec check of the baseline names the rule and path, so the controller can route it as a baseline defect.
   const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const defect = !blocker && stage === 'validate' && profile.validate.includes('spec-check') &&
-    results.prepare?.outputs?.baseline_preflight === 'true' && results.tests?.result === 'failure' ?
-    baselineDefect(process.env.SDLC_SPEC_FAILURE, url) : undefined;
+    results.tests?.result === 'failure' && failed.length === 1 ?
+    specDefect(process.env.SDLC_SPEC_FAILURE, url, baseline) : undefined;
   if (defect) blocker = defect.blocker;
   if (failed.length && !blocker) blocker = { category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
     constraint: 'Required deterministic checks have not completed successfully', diagnostics: failed.map(name => ({
@@ -394,6 +405,7 @@ function checks(): void {
       'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
   };
   const report = reportSchema.parse({ jobId, inputSha, kind: profile.kind,
+    ...(candidateHash ? { specHash: candidateHash } : {}),
     outcome: failed.length ? 'changes_requested' : 'pass',
     summary: defect?.summary ?? (failed.length ? `Required checks failed or did not run: ${failed.join(', ')}. Inspect ${url}.${diagnostics}` : success[stage]),
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
@@ -492,7 +504,19 @@ function specCommand(derive: boolean): SpecIssue[] {
     failure = specIssue('read-error', 'specs/');
     const directory = realpathSync(values.source);
     const base = readSpecBase(values.baseline ?? directory, policy, values.base);
-    const { issues, derived } = checkSpecSnapshot(readSpecFiles(directory, policy), policy, { base, level: values.level, derive });
+    const files = readSpecFiles(directory, policy);
+    const { issues, derived } = checkSpecSnapshot(files, policy, { base, level: values.level, derive });
+    const expected = process.env.SDLC_SPEC_HASH;
+    if (!derive && !issues.length && expected) {
+      const records: RequirementsByFeature = {};
+      for (const [path, file] of files) {
+        const feature = specFeature(path);
+        if (feature && /^specs\/[^/]+\/requirements\.json$/.test(path)) {
+          records[feature] = requirementsSchema.parse(JSON.parse(typeof file === 'string' ? file : file.content));
+        }
+      }
+      if (specHash(records) !== expected) return [specIssue('candidate-hash', 'specs/')];
+    }
     if (derive && !issues.length) {
       failure = specIssue('write-error', 'specs/');
       writeDraft(directory, Array.from(derived, ([path, content]) => ({ path, content })));
@@ -519,7 +543,7 @@ if (import.meta.main) {
       console.error(`${issue.rule} ${issue.path}:${issue.line}`);
       process.exitCode = 1;
     }
-    // The checks workflow names the failed rule and path from this file when a baseline preflight fails.
+    // No candidate text or exception messages leave the validator.
     if (issues.length && process.env.SDLC_SPEC_FAILURE) {
       writeFileSync(process.env.SDLC_SPEC_FAILURE, JSON.stringify(issues.slice(0, 20).map(({ rule, path, line }) =>
         ({ rule, path, line: Math.min(Math.max(line, 1), 1_000_000) }))));

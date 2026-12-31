@@ -421,6 +421,12 @@ export function jobPlan(state: Lifecycle, job: Pick<Job, 'purpose'>): Plan | und
 
 export function assertJobAuthorization(state: Lifecycle, job: Job): void {
   const profile = profileFor(state.kind);
+  if (state.kind === 'spec_change' && job.purpose !== 'baseline_preflight' &&
+      profile.publication.some(stage => stage === job.stage) &&
+      (!state.spec?.specHash || job.specHash !== state.spec.specHash || job.specSha !== state.headSha ||
+        job.inputSha !== state.headSha || job.executionHash !== executionHash(state) || job.planHash !== state.plan?.hash)) {
+    throw new Error('Stale or missing spec candidate binding');
+  }
   if (state.kind === 'build' && (!hasFrozenInputs(state.build) || job.specSha !== state.build.specSha ||
       job.specHash !== state.build.specHash || job.executionHash !== executionHash(state))) {
     throw new Error('Stale or missing frozen build inputs');
@@ -454,6 +460,10 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
   }
   if (job.purpose === 'baseline_preflight' || job.purpose === 'dependency_preflight') {
     const plan = jobPlan(state, job);
+    if (state.kind === 'spec_change' && (job.purpose !== 'baseline_preflight' || state.preflight?.kind !== 'baseline' ||
+        job.inputSha !== state.baseSha || job.probeSha !== state.baseSha || job.specHash)) {
+      throw new Error('Invalid spec baseline preflight');
+    }
     if (job.stage !== stageForPhase(profile, 'preflighting') || state.phase !== 'preflighting' || !state.preflight ||
         job.probeSha !== state.preflight.sourceSha || job.purpose === 'dependency_preflight' &&
         (!plan || plan.hash !== planHash(plan))) throw new Error('Invalid registered preflight');
@@ -479,6 +489,8 @@ export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
   state.job = {
     id: `${state.issueNumber}-${state.sequence}`, stage, inputSha: state.headSha, controlSha: state.controlSha,
     ...(state.build && 'scope' in state.build ? { specSha: state.build.specSha, specHash: state.build.specHash } : {}),
+    ...(state.kind === 'spec_change' && state.spec?.specHash && profileFor(state.kind).publication.some(gate => gate === stage) ?
+      { specSha: state.headSha, specHash: state.spec.specHash } : {}),
     planHash: jobPlan(state, { purpose })?.hash ?? null, taskId: task?.id ?? null,
     ...(stepId ? { stepId } : {}), executionHash: executionHash(state),
     ...(purpose ? { purpose } : {}), ...(state.preflight ? { probeSha: state.preflight.sourceSha } : {}),
@@ -509,13 +521,15 @@ export function recordChange(state: Lifecycle, sha: string): void {
   if (sha !== state.headSha) {
     state.headSha = sha;
     state.evidence = [];
+    if (state.spec) delete state.spec.specHash;
   }
 }
 
-type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha' | 'build'>;
+type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha' | 'build' | 'spec'>;
 
 export function hasEvidence(state: GateState, stage: Stage): boolean {
   return state.evidence.some(item => item.stage === stage && item.sha === state.headSha && item.kind === state.kind &&
+    (state.kind !== 'spec_change' || !!state.spec?.specHash && item.specHash === state.spec.specHash) &&
     (state.kind !== 'build' || state.build && 'scope' in state.build && item.specHash === state.build.specHash));
 }
 
@@ -532,6 +546,12 @@ export function requestRepair(state: Lifecycle, feedback: string, maximum: numbe
   state.job = undefined;
   state.evidence = [];
   state.feedback = feedback;
+  if (state.kind === 'spec_change' && state.repairs >= maximum) {
+    state.phase = 'blocked';
+    state.resumePhase = undefined;
+    state.error = 'Spec repair budget exhausted. Use /sdlc revise <feedback>.';
+    return;
+  }
   state.repairs += 1;
   if (state.repairs > maximum) {
     state.phase = 'blocked';

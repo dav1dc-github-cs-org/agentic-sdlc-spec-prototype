@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
 import { assertSourceConstitution, baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath,
-  maintenanceForbidden, mergeSnapshots, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
+  maintenanceForbidden, mergeSnapshots, SpecGateError, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
 import { BuildRefusal, SpecBaselineDefect, type BuildBaseline } from './build.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
@@ -16,8 +16,12 @@ import { RetryablePlatformError, type Baseline, type Comment, type Issue, type P
 import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 import { checkJobs, isCheck, profileFor } from './profiles.ts';
-import { buildManifestPath, constitutionPath, maxSpecFiles, requirementsSchema, specFeature } from './spec.ts';
-import { ProposalError, type ProposalSnapshot } from './spec-proposal.ts';
+import { buildManifestPath, constitutionPath, maxSpecFiles, requirementsSchema, specFeature, specHash } from './spec.ts';
+import { ProposalError, verifySpecWrite, type ProposalSnapshot } from './spec-proposal.ts';
+
+function blobSha(content: string) {
+  return createHash('sha1').update(`blob ${Buffer.byteLength(content)}\0`).update(content).digest('hex');
+}
 
 export function workerFile(job: Pick<Job, 'stage'>): string {
   return isCheck(job.stage) ? 'sdlc-checks.yml' : 'sdlc-agent.lock.yml';
@@ -271,10 +275,14 @@ export class GitHub implements Platform {
   }
 
   async proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalSnapshot> {
-    const limits = this.policy.spec;
-    if (!limits || features.length > limits.maxFeatures) throw new ProposalError('feature-count');
     const files = await this.sourceFiles(sha);
     if (frozenSha && frozenSha !== sha) assertSourceConstitution(await this.sourceFiles(frozenSha), files, this.policy);
+    return this.readProposal(files, features);
+  }
+
+  private async readProposal(files: Awaited<ReturnType<GitHub['sourceFiles']>>, features: string[], allRecords = false) {
+    const limits = this.policy.spec;
+    if (!limits || features.length > limits.maxFeatures) throw new ProposalError('feature-count');
     const directories = new Map<string, string>();
     for (const path of files.keys()) {
       const match = /^specs\/(\d{3,})-[^/]+/.exec(path);
@@ -292,10 +300,15 @@ export class GitHub implements Platform {
       const bytes = Buffer.from(data.content, 'base64');
       if (data.encoding !== 'base64' || bytes.length !== file.size) throw new Error('Incomplete spec blob');
       remaining -= bytes.length;
-      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+      try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+      catch (error) {
+        if (error instanceof TypeError) throw new ProposalError('invalid-utf8');
+        throw error;
+      }
     };
     const base: ProposalSnapshot = { requirements: {}, specs: {}, featureCount: directories.size, documents: new Map() };
-    for (const feature of features) {
+    if (allRecords && directories.size > limits.maxFeatures) throw new ProposalError('feature-count');
+    for (const feature of allRecords ? directories.keys() : features) {
       const directory = directories.get(feature);
       if (!directory) continue;
       const path = `${directory}/requirements.json`;
@@ -311,6 +324,7 @@ export class GitHub implements Platform {
       if (!result.success || [...Object.keys(result.data.active), ...Object.keys(result.data.retired)]
         .some(id => !id.startsWith(`REQ-${feature}-`))) throw new ProposalError('base-requirements');
       base.requirements[feature] = result.data;
+      if (!features.includes(feature)) continue;
       base.specs[feature] = await read(`${directory}/spec.md`);
       base.documents.set(`${directory}/spec.md`, base.specs[feature]);
       base.documents.set(`${directory}/plan.md`, await read(`${directory}/plan.md`));
@@ -638,7 +652,7 @@ export class GitHub implements Platform {
     if (profile.kind === 'spec_change' && job.purpose !== 'baseline_preflight' &&
         profile.publication.some(stage => stage === job.stage)) {
       if (job.inputSha !== state.headSha) throw new Error('Spec gate source changed');
-      await this.checkSpecCandidate(state);
+      if (await this.specCandidate(state) !== job.specHash) throw new SpecGateError('candidate-hash');
     }
     // Workers always run in the control repository, so a foreign target dispatches against the control default branch.
     await this.controlApi.actions.createWorkflowDispatch({ ...this.control, workflow_id: workerFile(job),
@@ -671,7 +685,8 @@ export class GitHub implements Platform {
 
   async report(run: Run, job: Job, kind?: Lifecycle['kind']): Promise<Report> {
     let unsuccessful: string[] = [];
-    if (isCheck(job.stage)) {
+    const analyze = kind === 'spec_change' && job.stage === 'review';
+    if (isCheck(job.stage) || analyze) {
       const jobs = await this.controlApi.paginate(this.controlApi.actions.listJobsForWorkflowRun, {
         ...this.control, run_id: run.id, filter: 'latest', per_page: 100,
       });
@@ -679,13 +694,17 @@ export class GitHub implements Platform {
         const matches = jobs.filter(item => item.name === name);
         return matches.length === 1 && matches[0]!.conclusion === 'success';
       };
-      if (!jobs.some(item => item.name === 'SDLC Check Result')) {
-        throw new RetryablePlatformError('The trusted check-result job is not available yet');
+      if (isCheck(job.stage)) {
+        if (!jobs.some(item => item.name === 'SDLC Check Result')) {
+          throw new RetryablePlatformError('The trusted check-result job is not available yet');
+        }
+        if (!succeeded('SDLC Check Result')) {
+          throw new Error('The trusted check-result job did not complete successfully');
+        }
+        unsuccessful = checkJobs(profileFor(kind), job.stage, !!this.target).jobs.filter(name => !succeeded(name));
+      } else {
+        unsuccessful = ['agent', ...this.target ? ['source / source'] : []].filter(name => !succeeded(name));
       }
-      if (!succeeded('SDLC Check Result')) {
-        throw new Error('The trusted check-result job did not complete successfully');
-      }
-      unsuccessful = checkJobs(profileFor(kind), job.stage, !!this.target).jobs.filter(name => !succeeded(name));
     }
     const artifacts = await this.controlApi.paginate(this.controlApi.actions.listWorkflowRunArtifacts, { ...this.control, run_id: run.id, per_page: 100 });
     const matches = artifacts.filter(artifact => artifact.name === 'sdlc-result' && !artifact.expired);
@@ -693,9 +712,13 @@ export class GitHub implements Platform {
     if (matches.length !== 1 || matches[0]!.size_in_bytes > 2_000_000) throw new Error('Duplicate or oversized worker artifact');
     const response = await this.controlApi.actions.downloadArtifact({ ...this.control, artifact_id: matches[0]!.id, archive_format: 'zip' });
     const report = decodeReportArchive(new Uint8Array(response.data as ArrayBuffer));
-    if (isCheck(job.stage)) {
+    if (isCheck(job.stage) || analyze) {
       if (report.kind !== profileFor(kind).kind) throw new Error('Check kind does not match registered lifecycle');
-      if (report.outcome === 'pass' && unsuccessful.length) {
+      if (kind === 'spec_change' && (job.specHash !== report.specHash || job.inputSha !== report.inputSha ||
+          job.id !== report.jobId || job.purpose !== 'baseline_preflight' && !job.specHash)) {
+        throw new Error('Result does not match registered spec gate');
+      }
+      if ((report.outcome === 'pass' || analyze && run.conclusion === 'success') && unsuccessful.length) {
         throw new Error(`Missing successful check jobs: ${unsuccessful.join(', ')}`);
       }
     }
@@ -731,10 +754,27 @@ export class GitHub implements Platform {
     return { sha: commit.tree.sha, files: new Map(data.tree.map(item => [item.path!, item])) };
   }
 
-  private async checkSpecCandidate(state: Lifecycle): Promise<void> {
-    const [base, head] = await Promise.all([this.tree(state.baseSha), this.tree(state.headSha)]);
+  async specCandidate(state: Lifecycle): Promise<string> {
+    const [base, head] = await Promise.all([this.sourceFiles(state.baseSha), this.sourceFiles(state.headSha)]);
     const [, context] = changeAuthority(state);
-    validateSpecCandidate(base.files, head.files, this.policy, context);
+    validateSpecCandidate(base, head, this.policy, context);
+    const proposal = state.plan?.specProposal;
+    if (!state.spec || !proposal?.length || !context.features?.length || !this.policy.spec) throw new SpecGateError('candidate-plan');
+    try {
+      const { features, allocation } = state.spec;
+      const approved = await this.readProposal(base, features);
+      const candidate = await this.readProposal(head, features, true);
+      const derived = verifySpecWrite(approved, candidate.documents, proposal, allocation, this.policy.spec);
+      for (const { path, content } of derived) {
+        if (content === null || head.get(path)?.sha !== blobSha(content)) throw new SpecGateError('candidate-derived', path);
+      }
+      const hash = specHash(candidate.requirements);
+      if (state.spec.specHash && state.spec.specHash !== hash) throw new SpecGateError('candidate-hash');
+      return hash;
+    } catch (error) {
+      if (!(error instanceof ProposalError)) throw error;
+      throw new SpecGateError('candidate-plan');
+    }
   }
 
   async applyChanges(state: Lifecycle, job: Job, agentChanges: Change[], beforePush?: (sha: string) => Promise<void>,
@@ -807,7 +847,7 @@ export class GitHub implements Platform {
         if (change.content === null) expected.delete(change.path);
         else expected.set(change.path, {
           type: 'blob', mode: sourceTree.get(change.path)?.mode === '100755' ? '100755' : '100644',
-          sha: createHash('sha1').update(`blob ${Buffer.byteLength(change.content)}\0`).update(change.content).digest('hex'),
+          sha: blobSha(change.content),
         });
       }
       const actual = new Map([...(await this.tree(head)).files].filter(([, entry]) => entry.type !== 'tree'));
@@ -857,7 +897,7 @@ export class GitHub implements Platform {
   async publish(state: Lifecycle): Promise<number> {
     assertPublishable(state);
     if (await this.head(state.branch) !== state.headSha) throw new Error('Final branch differs from reviewed commit');
-    if (state.kind === 'spec_change') await this.checkSpecCandidate(state);
+    if (state.kind === 'spec_change') await this.specCandidate(state);
     const marker = featureMarker(state);
     const existing = await this.api.paginate(this.api.pulls.list, { ...this.scope, state: 'all',
       head: `${this.scope.owner}:${state.branch}`, base: state.baseBranch, per_page: 100 });
