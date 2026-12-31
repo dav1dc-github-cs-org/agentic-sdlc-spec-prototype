@@ -141,6 +141,11 @@ separate Actions jobs, not additional Copilot agents.
 
 ## Detailed Process Flow
 
+This diagram shows `delivery`, the only profile that intake starts. The
+[profile table](spec-driven.md#pipeline-profiles) also defines `spec_change`
+and `build`. The registered lifecycle selects the profile. An omitted kind
+means `delivery`. Changing the policy cannot change an existing profile.
+
 The labels `researching`, `awaiting_approval`, and so on are persisted lifecycle
 phases. Transitions below assume the worker result has passed the acceptance
 checks described in [Worker Handoff](#worker-handoff).
@@ -163,7 +168,7 @@ flowchart TD
     ProcIntake["Open issue carrying agentic-SDLC here or in a registered target"]
     ProcAuthorize["Labeled-event or authenticated receipt sender is a human repository writer"]
     ProcIgnore["Ignore unauthorized intake"]
-    ProcInitialize["Bind event request snapshot and default-branch revision"]
+    ProcInitialize["Bind request and default-branch revision. Select the registered delivery profile"]
     ProcBaseline["preflighting: scan baseline and measure its coverage before inference"]
     subgraph ProcPlanning["Research and human approval"]
         ProcResearch["researching: inspect context and propose plan"]
@@ -560,7 +565,10 @@ sequenceDiagram
   HwWorker->>HwState: Read registered lifecycle using read-only access
   HwState-->>HwWorker: Registered job, proposed or approved plan, tasks and evidence
   HwWorker->>HwWorker: Validate and migrate state in memory only
-  HwWorker->>HwWorker: Check registered inputs and runnable state
+  HwWorker->>HwWorker: Check registered inputs, check workflow kind, and runnable state
+    opt Agent workflow
+    HwWorker->>HwWorker: Load trusted stage and kind role or the default stage role
+    end
   HwWorker->>HwWorker: Derive capabilities: immutable baseline tests, coverage gate, and any current baseline numbers
     opt PR feedback
     HwWorker->>HwWorker: Supply findings only to triage and accepted fixes only to coding and final review
@@ -613,7 +621,7 @@ sequenceDiagram
     alt Workflow permits result acceptance
     HwControl->>HwArtifacts: Download exactly one eligible result artifact
     HwArtifacts-->>HwControl: Untrusted result JSON
-    HwControl->>HwControl: Check schema, current job, plan, source, policy, and any feedback binding
+    HwControl->>HwControl: Check schema, current job, kind, required job conclusions, plan, source, policy, and any feedback binding
         alt Exact unused decision option is authorized by the current approved plan
         HwControl->>HwState: Persist rationale and evidence with registered job and plan identity
         HwControl->>HwState: Clear old gate evidence and resume the same stage
@@ -700,6 +708,10 @@ runner time only.
 For deterministic checks, the dedicated `SDLC Check Result` job must succeed.
 That job can report a failed scanner or test even when the overall workflow
 conclusion is `failure`. A failed agent workflow has no equivalent exception.
+The prepare job compares the dispatch kind with the registered lifecycle.
+The result job checks the verified kind and reports it. The controller checks
+it again and accepts a pass only after GitHub reports success for every
+selected job, including each scanner and the source job for a target.
 
 The [Coding profile](../.github/agents/code.agent.md) requires acceptance-to-check
 mapping, current diagnostic triage, consumer entry-point checks, and explicit
@@ -720,9 +732,9 @@ measured by executing tests, not by accepting a model's estimated percentage.
 flowchart TD
     GateSource["Target jobs only: Reader-zone source job binds registered commits"]
     GatePrepare["Validate dispatch and registered lifecycle"]
-    GateStage["Select registered deterministic stage"]
+    GateStage["Select the registered delivery checks"]
     GateDependencies["Hash-check installed pins or stage declared preflight bytes"]
-    subgraph GateScan["scan stage: two required parallel jobs"]
+    subgraph GateScan["scan stage: three required parallel jobs"]
         GateCodeQL["CodeQL extended security queries"]
         GateSarif["Validate SARIF findings against policy"]
         GateAudit["npm dependency audit against lockfile"]
@@ -749,11 +761,12 @@ flowchart TD
     GatePrepare --> GateStage
     GateStage -->|"scan including preflight"| GateDependencies
     GateDependencies --> GateCodeQL --> GateSarif
-    GateDependencies --> GateAudit -->|"Audit succeeds"| GateSecrets
+    GateDependencies --> GateAudit
+    GateDependencies --> GateSecrets
     GateDependencies -->|"Integrity or download failure"| GateResult
     GateSarif -->|"Conclusion, failure diagnostics or optional passing advisory receipt"| GateResult
     GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
-    GateAudit -->|"Audit fails with any advisory diagnostics; secret step is skipped"| GateResult
+    GateAudit -->|"Conclusion and any advisory diagnostics"| GateResult
     GateStage -->|"Baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
     GateStage -->|"validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
@@ -837,8 +850,11 @@ advisories. The controller stores them with the scan job, run, and commit,
 not by fetching an expiring artifact during feedback. An absent receipt
 is not an empty list. No verdict removes a scan result or waives a gate.
 
-The dependency audit and the secret scan write the same `diagnostics` and
-`blocker` outputs. Neither scanner runs source code. An audit finding becomes a
+The dependency audit and the secret scan run in separate matrix jobs.
+Both write `diagnostics` and `blocker` outputs. Matrix jobs can finish in
+either order. The result job reads `sdlc-audit-failure` when present so
+that audit diagnostics still take priority if both scans fail.
+Neither scanner runs source code. An audit finding becomes a
 `candidate_defect` that names the lockfile that npm read, `package-lock.json` or
 `npm-shrinkwrap.json`. Its `audit` diagnostics give each high or critical
 advisory: the GHSA ID or npm advisory number as the rule, the package, the
@@ -863,8 +879,8 @@ accepts a security blocker only when the security job failed, and only in these
 two forms. When CodeQL also fails, the security blocker comes first, because a
 maintainer must act before a CodeQL repair is useful. Both texts then appear,
 labeled as untrusted scanner data, and each keeps at most 5000 characters. The
-`sdlc-security` artifact keeps the audit report and the redacted Gitleaks
-report.
+`sdlc-audit` artifact keeps the audit report. `sdlc-security` keeps the
+redacted Gitleaks report.
 
 The test validator writes the same two outputs when the candidate fails. It
 classifies only a cause that the candidate run proves: TypeScript errors,
@@ -1367,6 +1383,7 @@ flowchart LR
         ComponentDomain["domain.ts"]
         ComponentFeedback["feedback.ts"]
         ComponentLifecycle["lifecycle.ts"]
+        ComponentProfiles["profiles.ts"]
         ComponentContracts["contracts.ts"]
         ComponentChanges["changes.ts"]
         ComponentRecovery["recovery.ts"]
@@ -1395,6 +1412,12 @@ flowchart LR
     ComponentFeedback -->|"Check approval"| ComponentLifecycle
     ComponentFeedback -->|"Fingerprint findings"| ComponentDomain
     ComponentController -->|"Jobs, cost observations, revision adoption, and publication prerequisites"| ComponentLifecycle
+    ComponentController -->|"Phase and stage selection"| ComponentProfiles
+    ComponentLifecycle -->|"Job eligibility and publication gates"| ComponentProfiles
+    ComponentContracts -->|"Stage names and usage roles"| ComponentProfiles
+    ComponentRecovery -->|"Deterministic retries"| ComponentProfiles
+    ComponentGitHub -->|"Dispatch, cost and required job conclusions"| ComponentProfiles
+    ComponentWorker -->|"Roles and check selection"| ComponentProfiles
     ComponentController -->|"Platform operations"| ComponentGitHub
     ComponentController -->|"Validate results"| ComponentContracts
     ComponentController -->|"Restrict proposed changes"| ComponentChanges
@@ -1433,6 +1456,7 @@ flowchart LR
 | [Domain](../src/domain.ts) | Domain | Rules | Parse commands and hash plans |
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
 | [Lifecycle](../src/lifecycle.ts) | Domain | Ledger | Jobs, tasks, evidence, cost observations |
+| [Profiles](../src/profiles.ts) | Domain | Rules | Stage order, worker types and required gates by registered kind |
 | [Contracts](../src/contracts.ts) | Validation | Schemas | Parse untrusted data |
 | [Spec](../src/spec.ts) | Validation | Rules | Derive and check requirement hashes, retired IDs, and the build manifest schema |
 | [Spec input](../src/spec-io.ts) | Execution | Adapter | Read candidate files and local Git records for the worker |

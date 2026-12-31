@@ -121,6 +121,23 @@ test('workers accept only registered jobs at the exact trusted and source revisi
   assert.throws(() => prepareContext(state, input), /registered/);
 });
 
+test('registered check dispatch rejects the wrong kind and stale inputs locally and in a target', () => {
+  for (const target of [undefined, { id: 42, repository: 'octo/app' }]) {
+    for (const kind of [undefined, 'spec_change', 'build'] as const) {
+      const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40), 'main', 'b'.repeat(40), target);
+      state.kind = kind;
+      enterPreflight(state, 'baseline', 'researching');
+      const job = startJob(state, 'scan', '2026-09-08T12:00:00Z');
+      const input = { issue: 123, job: job.id, sourceSha: job.inputSha, controlSha: job.controlSha, stage: job.stage, kind: kind ?? 'delivery' };
+      prepareContext(state, input);
+      for (const stale of [{ job: '123-2' }, { sourceSha: job.controlSha }, { controlSha: job.inputSha },
+        { kind: kind === 'spec_change' ? 'delivery' : 'spec_change' }]) {
+        assert.throws(() => prepareContext(state, { ...input, ...stale }), /registered/);
+      }
+    }
+  }
+});
+
 test('prepare entry point rejects untrusted workflow identity before creating context', () => {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-prepare-'));
   const script = resolve('src/worker.ts');
@@ -256,6 +273,13 @@ globalThis.fetch = async (input, init) => {
     const preflight = execute('preflight', preflightState, { SDLC_JOB: probe.id, SDLC_STAGE: 'scan' });
     assert.equal(preflight.result.status, 0, preflight.result.stderr);
     assert.equal(readFileSync(preflight.output, 'utf8'), `base_sha=${sourceSha}\nscan_sha=${probe.probeSha}\nmeasure_baseline=true\n`);
+    const scanInput = { SDLC_JOB: probe.id, SDLC_STAGE: 'scan', SDLC_KIND: 'delivery' };
+    const registered = execute('registered', preflightState, scanInput);
+    assert.equal(registered.result.status, 0, registered.result.stderr);
+    assert.match(readFileSync(registered.output, 'utf8'), /kind=delivery\nscanners=\["audit","secrets"\]\ncodeql=true\nvalidation=tests\n/);
+    const wrong = execute('wrong-kind', preflightState, { ...scanInput, SDLC_KIND: 'spec_change' });
+    assert.notEqual(wrong.result.status, 0);
+    assert.match(wrong.result.stderr, /registered/);
     const invalidLimit = execute('invalid-limit', state, { SDLC_AIC_CREDIT_LIMIT: '0' });
     assert.notEqual(invalidLimit.result.status, 0);
     assert.match(invalidLimit.result.stderr, /SDLC_AIC_CREDIT_LIMIT/);
@@ -542,6 +566,43 @@ globalThis.fetch = async (input, init) => {
         assert.equal(blocker.scope, 'repository');
       }
     }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('check results use the verified kind, not the dispatch kind or the last scanner to finish', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-kind-'));
+  const audit = join(directory, 'audit-outputs.json');
+  const ok = { result: 'success' };
+  const execute = (kind: string, stage: string, results: object, target = '') => {
+    const result = spawnSync(process.execPath, [resolve('src/worker.ts'), 'checks'], { cwd: directory, encoding: 'utf8', env: {
+      ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: stage, SDLC_KIND: kind,
+      SDLC_TARGET_ID: target, SDLC_CHECK_RESULTS: JSON.stringify(results), SDLC_AUDIT_OUTPUTS: audit,
+    } });
+    if (result.status !== 0) throw new Error(result.stderr);
+    return JSON.parse(readFileSync(join(directory, '.sdlc-output/result.json'), 'utf8'));
+  };
+  try {
+    for (const target of ['', '42']) {
+      const prepare = { ...ok, outputs: { kind: 'spec_change' } };
+      const inputs = { prepare, ...(target ? { source: ok } : {}) };
+      const report = execute('spec_change', 'scan', { ...inputs, security: ok }, target);
+      assert.equal(report.outcome, 'pass');
+      assert.equal(report.kind, 'spec_change');
+      assert.equal(execute('spec_change', 'scan', { ...inputs, security: { result: 'skipped' } }, target).outcome, 'changes_requested');
+      assert.equal(execute('spec_change', 'validate', inputs, target).outcome, 'changes_requested');
+      assert.equal(execute('spec_change', 'validate', { ...inputs, tests: ok }, target).summary, 'Spec check passed.');
+      assert.throws(() => execute('delivery', 'scan', { ...inputs, security: ok }, target), /kind does not match/);
+      assert.throws(() => execute('spec_change', 'scan', { prepare: ok, security: ok }, target), /kind does not match/);
+      const build = { ...inputs, prepare: { ...ok, outputs: { kind: 'build' } }, tests: ok };
+      assert.match(execute('build', 'validate', build, target).summary, /traceability/);
+      assert.equal(execute('build', 'validate', { ...build, traceability: ok }, target).outcome, 'pass');
+    }
+    writeFileSync(audit, JSON.stringify({ diagnostics: JSON.stringify('Audit failed first') }));
+    const security = { result: 'failure', outputs: { diagnostics: JSON.stringify('Secret scan failed') } };
+    const report = execute('delivery', 'scan', { prepare: { ...ok, outputs: { kind: 'delivery' } }, codeql: ok, security });
+    assert.equal(report.outcome, 'changes_requested');
+    assert.match(report.summary, /Audit failed first/);
+    assert.doesNotMatch(report.summary, /Secret scan failed/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

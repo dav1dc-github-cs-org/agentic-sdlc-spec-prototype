@@ -13,9 +13,10 @@ import { activeDecisions, assertPublishable, formatObservedModels, validBranch, 
 import { RetryablePlatformError, type Baseline, type Comment, type Issue, type Platform, type RecordState, type Run } from './controller.ts';
 import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
+import { checkJobs, isCheck, profileFor } from './profiles.ts';
 
 export function workerFile(job: Pick<Job, 'stage'>): string {
-  return ['scan', 'validate', 'integrate'].includes(job.stage) ? 'sdlc-checks.yml' : 'sdlc-agent.lock.yml';
+  return isCheck(job.stage) ? 'sdlc-checks.yml' : 'sdlc-agent.lock.yml';
 }
 
 export function decodeReportArchive(bytes: Uint8Array): Report {
@@ -514,7 +515,8 @@ export class GitHub implements Platform {
 
   async dispatch(job: Job, state: Lifecycle): Promise<void> {
     if (!this.ownsState(state)) throw new Error('State identity mismatch');
-    if (state.kind === 'spec_change' && ['scan', 'validate', 'review'].includes(job.stage)) {
+    const profile = profileFor(state.kind);
+    if (profile.kind === 'spec_change' && profile.publication.some(stage => stage === job.stage)) {
       if (job.inputSha !== state.headSha) throw new Error('Spec gate source changed');
       await this.checkSpecCandidate(state);
     }
@@ -523,6 +525,7 @@ export class GitHub implements Platform {
       ref: this.target ? (await this.controlRevision()).branch : state.baseBranch,
       inputs: { issue: String(state.issueNumber), job: job.id,
         source_sha: job.inputSha, control_sha: job.controlSha, stage: job.stage,
+        ...(isCheck(job.stage) ? { kind: profile.kind } : {}),
         ...(this.target ? { target_id: String(this.target.id), target_owner: this.scope.owner, target_name: this.scope.repo } : {}) },
     });
   }
@@ -546,23 +549,37 @@ export class GitHub implements Platform {
     await this.controlApi.actions.cancelWorkflowRun({ ...this.control, run_id: runId });
   }
 
-  async report(run: Run, job: Job): Promise<Report> {
-    if (['scan', 'validate', 'integrate'].includes(job.stage)) {
+  async report(run: Run, job: Job, kind?: Lifecycle['kind']): Promise<Report> {
+    let unsuccessful: string[] = [];
+    if (isCheck(job.stage)) {
       const jobs = await this.controlApi.paginate(this.controlApi.actions.listJobsForWorkflowRun, {
         ...this.control, run_id: run.id, filter: 'latest', per_page: 100,
       });
-      const result = jobs.find(item => item.name === 'SDLC Check Result');
-      if (!result) throw new RetryablePlatformError('The trusted check-result job is not available yet');
-      if (result.conclusion !== 'success') {
+      const succeeded = (name: string) => {
+        const matches = jobs.filter(item => item.name === name);
+        return matches.length === 1 && matches[0]!.conclusion === 'success';
+      };
+      if (!jobs.some(item => item.name === 'SDLC Check Result')) {
+        throw new RetryablePlatformError('The trusted check-result job is not available yet');
+      }
+      if (!succeeded('SDLC Check Result')) {
         throw new Error('The trusted check-result job did not complete successfully');
       }
+      unsuccessful = checkJobs(profileFor(kind), job.stage, !!this.target).jobs.filter(name => !succeeded(name));
     }
     const artifacts = await this.controlApi.paginate(this.controlApi.actions.listWorkflowRunArtifacts, { ...this.control, run_id: run.id, per_page: 100 });
     const matches = artifacts.filter(artifact => artifact.name === 'sdlc-result' && !artifact.expired);
     if (!matches.length) throw new RetryablePlatformError('The worker artifact is not available yet');
     if (matches.length !== 1 || matches[0]!.size_in_bytes > 2_000_000) throw new Error('Duplicate or oversized worker artifact');
     const response = await this.controlApi.actions.downloadArtifact({ ...this.control, artifact_id: matches[0]!.id, archive_format: 'zip' });
-    return decodeReportArchive(new Uint8Array(response.data as ArrayBuffer));
+    const report = decodeReportArchive(new Uint8Array(response.data as ArrayBuffer));
+    if (isCheck(job.stage)) {
+      if (report.kind !== profileFor(kind).kind) throw new Error('Check kind does not match registered lifecycle');
+      if (report.outcome === 'pass' && unsuccessful.length) {
+        throw new Error(`Missing successful check jobs: ${unsuccessful.join(', ')}`);
+      }
+    }
+    return report;
   }
 
   async cost(run: Run, job: JobIdentity): Promise<Cost & { runnerMs: number }> {
@@ -575,7 +592,7 @@ export class GitHub implements Platform {
       const completed = Date.parse(item.completed_at ?? '');
       return total + (completed > started ? completed - started : 0);
     }, 0);
-    if (['scan', 'validate', 'integrate'].includes(job.stage)) return { runnerMs, credits: 0, preempted: false };
+    if (isCheck(job.stage)) return { runnerMs, credits: 0, preempted: false };
     const artifacts = await this.controlApi.paginate(this.controlApi.actions.listWorkflowRunArtifacts, {
       ...this.control, run_id: run.id, per_page: 100,
     });

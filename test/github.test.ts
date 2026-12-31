@@ -630,6 +630,63 @@ test('failed check workflows need a successful trusted result job before their a
   await assert.rejects(github.report({ id: 1, status: 'completed', conclusion: 'failure', url: 'https://github.com/run/1' }, job), /trusted check-result/);
 });
 
+test('only positive check jobs for the registered kind can authenticate a pass locally or in a target', async () => {
+  const run = { id: 8, status: 'completed', conclusion: 'success', url: 'https://github.com/owner/repo/actions/runs/8' };
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  for (const target of [undefined, { id: 42, repository: 'octo/app' }]) {
+    for (const [kind, stage, checks] of [
+      [undefined, 'scan', ['codeql', 'audit', 'secrets']], ['spec_change', 'scan', ['secrets']],
+      ['spec_change', 'validate', ['spec-check']], ['build', 'validate', ['tests', 'traceability']],
+    ] as const) {
+      const state = kind === 'spec_change' ? publishableSpec() : publishable();
+      state.kind = kind;
+      state.target = target;
+      state.phase = stage === 'scan' ? 'scanning' : 'validating';
+      state.evidence = [];
+      const job = startJob(state, stage, '2026-09-08T12:00:00Z');
+      const names = ['SDLC Check Result', 'prepare', ...target ? ['source / source'] : [], ...checks];
+      let jobs = names.map(name => ({ name, conclusion: 'success' }));
+      const report = { jobId: job.id, inputSha: job.inputSha, kind: kind ?? 'delivery', outcome: 'pass', summary: 'Done' };
+      const control = api((_method, path, body) => {
+        if (path === '/repos/owner/repo') return { default_branch: 'main' };
+        if (path.endsWith('/git/ref/heads/main')) return { object: { sha: job.controlSha } };
+        const source = `/repos/${target?.repository ?? 'owner/repo'}/git`;
+        if (path.startsWith(`${source}/commits/`)) return { tree: { sha: path.endsWith(baseSha) ? baseSha : newSha } };
+        if (path.startsWith(`${source}/trees/`)) return { truncated: false, tree: path.endsWith(baseSha) ? [] :
+          [{ path: 'specs/012-notes/spec.md', type: 'blob', mode: '100644', sha: newSha }] };
+        if (path.endsWith('/sdlc-checks.yml/dispatches')) {
+          assert.equal((body.inputs as Record<string, string>).kind, kind ?? 'delivery');
+          return new Response(null, { status: 204 });
+        }
+        if (path.endsWith('/jobs')) return { total_count: jobs.length, jobs };
+        if (path.endsWith('/artifacts')) return { total_count: 1, artifacts: [{ id: 9, name: 'sdlc-result', size_in_bytes: 300 }] };
+        if (path.endsWith('/artifacts/9/zip')) {
+          return new Response(Buffer.from(zipSync({ 'result.json': strToU8(JSON.stringify(report)) })),
+            { headers: { 'content-type': 'application/zip' } });
+        }
+        throw new Error(`Unexpected request ${path}`);
+      });
+      const github = new GitHub('owner/repo', enabled, 'sdlc[bot]', control, 'auto', target && { ...target, api: control });
+      await github.dispatch(job, state);
+      assert.equal((await github.report(run, job, state.kind)).outcome, 'pass');
+      for (const name of names.slice(1)) {
+        const complete = jobs;
+        jobs = jobs.filter(item => item.name !== name);
+        await assert.rejects(github.report(run, job, state.kind), /Missing successful/);
+        for (const conclusion of ['skipped', 'cancelled', 'failure']) {
+          jobs = complete.map(item => item.name === name ? { name, conclusion } : item);
+          await assert.rejects(github.report(run, job, state.kind), /Missing successful/);
+        }
+        jobs = complete;
+      }
+      report.kind = kind === 'build' ? 'spec_change' : 'build';
+      await assert.rejects(github.report(run, job, state.kind), /kind/);
+      Reflect.deleteProperty(report, 'kind');
+      await assert.rejects(github.report(run, job, state.kind), /kind/);
+    }
+  }
+});
+
 test('completed runs remain retryable while their result artifact is not yet visible', async () => {
   const { job } = active();
   const github = new GitHub('owner/repo', policy, 'sdlc[bot]', api(() => ({ total_count: 0, artifacts: [] })));
@@ -1488,7 +1545,7 @@ test('only the exact configured build manifest is exempt from trusted .sdlc move
   }
 });
 
-test('spec gate dispatch and publication reject a cumulative change outside the approved feature', async () => {
+function publishableSpec() {
   const state = publishable();
   state.kind = 'spec_change';
   state.spec = { changeType: 'feature', features: ['012', '013'], allocation: {} };
@@ -1497,6 +1554,13 @@ test('spec gate dispatch and publication reject a cumulative change outside the 
     baseHash: digest('original'), contentHash: digest('changed') }]);
   state.approval!.planHash = state.plan.hash;
   state.branch = branchFor(state.kind, 123, 1);
+  state.evidence = (['scan', 'validate', 'review'] as const).map(stage =>
+    ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha }));
+  return state;
+}
+
+test('spec gate dispatch and publication reject a cumulative change outside the approved feature', async () => {
+  const state = publishableSpec();
   const enabled = policySchema.parse({ ...policy, spec: {} });
   let dispatches = 0;
   let extra = true;

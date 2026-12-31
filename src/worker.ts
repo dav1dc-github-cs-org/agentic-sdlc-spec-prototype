@@ -1,6 +1,6 @@
 import { Octokit } from '@octokit/rest';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, closeSync, constants, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, constants, existsSync, fstatSync, ftruncateSync, mkdirSync, openSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -14,6 +14,7 @@ import { feedbackFixes } from './feedback.ts';
 import { GitHub } from './github.ts';
 import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
   type TargetRef } from './lifecycle.ts';
+import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory,
   verifyManifest, workerTarget } from './source.ts';
 import { checkSpecSnapshot, specIssue, type SpecIssue } from './spec.ts';
@@ -23,17 +24,28 @@ import { registryPath } from './targets.ts';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 export function prepareContext(state: Lifecycle, input: {
-  issue: number; job: string; sourceSha: string; controlSha: string; stage: string;
+  issue: number; job: string; sourceSha: string; controlSha: string; stage: string; kind?: string;
 }): void {
   const job = state.job;
   if (!job || state.issueNumber !== input.issue || job.id !== input.job ||
       job.inputSha !== input.sourceSha || state.headSha !== input.sourceSha ||
       job.controlSha !== input.controlSha || state.controlSha !== input.controlSha || job.stage !== input.stage ||
+      input.kind !== undefined && input.kind !== profileFor(state.kind).kind ||
       ['paused', 'cancelled', 'blocked', 'merged', 'pr_open'].includes(state.phase)) {
     throw new Error('Dispatch does not match a runnable registered job');
   }
   if (job.executionHash !== undefined && job.executionHash !== executionHash(state)) throw new Error('Execution breakdown changed');
   assertJobAuthorization(state, job);
+}
+
+export function readPersona(directory: string, stage: Stage, kind: LifecycleKind): string {
+  if (!profileFor(kind).agents.includes(stage)) throw new Error('No agent for the registered stage');
+  try {
+    return readFileSync(join(directory, `${stage}.${kind}.agent.md`), 'utf8');
+  } catch (error) {
+    if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    return readFileSync(join(directory, `${stage}.agent.md`), 'utf8');
+  }
 }
 
 export function collectChanges(source: string, sha: string, stage: Stage, policy: Policy, kind: LifecycleKind, context: ChangeContext): Change[] {
@@ -126,7 +138,7 @@ function workerInput() {
   const input = {
     issue: z.coerce.number().int().positive().parse(process.env.SDLC_ISSUE), job: process.env.SDLC_JOB ?? '',
     sourceSha: shaSchema.parse(process.env.SDLC_SOURCE_SHA), controlSha: shaSchema.parse(process.env.SDLC_CONTROL_SHA),
-    stage: process.env.SDLC_STAGE ?? '',
+    stage: process.env.SDLC_STAGE ?? '', kind: process.env.SDLC_KIND,
   };
   if (process.env.GITHUB_SHA !== input.controlSha || process.env.GITHUB_ACTOR !== process.env.SDLC_BOT_LOGIN) {
     throw new Error('Worker must run the trusted workflow revision under the controller App identity');
@@ -154,13 +166,23 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   prepareContext(record.state, input);
   const baselineTests = target ? sourceManifest(record.state, target, input, policy) : await github.baselineTests(record.state);
   const job = record.state.job!;
+  const profile = profileFor(record.state.kind);
+  if (isCheck(job.stage) && (input.kind ?? 'delivery') !== profile.kind) throw new Error('Missing registered check kind');
   const capabilities = describeCapabilities(job.stage, policy, ...changeAuthority(record.state, baselineTests),
     currentBaselineCoverage(record.state, job.controlSha));
   // Only a baseline preflight measures coverage, and only of the probed baseline that it scans.
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT,
     `base_sha=${shaSchema.parse(record.state.baseSha)}\nscan_sha=${job.probeSha ?? input.sourceSha}\n` +
-    `measure_baseline=${job.purpose === 'baseline_preflight'}\n`);
+    `measure_baseline=${job.purpose === 'baseline_preflight' && profile.preflight !== 'spec'}\n`);
+  if (process.env.GITHUB_OUTPUT && input.kind !== undefined) {
+    const scanners = profile.scan.filter(scanner => scanner !== 'codeql');
+    appendFileSync(process.env.GITHUB_OUTPUT, `kind=${profile.kind}\nscanners=${JSON.stringify(scanners)}\n` +
+      `codeql=${profile.scan.includes('codeql')}\nvalidation=${profile.validate[0]}\n`);
+  }
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
+  if (!isCheck(job.stage)) {
+    writeFileSync(join(workspace, '.sdlc-persona.md'), readPersona(join(root, '.github/agents'), job.stage, profile.kind));
+  }
   if (record.state.job!.purpose === 'dependency_repair') {
     const changes = dependencyChanges(record.state, policy).filter(change => !record.state.dependencyPatches?.some(patch =>
       patch.path === change.path && patch.planHash === record.state.plan?.hash));
@@ -248,16 +270,19 @@ function acceptsBlocker(reporter: Reporter, blocker: Blocker): boolean {
 function checks(): void {
   const jobId = process.env.SDLC_JOB;
   const inputSha = process.env.SDLC_SOURCE_SHA;
-  const stage = process.env.SDLC_STAGE;
-  if (!['scan', 'validate', 'integrate'].includes(stage ?? '')) throw new Error('Unexpected check stage');
+  const stage = process.env.SDLC_STAGE ?? '';
+  if (!isCheck(stage)) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
-    result?: string; outputs?: { diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string; advisories?: string };
+    result?: string; outputs?: { kind?: string; diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string; advisories?: string };
   }>;
+  const profile = profileFor(z.enum(lifecycleKinds).parse(results.prepare?.outputs?.kind ?? 'delivery'));
+  if (process.env.SDLC_KIND !== undefined && process.env.SDLC_KIND !== results.prepare?.outputs?.kind) {
+    throw new Error('Check kind does not match the registered profile');
+  }
   // A foreign target's Reader-zone source job fetches its code and computes its integration; nothing else may reach it.
   const target = Boolean(process.env.SDLC_TARGET_ID);
   const integrationJob = target ? 'source' : 'integration';
-  const required = [...(target ? ['source'] : []), 'prepare',
-    ...stage === 'scan' ? ['codeql', 'security'] : stage === 'integrate' ? target ? [] : ['integration'] : ['tests']];
+  const { required } = checkJobs(profile, stage, target);
   const failed = required.filter(name => results[name]?.result !== 'success');
   const integrationHash = stage === 'integrate' ? results[integrationJob]?.outputs?.integration_hash : undefined;
   if (stage === 'integrate' && !failed.length && !/^[a-f0-9]{64}$/.test(integrationHash ?? '')) {
@@ -267,9 +292,16 @@ function checks(): void {
   // may report through them.
   // A security finding waits for a maintainer, so it precedes a CodeQL repair of a candidate that must change anyway.
   const reporters: Reporter[] = [];
-  if (stage === 'scan' && results.security?.result === 'failure') reporters.push('security');
+  if (stage === 'scan' && results.security?.result === 'failure') {
+    const audit = process.env.SDLC_AUDIT_OUTPUTS;
+    if (profile.scan.includes('audit') && audit && existsSync(audit)) {
+      results.security.outputs = z.object({ diagnostics: z.string().optional(), blocker: z.string().optional() })
+        .parse(JSON.parse(readFileSync(audit, 'utf8')));
+    }
+    reporters.push('security');
+  }
   if (failed.includes('codeql')) reporters.push('codeql');
-  if (stage === 'validate' && results.tests?.result === 'failure') reporters.push('tests');
+  if (stage === 'validate' && profile.validate.includes('tests') && results.tests?.result === 'failure') reporters.push('tests');
   let diagnostics = '';
   for (const reporter of reporters) {
     const encoded = results[reporter]?.outputs?.diagnostics;
@@ -300,17 +332,20 @@ function checks(): void {
   // The optional coverage job runs only baseline code. Its numbers are agent context: they never decide this result.
   let baselineCoverage: z.infer<typeof coverageNumbersSchema> | undefined;
   const measured = results.coverage?.outputs?.coverage;
-  if (stage === 'scan' && !failed.length && results.coverage?.result === 'success' && measured && measured.length <= 200) {
+  if (stage === 'scan' && profile.preflight !== 'spec' && !failed.length && results.coverage?.result === 'success' && measured && measured.length <= 200) {
     try { baselineCoverage = coverageNumbersSchema.parse(JSON.parse(measured)); } catch { /* Malformed numbers add no context. */ }
   }
-  const advisories = !failed.length && stage === 'scan' && results.codeql?.outputs?.advisories;
+  const advisories = !failed.length && stage === 'scan' && profile.scan.includes('codeql') && results.codeql?.outputs?.advisories;
   const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-  const report = reportSchema.parse({ jobId, inputSha,
+  const success = {
+    scan: profile.scan.includes('codeql') ? 'CodeQL, dependency audit, and secret scanning passed.' : 'Secret scanning passed.',
+    integrate: 'Approved baseline and retained feature trees were integrated without overlapping changes.',
+    validate: profile.validate.includes('spec-check') ? 'Spec check passed.' :
+      'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
+  };
+  const report = reportSchema.parse({ jobId, inputSha, kind: profile.kind,
     outcome: failed.length ? 'changes_requested' : 'pass',
-    summary: failed.length ? `Required checks failed or did not run: ${failed.join(', ')}. Inspect ${url}.${diagnostics}` :
-      stage === 'scan' ? 'CodeQL, dependency audit, and secret scanning passed.' :
-        stage === 'integrate' ? 'Approved baseline and retained feature trees were integrated without overlapping changes.' :
-        'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
+    summary: failed.length ? `Required checks failed or did not run: ${failed.join(', ')}. Inspect ${url}.${diagnostics}` : success[stage],
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
     ...(baselineCoverage ? { baselineCoverage } : {}),
     ...(advisories ? { advisories: advisoriesSchema.parse(JSON.parse(advisories)) } : {}),

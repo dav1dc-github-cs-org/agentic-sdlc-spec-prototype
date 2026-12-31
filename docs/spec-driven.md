@@ -720,6 +720,11 @@ merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
 
 ### Pipeline profiles
 
+[Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
+preflight, synthesized work and publication gates. Only `delivery` starts at
+intake today. The other columns describe the profiles for later intake,
+spec checks and build work. A missing implementation cannot satisfy a gate.
+
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |
 | Preflight | Code scan and coverage | Deterministic spec baseline check | Snapshot, test conflicts, code scan and coverage |
@@ -740,6 +745,21 @@ success for the registered job, kind, approved plan, trusted workflow
 revision, source commit, and applicable snapshot. A skipped, missing, stale,
 or wrong-kind result does not pass. A new head or snapshot invalidates prior
 evidence. Keep gate evidence in the PR, the `SDLC / Complete` check, and state.
+
+The worker resolves a role from the trusted control checkout. It reads
+`control/.github/agents/<stage>.<kind>.agent.md` first. If the file is absent,
+it reads `control/.github/agents/<stage>.agent.md`. It writes the selected
+instructions to `.sdlc-persona.md` in the workspace. A missing kind means
+`delivery`. Analyze and convergence use `review`, not new stages. A spec
+change uses `validate` for the `spec-check` command, not the test suite.
+
+The checks workflow verifies its `kind` input against registered state before
+selecting jobs. For `scan`, the worker selects individual audit and secret
+scan jobs. For `validate`, it selects the validator. The result job checks
+the required job conclusions and returns the verified kind. The controller
+checks the kind again and requires a successful job for each selected check,
+including each scanner in the matrix. A target also needs the Reader job.
+The build profile requires traceability even before that job is available.
 
 ## Authority
 

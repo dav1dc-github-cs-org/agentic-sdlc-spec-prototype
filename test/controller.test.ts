@@ -11,6 +11,7 @@ import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Chang
 import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
 import { adoptControlRevision, branchFor, createLifecycle, currentBaselineCoverage, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import type { LockOwner } from '../src/locks.ts';
+import { approvePlan, makePlan } from '../src/domain.ts';
 import { fileDigest } from '../src/dependencies.ts';
 
 const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
@@ -311,6 +312,57 @@ function intake(platform: FakePlatform, actor = 'maintainer'): Intake {
     title: platform.input.title, body: platform.input.body };
 }
 
+test('registered spec gates survive interruption and reject stale or wrong-kind results before publication', async () => {
+  for (const target of [undefined, { id: 42, repository: 'octo/app' }]) {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, policy);
+    const state = createLifecycle(123, 'requester', 'Feature\n\nImplement a feature', baseSha, 'main', baseSha, target);
+    state.kind = 'spec_change';
+    state.branch = branchFor(state.kind, 123, 1);
+    state.spec = { changeType: 'feature', features: ['012'], allocation: { 'NEW-1': 'REQ-012-001' } };
+    state.plan = makePlan('Update the spec', 0);
+    state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1, authorized: true,
+      actor: 'requester', commentId: 1, at: '2026-09-08T12:00:00Z' });
+    state.tasks = [{ id: 'update-specs', title: 'Spec', description: 'Write spec', acceptance: ['Updated'], dependsOn: [], completed: true }];
+    state.headSha = 'b'.repeat(40);
+    state.phase = 'scanning';
+    await platform.save({ state });
+    await controller.tick(123);
+    const current = () => platform.stored!.state;
+    assert.equal(current().job?.stage, 'scan');
+    assert.match(platform.outputs.get('status')!, /Controls \(spec_change\)/);
+    assert.doesNotMatch(platform.outputs.get('status')!, /\/sdlc amend/);
+    platform.finish({ kind: 'delivery' });
+    await controller.tick(123);
+    assert.equal(current().evidence.length, 0);
+    assert.equal(current().job?.stage, 'scan');
+    platform.finish({ kind: 'spec_change' });
+    await controller.tick(123);
+    assert.equal(current().job?.stage, 'validate');
+    const interrupted = current().job!;
+    platform.reply('/sdlc pause');
+    await controller.tick(123);
+    assert.equal(current().phase, 'paused');
+    platform.reply('/sdlc resume', 'maintainer');
+    await controller.tick(123);
+    assert.notEqual(current().job?.id, interrupted.id);
+    platform.finish({ kind: 'spec_change', jobId: interrupted.id });
+    await controller.tick(123);
+    assert.deepEqual(current().evidence.map(item => item.stage), ['scan']);
+    assert.equal(current().job?.stage, 'validate');
+    platform.finish({ kind: 'spec_change' });
+    await controller.tick(123);
+    assert.equal(current().job?.stage, 'review');
+    assert.equal(platform.published, 0);
+    platform.finish();
+    await controller.tick(123);
+    assert.deepEqual(current().evidence.map(item => item.stage), ['scan', 'validate', 'review']);
+    assert.equal(platform.published, 1);
+    assert.equal(platform.linked, 0);
+    assert.equal(current().tasks[0]!.issueNumber, undefined);
+  }
+});
+
 async function planned() {
   const platform = new FakePlatform();
   const controller = new Controller(platform, policy);
@@ -407,8 +459,8 @@ test('cancel after a lost PR acknowledgement preserves the lock until the recove
     state.job = undefined;
     state.headSha = 'b'.repeat(40);
     state.tasks = [{ id: 'spec', title: 'Spec', description: 'Write it', acceptance: ['Works'], dependsOn: [], completed: true }];
-    state.evidence = (['scan', 'security', 'test', 'validate', 'document', 'review'] as const).map(stage =>
-      ({ stage, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha }));
+    state.evidence = (['scan', 'validate', 'review'] as const).map(stage =>
+      ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha }));
   });
   const publish = platform.publish.bind(platform);
   platform.publish = async state => {

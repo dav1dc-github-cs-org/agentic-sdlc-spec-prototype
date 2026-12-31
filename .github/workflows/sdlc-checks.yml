@@ -25,6 +25,11 @@ on:
         required: true
         type: choice
         options: [scan, validate, integrate]
+      kind:
+        description: Must match the registered lifecycle
+        required: true
+        type: choice
+        options: [delivery, spec_change, build]
       target_id:
         description: Registered target repository ID, empty for this repository
         required: false
@@ -78,6 +83,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
+      kind: ${{ steps.context.outputs.kind }}
+      scanners: ${{ steps.context.outputs.scanners }}
+      codeql: ${{ steps.context.outputs.codeql }}
+      validation: ${{ steps.context.outputs.validation }}
       base_sha: ${{ steps.context.outputs.base_sha }}
       scan_sha: ${{ steps.context.outputs.scan_sha }}
       measure_baseline: ${{ steps.context.outputs.measure_baseline }}
@@ -105,6 +114,7 @@ jobs:
           SDLC_SOURCE_SHA: ${{ inputs.source_sha }}
           SDLC_CONTROL_SHA: ${{ inputs.control_sha }}
           SDLC_STAGE: ${{ inputs.stage }}
+          SDLC_KIND: ${{ inputs.kind }}
           SDLC_TARGET_ID: ${{ inputs.target_id }}
           SDLC_TARGET_OWNER: ${{ inputs.target_owner }}
           SDLC_TARGET_NAME: ${{ inputs.target_name }}
@@ -118,7 +128,7 @@ jobs:
   codeql:
     needs: prepare
     # Explicit: a skipped source ancestor would otherwise skip this job.
-    if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'scan'"
+    if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'scan' && needs.prepare.outputs.codeql == 'true'"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     outputs:
@@ -181,10 +191,14 @@ jobs:
   security:
     needs: prepare
     if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'scan'"
+    name: ${{ matrix.scanner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        scanner: ${{ fromJSON(needs.prepare.outputs.scanners) }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    # Neither scanner runs source code. The first failed scanner step reports here; the result job accepts only an
-    # audit blocker that names the lockfile or a credential blocker that waits for a maintainer.
+    # The controller checks each selected scanner job, not just the matrix conclusion.
     outputs:
       diagnostics: ${{ steps.audit.outputs.diagnostics || steps.secrets.outputs.diagnostics }}
       blocker: ${{ steps.audit.outputs.blocker || steps.secrets.outputs.blocker }}
@@ -218,13 +232,16 @@ jobs:
         env:
           SCAN_SHA: ${{ needs.prepare.outputs.scan_sha }}
       - name: Verify approved dependency bytes or stage preflight artifacts
+        if: needs.prepare.outputs.codeql == 'true'
         run: node control/src/worker.ts dependencies
       - name: Check dependencies against the advisory database
+        if: matrix.scanner == 'audit'
         id: audit
         run: |
           npm --prefix source audit --ignore-scripts --package-lock-only --audit-level=high --json > "$RUNNER_TEMP/audit.json" || true
           node control/src/validate.ts audit "$RUNNER_TEMP/audit.json" source
       - name: Install checksum-pinned secret scanner
+        if: matrix.scanner == 'secrets'
         run: |
           curl --fail --silent --show-error --location --retry 3 \
             https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz \
@@ -232,6 +249,7 @@ jobs:
           printf '%s  %s\n' '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb' "$RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check -
           tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
       - name: Detect secrets without source-controlled suppressions
+        if: matrix.scanner == 'secrets'
         id: secrets
         run: |
           status=0
@@ -241,10 +259,28 @@ jobs:
           # The validator classifies the redacted findings first; any scanner failure still fails the step.
           node control/src/validate.ts secrets "$RUNNER_TEMP/secrets.json" source
           exit "$status"
+      - name: Require the selected scanner to have run
+        if: >-
+          success() && !(matrix.scanner == 'audit' && steps.audit.outcome == 'success' ||
+          matrix.scanner == 'secrets' && steps.secrets.outcome == 'success')
+        run: exit 1
+      # Matrix outputs have no ordering. Preserve the audit's diagnostic priority
+      # even if both scanners fail and the secret scan finishes last.
+      - name: Save failed audit diagnostics
+        if: failure() && steps.audit.outcome == 'failure'
+        run: printf '%s' "$AUDIT_OUTPUTS" > "$RUNNER_TEMP/audit-outputs.json"
+        env:
+          AUDIT_OUTPUTS: ${{ toJSON(steps.audit.outputs) }}
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: failure() && steps.audit.outcome == 'failure'
+        with:
+          name: sdlc-audit-failure
+          path: ${{ runner.temp }}/audit-outputs.json
+          retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always()
         with:
-          name: sdlc-security
+          name: ${{ matrix.scanner == 'audit' && 'sdlc-audit' || 'sdlc-security' }}
           path: |
             ${{ runner.temp }}/audit.json
             ${{ runner.temp }}/secrets.json
@@ -298,6 +334,7 @@ jobs:
   tests:
     needs: prepare
     if: "!cancelled() && needs.prepare.result == 'success' && inputs.stage == 'validate'"
+    name: ${{ needs.prepare.outputs.validation }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Candidate code runs in this job's test sandbox and writes the test report that these outputs parse, so the check
@@ -341,17 +378,30 @@ jobs:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
           SOURCE_SHA: ${{ inputs.source_sha }}
       - name: Install dependencies without lifecycle scripts
+        if: needs.prepare.outputs.validation == 'tests'
         run: |
           npm ci --ignore-scripts --prefix baseline
           npm ci --ignore-scripts --prefix source
       - name: Execute baseline and candidate tests in the test sandbox under immutable coverage policy
+        if: needs.prepare.outputs.validation == 'tests'
         id: suite
         run: node control/src/validate.ts tests source baseline
         env:
           SDLC_COVERAGE_DIR: ${{ runner.temp }}/coverage
           SDLC_TEST_USER: sdlc-test
+      - name: Check the complete candidate spec against the registered baseline
+        id: spec
+        if: needs.prepare.outputs.validation == 'spec-check'
+        run: node control/src/worker.ts spec-check --source source --baseline baseline --base "$BASE_SHA"
+        env:
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+      - name: Require the selected validator to have run
+        if: >-
+          success() && !(needs.prepare.outputs.validation == 'tests' && steps.suite.outcome == 'success' ||
+          needs.prepare.outputs.validation == 'spec-check' && steps.spec.outcome == 'success')
+        run: exit 1
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
-        if: always()
+        if: always() && needs.prepare.outputs.validation == 'tests'
         with:
           name: sdlc-coverage
           path: ${{ runner.temp }}/coverage
@@ -398,14 +448,22 @@ jobs:
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: "!cancelled() && needs.security.result == 'failure' && contains(fromJSON(needs.prepare.outputs.scanners), 'audit')"
+        with:
+          pattern: sdlc-audit-failure
+          path: ${{ runner.temp }}/sdlc-audit
+          merge-multiple: true
       - name: Produce the machine-verified result
         run: node src/worker.ts checks
         env:
           SDLC_JOB: ${{ inputs.job }}
           SDLC_SOURCE_SHA: ${{ inputs.source_sha }}
           SDLC_STAGE: ${{ inputs.stage }}
+          SDLC_KIND: ${{ inputs.kind }}
           SDLC_TARGET_ID: ${{ inputs.target_id }}
           SDLC_CHECK_RESULTS: ${{ toJSON(needs) }}
+          SDLC_AUDIT_OUTPUTS: ${{ runner.temp }}/sdlc-audit/audit-outputs.json
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: sdlc-result

@@ -1,16 +1,10 @@
 import { digest, planHash, type Approval, type Phase, type Plan } from './domain.ts';
 import type { Advisories, Amendment, AmendmentDecision, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
+import { profileFor, stageForPhase, stagePhases, usagePersona, type Stage } from './profiles.ts';
 
-export type Stage = 'research' | 'decompose' | 'code' | 'scan' | 'security' | 'test' | 'validate' | 'document' | 'review' | 'integrate' | 'maintain';
+export type { Stage } from './profiles.ts';
 const delegatedDecisionStages: readonly Stage[] = ['decompose', 'code', 'security', 'test', 'document', 'review'];
-const publicationStages = ['scan', 'security', 'test', 'validate', 'document', 'review'] as const;
-const publicationPhases: Record<typeof publicationStages[number], Phase> = {
-  scan: 'scanning', security: 'security', test: 'testing', validate: 'validating', document: 'documenting', review: 'reviewing',
-};
-const phases: Record<Stage, Phase> = {
-  ...publicationPhases, research: 'researching', decompose: 'decomposing', code: 'coding', integrate: 'integrating', maintain: 'maintaining',
-};
 
 export interface Task {
   id: string;
@@ -85,6 +79,7 @@ export interface UsageRecord {
 
 export interface Evidence {
   stage: Stage;
+  kind?: Lifecycle['kind'];
   sha: string;
   jobId: string;
   runId: number;
@@ -161,7 +156,7 @@ export interface Lifecycle {
 export type LifecycleKind = 'delivery' | NonNullable<Lifecycle['kind']>;
 
 export function createTaskIssues(kind: LifecycleKind = 'delivery'): boolean {
-  return kind !== 'spec_change';
+  return !profileFor(kind).synthesized.includes('decompose');
 }
 
 export function branchFor(kind: LifecycleKind | undefined, issue: number, version: number): string {
@@ -259,7 +254,7 @@ export function settleCost(state: Lifecycle, pending: PendingCost, maxCredits: n
   if (pending.job.runId !== undefined && state.usageHistory?.some(record => record.job.runId === pending.job.runId)) {
     throw new Error('Usage run already belongs to another job');
   }
-  const persona = ['scan', 'validate', 'integrate'].includes(pending.job.stage) ? null : `sdlc-${pending.job.stage}`;
+  const persona = usagePersona(pending.job.stage);
   state.usageHistory ??= [];
   state.usageHistory.push({ job: { ...pending.job }, persona,
     ...(pending.observed ? { observed: structuredClone(pending.observed) } : {}),
@@ -399,6 +394,8 @@ export function jobPlan(state: Lifecycle, job: Pick<Job, 'purpose'>): Plan | und
 }
 
 export function assertJobAuthorization(state: Lifecycle, job: Job): void {
+  const profile = profileFor(state.kind);
+  if (state.kind && stageForPhase(profile, state.phase) !== job.stage) throw new Error('Job does not match registered profile');
   const round = state.prFeedback;
   if (round || state.phase === 'triaging' || job.purpose === 'pr_feedback' || job.findingsHash) {
     assertApproved(state);
@@ -410,9 +407,9 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
       if (state.phase !== 'triaging' || round.status !== 'triaging' || job.stage !== 'review' || job.purpose !== 'pr_feedback' ||
           job.id !== round.triageJobId || job.findingsHash !== round.findingsHash ||
           job.inputSha !== round.headSha) throw new Error('Invalid registered PR feedback triage');
-    } else if (round.status !== 'repairing' || job.purpose || job.findingsHash || state.phase !== phases[job.stage] ||
+    } else if (round.status !== 'repairing' || job.purpose || job.findingsHash || state.phase !== stagePhases[job.stage] ||
         !round.triageJobId || !round.verdicts.some(item => item.verdict === 'fix') ||
-        job.stage !== 'code' && !publicationStages.some(stage => stage === job.stage)) {
+        job.stage !== 'code' && !profile.publication.some(stage => stage === job.stage)) {
       throw new Error('Invalid PR feedback repair job');
     }
     return;
@@ -425,7 +422,7 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
   }
   if (job.purpose === 'baseline_preflight' || job.purpose === 'dependency_preflight') {
     const plan = jobPlan(state, job);
-    if (job.stage !== 'scan' || state.phase !== 'preflighting' || !state.preflight ||
+    if (job.stage !== stageForPhase(profile, 'preflighting') || state.phase !== 'preflighting' || !state.preflight ||
         job.probeSha !== state.preflight.sourceSha || job.purpose === 'dependency_preflight' &&
         (!plan || plan.hash !== planHash(plan))) throw new Error('Invalid registered preflight');
     return;
@@ -435,9 +432,7 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
 
 export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
   if (state.job) throw new Error('A job is already active');
-  if (state.phase !== phases[stage] && !(stage === 'research' && state.phase === 'amending') &&
-      !(stage === 'review' && state.phase === 'triaging') &&
-      !(stage === 'scan' && state.phase === 'preflighting' && state.preflight)) {
+  if (stageForPhase(profileFor(state.kind), state.phase) !== stage || state.phase === 'preflighting' && !state.preflight) {
     throw new Error('Stage does not match lifecycle phase');
   }
   if (!['research', 'maintain'].includes(stage) && state.phase !== 'preflighting') assertApproved(state);
@@ -483,9 +478,19 @@ export function recordChange(state: Lifecycle, sha: string): void {
   }
 }
 
-export function nextPublicationPhase(state: Pick<Lifecycle, 'evidence' | 'headSha'>): Phase {
-  const missing = publicationStages.find(stage => !state.evidence.some(item => item.stage === stage && item.sha === state.headSha));
-  return missing ? publicationPhases[missing] : 'publishing';
+type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha'>;
+
+export function hasEvidence(state: GateState, stage: Stage): boolean {
+  return state.evidence.some(item => item.stage === stage && item.sha === state.headSha && item.kind === state.kind);
+}
+
+function missingGate(state: GateState) {
+  return profileFor(state.kind).publication.find(stage => !hasEvidence(state, stage));
+}
+
+export function nextPublicationPhase(state: GateState): Phase {
+  const missing = missingGate(state);
+  return missing ? stagePhases[missing] : 'publishing';
 }
 
 export function requestRepair(state: Lifecycle, feedback: string, maximum: number): void {
@@ -518,9 +523,6 @@ export function assertPublishable(state: Lifecycle): void {
       state.tasks.some(task => !task.completed) || state.headSha === state.baseSha) {
     throw new Error('Lifecycle is not ready for publication');
   }
-  for (const stage of publicationStages) {
-    if (!state.evidence.some(item => item.stage === stage && item.sha === state.headSha)) {
-      throw new Error(`Missing current ${stage} evidence`);
-    }
-  }
+  const missing = missingGate(state);
+  if (missing) throw new Error(`Missing current ${missing} evidence`);
 }
