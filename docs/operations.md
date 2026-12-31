@@ -418,8 +418,8 @@ JSON
 
 Code-owner review only takes effect once the repository has a `CODEOWNERS` file.
 The included [.github/CODEOWNERS](../.github/CODEOWNERS) covers `.github/`,
-`.specify/`, `specs/`, top-level controller modules, tests, setup scripts,
-and the root dependency manifests and TypeScript configuration. The policy
+`.specify/`, `specs/`, `.sdlc/`, top-level controller modules, tests, setup
+scripts, and the root dependency manifests and TypeScript configuration. The policy
 protects the [Spec Kit snapshot](../.specify/NOTICE.md) and constitution
 with `.specify/**`. Ownership of `specs/` requires review under the ruleset
 above, not a blanket prohibition on agent edits. CODEOWNERS covers only part
