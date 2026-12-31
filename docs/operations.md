@@ -1073,8 +1073,9 @@ controller keeps them when it adopts a trusted revision that changes no
 protected path, at approval or between jobs. A new base commit, such as after
 an amendment integration, and the new trusted revision of `/sdlc amend` remove
 them. Intake, approval against a moved base, and `/sdlc revise` run a baseline
-preflight that measures them again. A spec baseline preflight measures no
-coverage.
+preflight that measures them again. A spec change runs its own baseline
+preflight at the same points, even when `policy.preflight` is off, and that
+check measures no coverage.
 
 ## Documentation Edits
 
@@ -1618,9 +1619,11 @@ through a reviewed maintainer decision that records that tradeoff.
 `policy.preflight` is enabled in this repository. New intake and full revisions
 scan the current baseline before research. A baseline preflight also measures
 the baseline's coverage for agents; see
-[Test Design and Coverage](#test-design-and-coverage). For a `spec_change`
-lifecycle, the same switch runs the spec baseline check instead, with no code
-scan and no coverage measurement; see [Blocked Spec Baseline](#blocked-spec-baseline).
+[Test Design and Coverage](#test-design-and-coverage). A `spec_change`
+lifecycle always runs the spec baseline check instead, even when the switch is
+off or omitted. That check runs no code scan and measures no coverage; see
+[Blocked Spec Baseline](#blocked-spec-baseline). The switch still decides the
+dependency preflight below, and a spec change declares no dependencies.
 Newly declared vendored dependencies
 are staged in disposable scanner workspaces before feature implementation.
 Only exact public npm package versions and `package/` archive members are
@@ -1870,11 +1873,13 @@ every gate runs again.
 
 ### Blocked Spec Baseline
 
-A `spec_change` lifecycle checks the default branch before research when
-`policy.preflight` is on. The check is the deterministic `spec-check` in a
-`validate` job with the purpose `baseline_preflight`. It runs no agent, no code
-scan, and no coverage measurement. A failure blocks the lifecycle with a
-`spec_baseline_defect`, and the state keeps `resumePhase` at `preflighting`.
+A `spec_change` lifecycle checks the default branch before research, even when
+`policy.preflight` is off or omitted. The check is the deterministic
+`spec-check` in a `validate` job with the purpose `baseline_preflight`. It runs
+no agent, no code scan, and no coverage measurement. It runs at intake, at a
+full revision, and at approval against a moved base. A failure blocks the
+lifecycle with a `spec_baseline_defect`, and the state keeps `resumePhase` at
+`preflighting`.
 
 1. Read the recovery comment. Its summary names the first five failed rules and
   paths, for example `missing-constitution .specify/memory/constitution.md:1`,
@@ -1884,10 +1889,16 @@ scan, and no coverage measurement. A failure blocks the lifecycle with a
 2. Repair the named rule on the default branch through a reviewed change. The
   policy protects the `.specify/` paths, so an agent cannot repair them. Do not
   skip the check or weaken its rules.
-3. After the merge, post a new standalone `/sdlc revise <feedback>` comment. The
-  full revision snapshots the repaired default branch and runs the spec
-  baseline check again before research.
-4. A failure with no named rule keeps the generic failed-check blocker, which
+3. After the merge, a writer posts a new standalone `/sdlc retry` comment. Only
+  a writer can retry. Before approval, the controller reads the default branch
+  again, adopts the repaired head as the new base, and runs the spec baseline
+  check again before research. After approval, the controller accepts a retry
+  only when the default branch is unchanged. If the default branch changed, it
+  refuses the retry and names `/sdlc revise <feedback>`.
+4. To start over, the requester or a writer can post `/sdlc revise <feedback>`
+  instead. The full revision snapshots the repaired default branch and runs the
+  spec baseline check again before research.
+5. A failure with no named rule keeps the generic failed-check blocker, which
   follows the normal recovery rules. This includes a base commit that the check
   cannot read, and an artifact that is missing, invalid, or larger than 16,000
   characters. Inspect the `spec` step of the linked run.

@@ -14,7 +14,7 @@ import {
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
   type Task,
 } from './lifecycle.ts';
-import { afterGate, afterTasks, isCheck, profileFor, stageForPhase } from './profiles.ts';
+import { afterGate, afterTasks, isCheck, profileFor, runsBaselinePreflight, stageForPhase } from './profiles.ts';
 import { intakeDecision, refusalText, resolveSpecMode } from './intake.ts';
 
 export interface Issue {
@@ -141,7 +141,7 @@ export class Controller {
       record = { state: createLifecycle(number, intake.requester,
         this.requestText(intake.title, intake.body), baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target,
         decision.kind) };
-      if (this.policy.preflight) enterPreflight(record.state, 'baseline', 'researching');
+      if (this.baselinePreflight(record.state)) enterPreflight(record.state, 'baseline', 'researching');
       await this.platform.save(record);
     }
     const state = record.state;
@@ -267,7 +267,7 @@ export class Controller {
           state.headSha = baseline.sha;
           adoptControlRevision(state, controlRevision(baseline));
           state.phase = 'decomposing';
-          if (moved && this.policy.preflight) enterPreflight(state, 'baseline', 'decomposing');
+          if (moved && this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'decomposing');
           else activateVendorRepair(state);
         } else if (command.kind === 'revise') {
           const baseline = await this.platform.baseline();
@@ -300,7 +300,7 @@ export class Controller {
           state.error = undefined;
           state.phase = 'researching';
           state.resumePhase = undefined;
-          if (this.policy.preflight) enterPreflight(state, 'baseline', 'researching');
+          if (this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'researching');
           await this.platform.save(record);
           if (previousJob) {
             const run = await this.platform.findRun(previousJob);
@@ -1222,6 +1222,10 @@ export class Controller {
       (state.prNumber ? `Feature PR: #${state.prNumber}\n\n` : '') +
       (state.prFeedback ? `${feedbackStatus(state.prFeedback)}\n\n` : '') +
       controls(state, this.policy, pull));
+  }
+
+  private baselinePreflight(state: Lifecycle): boolean {
+    return runsBaselinePreflight(profileFor(state.kind), this.policy.preflight);
   }
 
   private request(issue: Issue): string { return this.requestText(issue.title, issue.body); }

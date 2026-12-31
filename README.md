@@ -17,8 +17,9 @@ One mapping turns the issue labels into a lifecycle kind at intake (see the
 [pipeline profile](docs/spec-driven.md#pipeline-profiles), not a workflow input
 or a later policy change. The committed policy has no `policy.spec` section, so
 intake starts only the `delivery` profile shown below. In spec mode, the same
-label starts a `spec_change` lifecycle. Its baseline preflight runs the spec
-check, not the code scan or the coverage measurement. The `build` profile
+label starts a `spec_change` lifecycle. It always runs a baseline preflight with
+the spec check, even when `policy.preflight` is off or omitted. That preflight
+runs no code scan and no coverage measurement. The `build` profile
 exists, but build intake does not: the build label starts nothing yet. An issue
 with both labels gets one refusal comment and no lifecycle.
 

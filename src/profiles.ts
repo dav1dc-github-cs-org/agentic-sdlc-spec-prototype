@@ -65,6 +65,12 @@ export function profileFor(kind: LifecycleKind = 'delivery'): Profile {
   return profiles[kind];
 }
 
+// A spec change always checks the default branch before research, because every later spec step relies on a valid
+// spec set. `policy.preflight` still decides the baseline preflight of the other kinds and every dependency preflight.
+export function runsBaselinePreflight(profile: Profile, enabled: boolean | undefined): boolean {
+  return profile.preflight === 'spec' || enabled === true;
+}
+
 // The workflow aggregates matrix legs under one needs key. The controller also
 // checks each selected leg by name before accepting a positive result.
 export function checkJobs(profile: Profile, stage: CheckStage, target: boolean) {

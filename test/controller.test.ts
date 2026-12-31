@@ -570,6 +570,10 @@ test('revision preserves ownership until the new approval; cancellation without 
   platform.reply('/sdlc revise Change another feature');
   await controller.tick(123);
   assert.equal(platform.locks.get('locks/feature/012.json'), original);
+  // The revision checks the default branch before research, whatever policy.preflight says.
+  assert.equal(platform.stored!.state.phase, 'preflighting');
+  platform.finish({ kind: 'spec_change' });
+  await controller.tick(123);
   platform.finish({ plan: 'Update a different feature.' });
   await controller.tick(123);
   platform.patch(state => { state.spec!.features = ['013']; });
@@ -3897,6 +3901,10 @@ test('task issues are linked once rather than on every reconciliation', async ()
 
 const specPolicy = policySchema.parse({ ...policy, spec: {} });
 const specPreflightPolicy = policySchema.parse({ ...policy, spec: {}, preflight: true });
+const { preflight: _off, ...specSettings } = specPolicy;
+const specOmittedPolicy = policySchema.parse(specSettings);
+// A spec change checks the default branch under each of these settings of policy.preflight.
+const specSwitches = [['false', specPolicy], ['omitted', specOmittedPolicy], ['true', specPreflightPolicy]] as const;
 const constitution = '.specify/memory/constitution.md';
 
 function buildLabel(platform: FakePlatform, present: boolean): void {
@@ -3923,8 +3931,13 @@ test('intake starts the lifecycle kind that the spec switch selects and names a 
   await specController.tick(123, intake(spec));
   assert.equal(spec.stored!.state.kind, 'spec_change');
   assert.equal(spec.stored!.state.branch, 'agentic/spec-123-v1');
+  // A spec change checks the default branch first even though this policy leaves the switch off.
+  assert.equal(spec.stored!.state.phase, 'preflighting');
+  assert.equal(spec.dispatched[0]!.stage, 'validate');
+  spec.finish({ kind: 'spec_change' });
+  await specController.tick(123);
   assert.equal(spec.stored!.state.phase, 'researching');
-  assert.equal(spec.dispatched[0]!.stage, 'research');
+  assert.equal(spec.dispatched[1]!.stage, 'research');
   spec.finish({ plan: 'Update the specification.' });
   await specController.tick(123);
   assert.match(planComment(spec), /## Proposed plan v1\n\nKind: \*\*spec_change\*\*\n\nUpdate the specification\./);
@@ -4026,25 +4039,108 @@ test('the build label alone creates no delivery or spec lifecycle and a missing 
   assert.equal(legacy.outputs.has('intake-refused'), false);
 });
 
-test('a spec change preflights the default branch with the spec check and resumes research on a pass', async () => {
+for (const [setting, controllerPolicy] of specSwitches) {
+  test(`a spec change preflights the default branch with the spec check and resumes research on a pass when policy.preflight is ${setting}`,
+    async () => {
+      const platform = new FakePlatform();
+      const controller = new Controller(platform, controllerPolicy);
+      await controller.tick(123, intake(platform));
+      let state = platform.stored!.state;
+      assert.deepEqual([state.kind, state.phase], ['spec_change', 'preflighting']);
+      assert.deepEqual([state.job!.purpose, state.job!.stage, state.job!.probeSha], ['baseline_preflight', 'validate', baseSha]);
+      assert.deepEqual(platform.dispatched.map(job => job.stage), ['validate']);
+      assert.equal(state.approval, undefined);
+      platform.finish({ kind: 'spec_change' });
+      await controller.tick(123);
+      state = platform.stored!.state;
+      assert.equal(state.job!.stage, 'research');
+      assert.deepEqual(state.evidence, []);
+      assert.equal(state.preflight, undefined);
+    });
+}
+
+test('policy.preflight still decides the delivery baseline and dependency preflights', async () => {
+  const { preflight: _delivery, ...deliverySettings } = policy;
+  const dependency = { id: 'library', package: 'library', license: 'MIT', variants: [{ version: '1.0.0', files: [
+    { path: 'apps/vendor/lib.js', archivePath: 'package/lib.js', role: 'runtime' as const, sha256: fileDigest('upstream') },
+    { path: 'apps/vendor/LICENSE', archivePath: 'package/LICENSE', role: 'license' as const, sha256: fileDigest('license') },
+  ] }] };
+  for (const [setting, controllerPolicy, enabled] of [
+    ['false', policy, false],
+    ['omitted', policySchema.parse(deliverySettings), false],
+    ['true', { ...policy, preflight: true }, true],
+  ] as const) {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, controllerPolicy);
+    await controller.tick(123, intake(platform));
+    let state = platform.stored!.state;
+    assert.deepEqual([state.kind, state.phase, state.job!.stage],
+      [undefined, enabled ? 'preflighting' : 'researching', enabled ? 'scan' : 'research'], setting);
+    if (enabled) {
+      platform.finish();
+      await controller.tick(123);
+    }
+    platform.finish({ plan: 'Use the pinned dependency', planPolicy: { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [dependency] } });
+    await controller.tick(123);
+    state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.job?.purpose], enabled ? ['preflighting', 'dependency_preflight'] : ['awaiting_approval', undefined], setting);
+  }
+});
+
+async function plannedSpecChange(controllerPolicy: Policy) {
   const platform = new FakePlatform();
-  const controller = new Controller(platform, specPreflightPolicy);
+  const controller = new Controller(platform, controllerPolicy);
   await controller.tick(123, intake(platform));
-  let state = platform.stored!.state;
-  assert.deepEqual([state.kind, state.phase], ['spec_change', 'preflighting']);
-  assert.deepEqual([state.job!.purpose, state.job!.stage, state.job!.probeSha], ['baseline_preflight', 'validate', baseSha]);
-  assert.equal(state.approval, undefined);
   platform.finish({ kind: 'spec_change' });
   await controller.tick(123);
-  state = platform.stored!.state;
-  assert.equal(state.job!.stage, 'research');
-  assert.deepEqual(state.evidence, []);
-  assert.equal(state.preflight, undefined);
-});
+  platform.finish({ plan: 'Update the specification.' });
+  await controller.tick(123);
+  return { platform, controller };
+}
+
+for (const [setting, controllerPolicy] of specSwitches) {
+  test(`a full revision of a spec change checks the current default branch before research when policy.preflight is ${setting}`, async () => {
+    const { platform, controller } = await plannedSpecChange(controllerPolicy);
+    assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+    const moved = 'e'.repeat(40);
+    platform.baselineSha = moved;
+    platform.reply('/sdlc revise Cover the edge case.');
+    await controller.tick(123);
+    let state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.baseSha, state.preflight], ['preflighting', moved, { kind: 'baseline', sourceSha: moved, resumePhase: 'researching' }]);
+    assert.deepEqual([state.job!.purpose, state.job!.stage, state.job!.probeSha], ['baseline_preflight', 'validate', moved]);
+    platform.finish({ kind: 'spec_change' });
+    await controller.tick(123);
+    state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.job!.stage, state.preflight], ['researching', 'research', undefined]);
+  });
+
+  test(`approval of a spec change against a moved base checks the new base first when policy.preflight is ${setting}`, async () => {
+    const unchanged = await plannedSpecChange(controllerPolicy);
+    unchanged.platform.reply('/sdlc approve v1');
+    await unchanged.controller.tick(123);
+    assert.deepEqual([unchanged.platform.stored!.state.phase, unchanged.platform.stored!.state.preflight], ['decomposing', undefined]);
+
+    const { platform, controller } = await plannedSpecChange(controllerPolicy);
+    const moved = 'e'.repeat(40);
+    platform.baselineSha = moved;
+    platform.reply('/sdlc approve v1');
+    await controller.tick(123);
+    let state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.baseSha, state.preflight], ['preflighting', moved, { kind: 'baseline', sourceSha: moved, resumePhase: 'decomposing' }]);
+    assert.ok(state.approval);
+    assert.deepEqual([state.job!.purpose, state.job!.stage, state.job!.probeSha], ['baseline_preflight', 'validate', moved]);
+    platform.finish({ kind: 'spec_change' });
+    await controller.tick(123);
+    state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.preflight, state.job], ['decomposing', undefined, undefined]);
+  });
+}
 
 async function blockedSpecBaseline() {
   const platform = new FakePlatform();
-  const controller = new Controller(platform, specPreflightPolicy);
+  // The switch is off here, so the check that finds the defect is the one that a spec change always runs.
+  const controller = new Controller(platform, specPolicy);
   await controller.tick(123, intake(platform));
   platform.finish({ kind: 'spec_change', outcome: 'changes_requested',
     summary: `The spec baseline check failed on the default branch: missing-constitution ${constitution}:1. ` +
@@ -4080,4 +4176,24 @@ test('a full revision after a spec baseline defect checks the repaired default b
   await controller.tick(123);
   state = platform.stored!.state;
   assert.deepEqual([state.phase, state.job!.stage, state.preflight], ['researching', 'research', undefined]);
+});
+
+test('a writer retry after a spec baseline defect checks the repaired default branch with the spec check', async () => {
+  const { platform, controller } = await blockedSpecBaseline();
+  platform.reply('/sdlc retry');
+  await controller.tick(123);
+  assert.deepEqual([platform.stored!.state.phase, platform.dispatched.length], ['blocked', 1]);
+  const repaired = 'e'.repeat(40);
+  platform.baselineSha = repaired;
+  platform.reply('/sdlc retry', 'maintainer');
+  await controller.tick(123);
+  let state = platform.stored!.state;
+  assert.deepEqual([state.phase, state.baseSha, state.headSha, state.preflight],
+    ['preflighting', repaired, repaired, { kind: 'baseline', sourceSha: repaired, resumePhase: 'researching' }]);
+  assert.deepEqual([state.job!.purpose, state.job!.stage, state.job!.probeSha], ['baseline_preflight', 'validate', repaired]);
+  assert.equal(platform.dispatched.length, 2);
+  platform.finish({ kind: 'spec_change' });
+  await controller.tick(123);
+  state = platform.stored!.state;
+  assert.deepEqual([state.phase, state.job!.stage, state.preflight, state.recoveries![0]!.status], ['researching', 'research', undefined, 'resolved']);
 });

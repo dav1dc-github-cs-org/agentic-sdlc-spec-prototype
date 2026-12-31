@@ -606,8 +606,9 @@ flowchart TD
   Publish -->|Human review and merge| Merge["Verify merge and release locks; not yet built"]
 ```
 
-**Baseline.** When `policy.preflight` is on, intake registers a `validate` job
-with the purpose `baseline_preflight`. The job runs the deterministic
+**Baseline.** Every `spec_change` runs a baseline preflight before research,
+even when `policy.preflight` is off or omitted. Intake registers a `validate`
+job with the purpose `baseline_preflight`. The job runs the deterministic
 `spec-check` on the default branch head. It runs no agent, no code scan, and no
 coverage measurement. A pass starts `research`. A failure blocks the lifecycle
 with a `spec_baseline_defect` and keeps `resumePhase` at `preflighting`. The
@@ -615,9 +616,11 @@ recovery comment names the first five failed rules and paths, for example
 `missing-constitution .specify/memory/constitution.md:1`. The artifact
 `sdlc-spec-failure` lists up to 20. A failure with no named rule, such as an
 unreadable base commit, keeps the generic failed-check blocker. A human repairs
-the default branch in a reviewed change. Then `/sdlc revise` checks the
-repaired branch. When `policy.preflight` is off, research starts at once, as for
-delivery.
+the default branch in a reviewed change. Then a writer uses `/sdlc retry` to
+check the repaired branch before approval. After approval, a changed base needs
+`/sdlc revise`. A full revision and an approval against a moved base run the
+same check again. The switch still decides the delivery preflight and the
+dependency preflight. A spec change declares no dependencies.
 
 **Proposal.** `research` supplies the feature, `op` (`add`, `modify`, or
 `retire`), ID or placeholder, text, and ordered scenarios. Reject agent-supplied
@@ -766,7 +769,7 @@ satisfy a gate.
 
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |
-| Preflight | Code scan and coverage | Deterministic spec baseline check, stage `validate` | Snapshot, test conflicts, code scan and coverage |
+| Preflight | Code scan and coverage when `policy.preflight` is on | Always: deterministic spec baseline check, stage `validate` | Snapshot, test conflicts, code scan and coverage |
 | `research` | Delivery plan | Requirements and plan | Approach, dependencies and grants |
 | Approval | Requester or writer | Requester or writer | Writer |
 | `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage |

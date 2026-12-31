@@ -142,9 +142,12 @@ separate Actions jobs, not additional Copilot agents.
 
 ## Detailed Process Flow
 
-This diagram shows `delivery`, the profile that the committed policy starts. In
-spec mode, intake starts `spec_change` instead, and its baseline preflight is
-the spec check, not the scan (see [Security and Testing](#security-and-testing)).
+This diagram shows `delivery`, the profile that the committed policy starts. Its
+baseline preflight follows `policy.preflight`, which the committed policy turns
+on. In spec mode, intake starts `spec_change` instead. A spec change always runs
+its baseline preflight, even when `policy.preflight` is off or omitted, and that
+preflight is the spec check, not the scan (see
+[Security and Testing](#security-and-testing)).
 The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
 which has no intake yet. The registered lifecycle selects the profile. An
 omitted kind means `delivery`. Changing the policy cannot change an existing
@@ -396,6 +399,7 @@ sequenceDiagram
   ApHuman->>ApIssue: Describe the feature and have a writer apply the label
   ApIssue-)ApControl: Issue event
   ApControl->>ApControl: Verify label-event sender, map the labels to one kind, and bind its issue snapshot
+  Note over ApControl,ApChecks: A spec change always preflights the baseline. A delivery preflights it when policy.preflight is on
   ApControl->>ApState: Persist the kind, the baseline preflight and its registered job
   ApControl-)ApChecks: A delivery preflight scans the bound baseline and measures its coverage, and a spec change runs the spec check on it, before inference
   ApChecks-->>ApControl: Current registered preflight result
@@ -436,6 +440,10 @@ sequenceDiagram
         alt Approval is valid
       ApControl->>ApState: Bind actor and comment to plan hash
       ApControl->>ApState: Repin the base to the approved revision
+        opt The base moved and a baseline preflight applies
+      ApControl-)ApChecks: Recheck the new base before decomposition
+      ApChecks-->>ApControl: Pass, or route the failed preflight through recovery
+        end
       ApControl->>ApState: Register required dependency repair or decomposition
         else Command is stale or invalid
       ApControl->>ApIssue: Reject command without starting implementation
@@ -811,8 +819,9 @@ needed to compare target trees; the `integration` job does not run, and its
 output cannot vouch for a target.
 
 A delivery preflight is a registered `scan` with a separate purpose and probe
-SHA, not a final candidate gate. A spec change preflights with a registered
-`validate` that has the same purpose and probe SHA. Its `tests` job runs the
+SHA, not a final candidate gate. The switch `policy.preflight` turns it on. A
+spec change preflights with a registered `validate` that has the same purpose
+and probe SHA, whatever the switch says. Its `tests` job runs the
 `spec-check` command, not the test suite. Baseline checks precede research;
 declared dependency bytes are checked before implementation. Alternatives are
 bounded and explicit patch
@@ -1253,7 +1262,8 @@ flowchart TD
     RecoveryBlocked -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryPaused -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryActive -->|"Before PR: authorized revision command"| RecoveryRevise
-    RecoveryRevise --> RecoveryPreflight -->|"Pass"| RecoveryResearch --> RecoveryActive
+    RecoveryRevise -->|"Spec change, or delivery with policy.preflight on"| RecoveryPreflight -->|"Pass"| RecoveryResearch --> RecoveryActive
+    RecoveryRevise -->|"Delivery with policy.preflight off"| RecoveryResearch
 ```
 
 ### Recovery Rules

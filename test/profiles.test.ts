@@ -7,7 +7,8 @@ import { parse } from 'yaml';
 import { phaseSchema, stageSchema } from '../src/contracts.ts';
 import { approvePlan, makePlan, type Phase } from '../src/domain.ts';
 import { assertPublishable, createLifecycle, nextPublicationPhase, startJob, type Evidence } from '../src/lifecycle.ts';
-import { afterGate, afterTasks, checkJobs, lifecycleKinds, profileFor, stageForPhase, stagePhases, type Stage } from '../src/profiles.ts';
+import { afterGate, afterTasks, checkJobs, lifecycleKinds, profileFor, runsBaselinePreflight, stageForPhase, stagePhases,
+  type Stage } from '../src/profiles.ts';
 import { readPersona } from '../src/worker.ts';
 
 const delivery = profileFor();
@@ -107,6 +108,14 @@ test('the preflight stage follows the profile: the spec profile checks the spec 
   assert.throws(() => startJob(state, 'scan', '2026-09-08T12:00:00Z'), /Stage does not match lifecycle phase/);
   const job = startJob(state, 'validate', '2026-09-08T12:00:00Z');
   assert.deepEqual([job.purpose, job.stage, job.probeSha, job.inputSha], ['baseline_preflight', 'validate', state.headSha, state.headSha]);
+});
+
+test('only a spec change preflights the baseline whatever policy.preflight says', () => {
+  for (const kind of lifecycleKinds) {
+    const profile = profileFor(kind);
+    for (const enabled of [false, undefined]) assert.equal(runsBaselinePreflight(profile, enabled), kind === 'spec_change', `${kind}, ${enabled}`);
+    assert.equal(runsBaselinePreflight(profile, true), true, kind);
+  }
 });
 
 test('workflow choices cover the profiles and check jobs use the registered selection', () => {
