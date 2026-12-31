@@ -593,6 +593,9 @@ const lifecycleObjectSchema = z.object({
   kind: storedKind,
   intake: z.enum(['label', 'comment']).optional(),
   spec: specStateSchema.optional(), build: z.union([buildStateSchema, buildRequestSchema]).optional(),
+  buildOutput: z.strictObject({ headSha: shaSchema, manifestHash: hashSchema }).optional(),
+  buildRelease: z.strictObject({ mergeSha: shaSchema, tasksClosed: z.boolean().optional(),
+    tag: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(), tagged: z.boolean().optional() }).optional(),
   locks: z.object({
     desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50),
     retained: z.array(text.max(240)).max(50).optional(),
@@ -686,6 +689,9 @@ export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan
 
 function matchesLifecycleKind(state: Lifecycle): boolean {
   const kind = state.kind ?? 'delivery';
+  if (state.buildOutput && (kind !== 'build' || state.buildOutput.headSha !== state.headSha || state.headSha === state.baseSha) ||
+      state.buildRelease && (kind !== 'build' || state.phase !== 'merged' || !state.prNumber || !state.buildOutput ||
+        state.buildRelease.tagged && !state.buildRelease.tag)) return false;
   if (state.spec?.mergeSha && (state.phase !== 'merged' || !state.prNumber) ||
       state.spec?.superseding && (state.spec.superseding !== state.prNumber || !state.revisions?.length)) return false;
   if (state.approval?.specBinding && kind !== 'spec_change') return false;

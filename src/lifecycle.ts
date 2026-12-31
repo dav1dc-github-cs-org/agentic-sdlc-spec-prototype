@@ -101,6 +101,8 @@ export interface Lifecycle {
   intake?: 'label' | 'comment';
   spec?: SpecState;
   build?: BuildState;
+  buildOutput?: { headSha: string; manifestHash: string };
+  buildRelease?: { mergeSha: string; tasksClosed?: boolean; tag?: string; tagged?: boolean };
   locks?: { desired: string[]; acquired: string[]; retained?: string[] };
   publishIntent?: { branch: string; headSha: string };
   issueNumber: number;

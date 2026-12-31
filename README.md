@@ -194,8 +194,10 @@ A build uses the task, job, file and byte limits of `policy.spec.build`. It
 never truncates the scope and stops with a `Build stopped` status when a limit
 is reached, with no retry. Build validation requires tests, coverage, and
 [traceability](docs/spec-driven.md#build). The build review checks convergence
-against the frozen requirements. The manifest and build publication are not
-implemented. The committed policy does not enable spec mode.
+against the frozen requirements. The controller commits the build manifest
+with the code and publishes a PR for human review. Only a verified merge
+gets build credit. A configured standing issue shows build debt. Release
+tags are off by default. The committed policy does not enable spec mode.
 
 For a [spec change](docs/spec-driven.md#spec-change), check the request type,
 fix classification, requirement text, scenarios, and controller hashes before
@@ -253,7 +255,9 @@ job to check each finding against the approved plan.
 Only `fix` findings go to `coding`. The controller makes the same PR a draft
 before any repair push. It runs all six gates again and publishes the advisory
 review and `SDLC / Complete` on the new head before marking the PR ready.
-It then replies to the collected Copilot threads and can resolve fixed ones.
+For a build PR, the repair commit also contains the regenerated build
+manifest, and a round starts only with `/sdlc address rN`. The controller
+then replies to the collected Copilot threads and can resolve fixed ones.
 If a push changes the head during either the ready change or thread
 resolution, the controller retries any failed rollback before discarding
 the round.
@@ -443,9 +447,8 @@ flag. In spec mode, the intake label starts a `spec_change` lifecycle, and the
 controller records that kind once: a later policy change cannot change it.
 Without the policy section, intake and delivery behave as before. The committed
 policy has no `policy.spec` section, so it still starts only delivery.
-Spec review, publication and build approval are available for local tests. The
-controller runs the build stages from decomposition through convergence review.
-Keep spec mode off until the manifest and build publication are complete.
+Spec review and build publication are available for local tests. Keep spec
+mode off until the target is approved for the pilot.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their

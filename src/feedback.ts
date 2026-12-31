@@ -7,6 +7,7 @@ import { assertApproved, type Evidence, type Job, type Lifecycle } from './lifec
 export interface FeaturePull {
   disposition: 'open' | 'closed' | 'merged';
   mergeSha?: string;
+  buildManifestMatches?: boolean;
   headSha: string;
   draft: boolean;
   id: string;

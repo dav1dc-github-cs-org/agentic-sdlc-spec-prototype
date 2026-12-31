@@ -1,22 +1,24 @@
 import { Octokit } from '@octokit/rest';
 import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
-import { digest } from './domain.ts';
-import { assertSourceConstitution, baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath,
+import { buildHash, digest } from './domain.ts';
+import { assertSourceConstitution, baselineTestPaths, changeAuthority, changeLimits, isBuildManifest, isProtectedPath, isTestPath,
   maintenanceForbidden, mergeSnapshots, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
-import { BuildRefusal, SpecBaselineDefect, type BuildBaseline } from './build.ts';
+import { approvedGrants, assertFrozen, budgetStop, buildDebt, buildManifest, BuildRefusal, checkedBuildSnapshot, frozenBuild, initialBuildWrite, manifestHash,
+  SpecBaselineDefect, type BuildBaseline } from './build.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
 import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, shaSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
   type FeedbackThread, type Policy, type Report } from './contracts.ts';
 import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { intakeDecision, labelPresence, resolveSpecMode } from './intake.ts';
-import { activeDecisions, assertPublishable, formatObservedModels, validBranch, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
+import { activeDecisions, assertApproved, assertPublishable, BudgetExceeded, formatObservedModels, validBranch, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
 import { RetryablePlatformError, type Baseline, type Comment, type Issue, type Platform, type RecordState, type Run } from './controller.ts';
 import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 import { checkJobs, isCheck, profileFor } from './profiles.ts';
-import { buildManifestPath, constitutionPath, maxSpecFiles, requirementsSchema, specFeature, specHash } from './spec.ts';
+import { buildManifestPath, buildManifestSchema, constitutionPath, maxSpecFiles, requirementsSchema, specFeature, specHash } from './spec.ts';
+import { validateConvergence, validateTraceReceipt } from './traceability.ts';
 import { changeRecord, deltaTable, ProposalError, verifySpecWrite, type ProposalSnapshot } from './spec-proposal.ts';
 
 function blobSha(content: string) {
@@ -50,6 +52,11 @@ export function decodeCostArchive(bytes: Uint8Array): Cost {
 
 function missing(error: unknown): boolean {
   return error instanceof Error && 'status' in error && error.status === 404;
+}
+
+function validBuildTagName(name: string): boolean {
+  return /^[A-Za-z0-9._-]{1,40}$/.test(name) && !name.includes('..') &&
+    !name.startsWith('.') && !name.endsWith('.') && !name.endsWith('.lock');
 }
 
 export function neutralizeClosingKeywords(markdown: string): string {
@@ -828,13 +835,44 @@ export class GitHub implements Platform {
     validateChanges(agentChanges, job.stage, this.policy, ...changeAuthority(state));
     validateDependencyChanges(state, job, agentChanges);
     if (state.headSha !== job.inputSha) throw new Error('Source commit changed during publication');
-    const changes = [...agentChanges, ...derived];
-    if (state.kind === 'spec_change' || derived.length) {
+    if (state.kind === 'build') {
+      // An open build PR accepts only a registered feedback repair that changes files on its verified gated head.
+      const repair = state.prNumber !== undefined;
+      if (derived.length || !this.ownsState(state) || !validBranch(state) || state.job?.id !== job.id ||
+          !['code', 'test', 'document'].includes(job.stage) ||
+          repair && (state.prFeedback?.status !== 'repairing' || state.publishIntent || !agentChanges.length ||
+            state.buildOutput?.headSha !== state.headSha) ||
+          !agentChanges.length && !initialBuildWrite(state, job)) {
+        throw new Error('Invalid build manifest write');
+      }
+      assertApproved(state);
+      if (state.job.stage !== job.stage || state.job.inputSha !== job.inputSha || job.planHash !== state.plan!.hash) {
+        throw new Error('Build edit does not match the registered job and plan');
+      }
+      await this.requireBuildLock(state);
+      const base = { branch: state.baseBranch, controlSha: state.controlSha };
+      const baseline = await this.buildBaseline({ ...base, sha: state.baseSha }, 'snapshot');
+      await assertFrozen(state, baseline);
+      const candidate = await this.buildBaseline({ ...base, sha: job.inputSha });
+      if (state.headSha !== state.baseSha && state.buildOutput?.headSha !== state.headSha) {
+        throw new BuildRefusal('The candidate head is missing a verified build manifest. Use /sdlc revise.');
+      }
+      checkedBuildSnapshot(frozenBuild(state), candidate.files, this.policy.spec!, state.buildOutput?.manifestHash);
+      derived = [{ path: buildManifestPath, content: buildManifest(state, baseline, candidate, agentChanges) }];
+    } else if (state.kind === 'spec_change' || derived.length) {
       if (state.kind !== 'spec_change' || job.stage !== 'code' || !derived.length) throw new Error('Invalid spec write');
+    }
+    const changes = [...agentChanges, ...derived];
+    if (derived.length) {
       validateControllerChanges(derived, this.policy, ...changeAuthority(state));
-      if (changes.length > this.policy.maxFiles ||
-          changes.reduce((sum, change) => sum + Buffer.byteLength(change.content ?? ''), 0) > this.policy.maxChangeBytes) {
-        throw new Error('Combined spec changes exceed the file or byte budget');
+      const limits = changeLimits(this.policy, state.kind);
+      if (state.kind === 'build') {
+        const bytes = changes.reduce((sum, change) => sum + Buffer.byteLength(change.content ?? ''), 0);
+        if (changes.length > limits.maxFiles) throw new BudgetExceeded('Changed-file budget exceeded', { limit: 'files', observed: changes.length });
+        if (bytes > limits.maxChangeBytes) throw new BudgetExceeded('Change-size budget exceeded', { limit: 'bytes', observed: bytes });
+      } else if (changes.length > limits.maxFiles ||
+          changes.reduce((sum, change) => sum + Buffer.byteLength(change.content ?? ''), 0) > limits.maxChangeBytes) {
+        throw new Error('Combined controller and agent changes exceed the file or byte budget');
       }
     }
     const message = `SDLC ${job.id} ${digest(changes)}`;
@@ -866,7 +904,7 @@ export class GitHub implements Platform {
     }
     for (const change of changes) {
       const existing = sourceTree.get(change.path);
-      if (state.kind === 'spec_change' && existing && existing.mode !== '100644') {
+      if ((state.kind === 'spec_change' || change.path === buildManifestPath && state.kind === 'build') && existing && existing.mode !== '100644') {
         throw new Error(`Invalid spec file mode: ${change.path}`);
       }
       if (existing && (existing.type !== 'blob' || !['100644', '100755'].includes(existing.mode ?? ''))) {
@@ -911,6 +949,7 @@ export class GitHub implements Platform {
       })),
     });
     if (state.prNumber && tree.sha === source.sha) throw new Error('A feedback repair must change the source tree');
+    if (state.kind === 'build' && tree.sha === source.sha) return job.inputSha;
     const { data: commit } = await this.api.git.createCommit({ ...this.scope, message, tree: tree.sha, parents: [job.inputSha] });
     if (state.prNumber) {
       if (!beforePush) throw new Error('Missing feedback publication intent');
@@ -929,6 +968,15 @@ export class GitHub implements Platform {
     }
   }
 
+  private async requireBuildLock(state: Lifecycle) {
+    const path = `${lockRoot(state.target)}/build.json`;
+    const lock = await this.readLock(path);
+    if (!state.locks?.acquired.includes(path) || lock?.owner.kind !== 'build' ||
+        lock.owner.issueNumber !== state.issueNumber || lock.owner.intake !== (state.intake ?? 'label')) {
+      throw new Error('Build publication requires the current exclusive build lock');
+    }
+  }
+
   async findPublication(state: Lifecycle): Promise<number | undefined> {
     const intent = state.publishIntent;
     if (!intent || !state.kind || !state.plan || !this.ownsState(state) ||
@@ -939,24 +987,104 @@ export class GitHub implements Platform {
     const [pull] = pulls;
     if (pulls.length !== 1 || !pull || pull.user?.login !== this.botLogin || !pull.body?.startsWith(featureMarker(state)) ||
         pull.base.ref !== state.baseBranch || pull.head.ref !== intent.branch || pull.head.sha !== intent.headSha ||
+        state.kind === 'build' && !sameRepository(pull.base.repo?.full_name ?? '', this.repository) ||
         !sameRepository(pull.head.repo?.full_name ?? '', `${this.scope.owner}/${this.scope.repo}`)) {
       throw new Error('Uncertain publication: pull request does not match the saved intent');
     }
     return pull.number;
   }
 
+  private async buildPublication(state: Lifecycle, expectedBase: string | undefined, issueUrl: string) {
+    // A new PR needs the saved publication intent. A feedback repair republishes the original draft, which
+    // assertPublishable has bound to the completed round on a new head.
+    const authority = state.prNumber !== undefined ? state.prFeedback?.status === 'repairing' && !state.publishIntent :
+      state.publishIntent?.branch === state.branch && state.publishIntent.headSha === state.headSha;
+    if (!this.ownsState(state) || !validBranch(state) || !this.policy.spec || !expectedBase ||
+        state.buildOutput?.headSha !== state.headSha || !authority) throw new Error('Missing build publication authority');
+    await this.requireBuildLock(state);
+    const build = frozenBuild(state);
+    if (this.policy.spec.build.tag && build.name && !validBuildTagName(build.name)) {
+      throw new BuildRefusal('The build release name is not a valid Git tag. Use /sdlc revise.');
+    }
+    const base = { branch: state.baseBranch, controlSha: state.controlSha };
+    const current = await this.buildBaseline({ ...base, sha: expectedBase });
+    await assertFrozen(state, current);
+    if (!await current.isAncestor(state.baseSha)) {
+      throw new BuildRefusal('The default-branch test authority changed. Use /sdlc revise.');
+    }
+    try { approvedGrants(state, current); }
+    catch (error) {
+      if (!(error instanceof Error)) throw error;
+      throw new BuildRefusal(error.message);
+    }
+    const candidate = await this.buildBaseline({ ...base, sha: state.headSha }, 'snapshot');
+    const { manifest } = checkedBuildSnapshot(build, candidate.files, this.policy.spec, state.buildOutput.manifestHash);
+    if (!manifest || manifest.planHash !== state.plan!.hash || manifest.specSha !== build.specSha ||
+        digest(manifest.scope) !== digest(build.scope)) throw new Error('The build manifest does not match the approved plan');
+    const approvedBase = expectedBase === state.baseSha ? current.source : await this.sourceFiles(state.baseSha);
+    const changed = [...new Set([...approvedBase.keys(), ...candidate.source.keys()])].filter(path => {
+      const before = approvedBase.get(path);
+      const after = candidate.source.get(path);
+      return (before?.type === 'blob' || after?.type === 'blob') &&
+        (before?.sha !== after?.sha || before?.mode !== after?.mode);
+    });
+    const bytes = changed.reduce((sum, path) => {
+      const entry = candidate.source.get(path);
+      if (entry?.type !== 'blob') return sum;
+      if (entry.size === undefined) throw new Error('Missing candidate file size');
+      return sum + entry.size;
+    }, 0);
+    const limits = changeLimits(this.policy, 'build');
+    if (changed.length > limits.maxFiles || bytes > limits.maxChangeBytes) {
+      throw new BuildRefusal(budgetStop('the complete build diff exceeds the file or byte limit'));
+    }
+    const traceability = state.evidence.find(item => item.stage === 'validate' && item.sha === state.headSha)?.traceability;
+    const trace = state.evidence.find(item => item.stage === 'review' && item.sha === state.headSha)?.trace;
+    validateTraceReceipt(traceability, build, buildHash(build), state.plan!.hash, this.policy);
+    validateConvergence({ outcome: 'pass', convergence: 'converged', trace }, build, candidate.source, this.policy);
+    const operation = new Map([
+      ...build.scope.added.map(id => [id, 'Add'] as const), ...build.scope.modified.map(id => [id, 'Modify'] as const),
+      ...build.scope.retired.map(id => [id, 'Retire'] as const),
+    ]);
+    const rows = Object.entries(trace!).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, paths]) =>
+      `| ${id} | ${operation.get(id) ?? 'Rework'} | ${paths.code.length} | ${paths.tests.length} | ${traceability!.tests[id]?.length ?? 0} |`);
+    const summary = `| Requirement | Scope | Reviewed code paths | Reviewed test paths | Passing tests |\n` +
+      `|---|---|---:|---:|---:|\n${rows.join('\n')}\n\nRework features: ${build.scope.rework.join(', ') || 'none'}.`;
+    const requested = await this.buildBaseline({ ...base, sha: build.specSha }, 'snapshot');
+    const previousRaw = current.files.get(buildManifestPath);
+    const previous = previousRaw === undefined ? undefined : buildManifestSchema.parse(JSON.parse(previousRaw));
+    const priorFiles = previous ? (await this.buildBaseline({ ...base, sha: previous.specSha }, 'snapshot')).files : new Map();
+    const records: string[] = [];
+    for (const [path, content] of [...requested.files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) {
+      const number = /^specs\/changes\/issue-([1-9]\d*)\.md$/.exec(path)?.[1];
+      if (!number || priorFiles.get(path) === content) continue;
+      const record = (await this.load(Number(number)))?.state;
+      if (record?.phase === 'merged' && record.spec?.mergeSha && await requested.isAncestor(record.spec.mergeSha)) {
+          records.push(`- [#${number}](https://github.com/${this.repository}/blob/${record.spec.mergeSha}/${path})`);
+      }
+    }
+    const snapshotUrl = `https://github.com/${this.repository}/tree/${build.specSha}/specs`;
+    return { summary, details: `## Build snapshot\n\n[Spec \`${build.specSha}\`](${snapshotUrl})\n\n${summary}\n\n` +
+      `## Verified spec change records since the previous build snapshot\n\n` +
+      `${boundedMarkdown(records.join('\n') || 'None.', 6000, `See the [build issue](${issueUrl}).`)}\n\n` };
+  }
+
   async publish(state: Lifecycle, expectedBase?: string): Promise<number> {
     assertPublishable(state);
     if (await this.head(state.branch) !== state.headSha) throw new Error('Final branch differs from reviewed commit');
     if (state.kind === 'spec_change') await this.specCandidate(state);
+    const issueUrl = `https://github.com/${this.scope.owner}/${this.scope.repo}/issues/${state.issueNumber}`;
+    const build = state.kind === 'build' ? await this.buildPublication(state, expectedBase, issueUrl) : undefined;
     const marker = featureMarker(state);
     const existing = await this.api.paginate(this.api.pulls.list, { ...this.scope, state: 'all',
       head: `${this.scope.owner}:${state.branch}`, base: state.baseBranch, per_page: 100 });
     const mine = existing.filter(candidate => candidate.user?.login === this.botLogin && candidate.body?.startsWith(marker));
     if (existing.length > mine.length) throw new Error('Working branch already has an unrelated pull request');
+    if (build && mine.length > 1) throw new Error('The build branch has more than one owned pull request');
     const open = mine.find(candidate => candidate.state === 'open');
     if (state.kind && open && (open.head.ref !== state.branch || open.base.ref !== state.baseBranch ||
-        open.head.sha !== state.headSha || !sameRepository(open.head.repo?.full_name ?? '', `${this.scope.owner}/${this.scope.repo}`))) {
+        open.head.sha !== state.headSha || !sameRepository(open.head.repo?.full_name ?? '', this.repository) ||
+        state.kind === 'build' && !sameRepository(open.base.repo?.full_name ?? '', this.repository))) {
       throw new Error('Existing pull request does not match the gated head');
     }
     if (state.prNumber && (open?.number !== state.prNumber || !open.draft || open.head.sha !== state.headSha)) {
@@ -967,7 +1095,6 @@ export class GitHub implements Platform {
     }
     let pullNumber = open?.number;
     if (!pullNumber && mine.length) throw new Error('The feature pull request for this plan was already closed');
-    const issueUrl = `https://github.com/${this.scope.owner}/${this.scope.repo}/issues/${state.issueNumber}`;
     const runUrl = (id: number) => `https://github.com/${this.control.owner}/${this.control.repo}/actions/runs/${id}`;
     const evidence = state.evidence.map(item => boundedMarkdown(
       `- **${item.stage}**: ${neutralizeClosingKeywords(item.summary)}\n  ` +
@@ -975,7 +1102,7 @@ export class GitHub implements Platform {
       1400, `[Full report and evidence](${runUrl(item.runId)})`,
     )).join('\n');
     const active = activeDecisions(state);
-    const decisionSummaryBudget = active.length ? Math.floor((state.spec ? 10_000 : 22_000) / active.length) : 1400;
+    const decisionSummaryBudget = active.length ? Math.floor((state.kind ? 10_000 : 22_000) / active.length) : 1400;
     const decisions = active.map(item => {
       const grant = state.plan!.policy?.decisionGrants?.find(candidate => candidate.id === item.grantId);
       const option = grant?.options.find(candidate => candidate.id === item.optionId);
@@ -993,11 +1120,11 @@ export class GitHub implements Platform {
         SDLC_MODEL: this.model,
         SDLC_AIC_CREDIT_LIMIT: this.policy.maxJobCredits,
       }, null, 2));
-      const plan = boundedMarkdown(neutralizeClosingKeywords(state.plan!.body), state.spec ? 14_000 : 18_000,
+      const plan = boundedMarkdown(neutralizeClosingKeywords(state.plan!.body), state.kind ? 14_000 : 18_000,
         `[Full approved plan and approval record](${issueUrl})`);
       const delta = state.spec ? `## Delta\n\n${deltaTable(state)}\n\n` : '';
       const body = `${marker}\nCloses #${state.issueNumber}\n\n## Approved plan\n\n${plan}\n\n` +
-        `Approved by @${state.approval!.actor}. Plan hash: \`${state.plan!.hash}\`.\n\n${delta}` +
+        `Approved by @${state.approval!.actor}. Plan hash: \`${state.plan!.hash}\`.\n\n${delta}${build?.details ?? ''}` +
         `## Delegated decisions\n\n${decisions || 'None'}\n\n` +
         `Full decision rationale and evidence are recorded in the [issue timeline](${issueUrl}).\n\n` +
         `Reviewed commit${this.policy.prFeedback ? ' at PR creation' : ''}: \`${state.headSha}\`.\n\n## Cost\n\n` +
@@ -1018,11 +1145,11 @@ export class GitHub implements Platform {
         `${state.spend.nearLimit} run(s) finished near the per-job credit limit; ` +
         `${state.spend.preempted} were pre-empted by it.\n\n## Evidence\n\n${evidence}\n\n` +
         'Agent reviews are advisory. A human must review and merge this PR. No automatic merge is enabled.';
-      if (Buffer.byteLength(body, 'utf8') > 60_000) {
+      if (Buffer.byteLength(body, 'utf8') > (build ? 59_999 : 60_000)) {
         throw new Error('Rendered pull request body exceeds its safe publication budget');
       }
       const title = `[Agentic SDLC] ${(await this.issue(state.issueNumber)).title}`.slice(0, 200);
-      if (state.spec && (!state.publishIntent || state.publishIntent.branch !== state.branch ||
+      if (state.kind && (!state.publishIntent || state.publishIntent.branch !== state.branch ||
           state.publishIntent.headSha !== state.headSha || await this.head(state.baseBranch) !== expectedBase ||
           await this.head(state.branch) !== state.headSha)) throw new Error('Spec publication intent or branch changed');
       pullNumber = (await this.api.pulls.create({ ...this.scope, head: state.branch, base: state.baseBranch, draft: false,
@@ -1032,7 +1159,7 @@ export class GitHub implements Platform {
     const reviewMarker = `<!-- sdlc:review:${state.headSha} -->`;
     const reviews = await this.api.paginate(this.api.pulls.listReviews, { ...this.scope, pull_number: pullNumber, per_page: 100 });
     if (!reviews.some(review => review.user?.login === this.botLogin && review.body.startsWith(reviewMarker) &&
-        (!state.prFeedback || review.commit_id === state.headSha))) {
+        (!(state.prFeedback || build) || review.commit_id === state.headSha))) {
       const review = neutralizeClosingKeywords(state.evidence.find(item => item.stage === 'review')!.summary);
       const summary = state.prFeedback ? `${boundedMarkdown(review, 22_000, `See ${issueUrl}.`)}\n\n` +
         neutralizeClosingKeywords(feedbackSummary(state.prFeedback)) : review;
@@ -1041,11 +1168,12 @@ export class GitHub implements Platform {
     }
     const checks = await this.api.paginate(this.api.checks.listForRef, { ...this.scope, ref: state.headSha, check_name: 'SDLC / Complete', per_page: 100 });
     const complete = (check: typeof checks[number]) => `${check.app?.slug}[bot]` === this.botLogin && check.conclusion === 'success' &&
-      (!state.prFeedback || check.name === 'SDLC / Complete' && check.head_sha === state.headSha && check.status === 'completed');
+      (!(state.prFeedback || build) || check.name === 'SDLC / Complete' && check.head_sha === state.headSha && check.status === 'completed');
     if (!checks.some(complete)) {
       const { data } = await this.api.checks.create({ ...this.scope, name: 'SDLC / Complete', head_sha: state.headSha,
-        status: 'completed', conclusion: 'success', output: { title: 'Approved plan and current-commit gates passed', summary: evidence } });
-      if (state.prFeedback && !complete(data)) throw new Error('The feedback completion check was not confirmed on the gated head');
+        status: 'completed', conclusion: 'success', output: { title: 'Approved plan and current-commit gates passed',
+          summary: build ? `${build.summary}\n\n${evidence}` : evidence } });
+      if ((state.prFeedback || build) && !complete(data)) throw new Error('The completion check was not confirmed on the gated head');
     }
     return pullNumber;
   }
@@ -1060,15 +1188,33 @@ export class GitHub implements Platform {
     const disposition = data.merged ? 'merged' : data.state === 'closed' ? 'closed' : 'open';
     const owned = data.user?.login === this.botLogin && data.body?.startsWith(featureMarker(state)) === true &&
       data.head.ref === state.branch && data.base.ref === state.baseBranch && typeof data.draft === 'boolean' &&
-      (!state.spec || this.ownsState(state) && data.number === state.prNumber &&
-        sameRepository(data.head.repo?.full_name ?? '', this.repository));
+      (!state.kind || this.ownsState(state) && data.number === state.prNumber &&
+        sameRepository(data.head.repo?.full_name ?? '', this.repository)) &&
+      (state.kind !== 'build' || sameRepository(data.base.repo?.full_name ?? '', this.repository));
     let mergeSha: string | undefined;
-    if (state.spec && owned && data.merged && data.state === 'closed' && data.head.sha === state.headSha &&
+    if (state.kind && owned && data.merged && data.state === 'closed' && data.head.sha === state.headSha &&
         data.merge_commit_sha && shaSchema.safeParse(data.merge_commit_sha).success) {
       const { data: commit } = await this.api.git.getCommit({ ...this.scope, commit_sha: data.merge_commit_sha });
       if (commit.sha === data.merge_commit_sha) mergeSha = commit.sha;
     }
+    let buildManifestMatches: boolean | undefined;
+    if (state.kind === 'build' && mergeSha && state.buildOutput?.headSha === state.headSha) {
+      const base = { branch: state.baseBranch, controlSha: state.controlSha };
+      try {
+        const [gate, merged] = await Promise.all([
+          this.buildBaseline({ ...base, sha: state.headSha }, 'snapshot'),
+          this.buildBaseline({ ...base, sha: mergeSha }, 'snapshot'),
+        ]);
+        const raw = gate.files.get(buildManifestPath);
+        buildManifestMatches = raw !== undefined && raw === merged.files.get(buildManifestPath) &&
+          manifestHash(raw) === state.buildOutput.manifestHash;
+      } catch (error) {
+        if (!(error instanceof SpecBaselineDefect)) throw error;
+        buildManifestMatches = false;
+      }
+    }
     return { disposition, id: data.node_id, headSha: data.head.sha, draft: data.draft === true, owned,
+      ...(buildManifestMatches !== undefined ? { buildManifestMatches } : {}),
       ...(mergeSha ? { mergeSha } : {}),
       reviewPending: data.requested_reviewers?.some(copilotBot) ?? false };
   }
@@ -1261,6 +1407,54 @@ export class GitHub implements Platform {
       if (task.issueNumber) await this.api.issues.update({ ...this.scope, issue_number: task.issueNumber,
         state: 'closed', state_reason: 'completed' });
     }
+  }
+
+  async reportBuildDebt(): Promise<void> {
+    const number = this.policy.spec?.build.statusIssue;
+    if (!number) return;
+    const base = await this.baseline();
+    const { requirements, features } = await buildDebt(await this.buildBaseline(base, 'snapshot'));
+    const body = `## Build debt on \`${base.branch}\`\n\nUnbuilt requirements: ${requirements.join(', ') || 'none'}.\n\n` +
+      `Unbuilt or changed features: ${features.join(', ') || 'none'}.`;
+    if (Buffer.byteLength(body) > 65_000) throw new Error('Build debt is too large for the standing issue comment');
+    await this.issue(number);
+    if (await this.head(base.branch) !== base.sha) throw new Error('Default branch moved during build debt reconciliation');
+    await this.comment(number, 'build-debt', body);
+  }
+
+  async releaseBuildTag(name: string, mergeSha: string): Promise<'complete' | 'conflict'> {
+    if (!this.policy.spec?.build.tag || !validBuildTagName(name) ||
+        !shaSchema.safeParse(mergeSha).success) throw new Error('Invalid or disabled build tag');
+    const tag = `build/${name}`;
+    const ref = `tags/${tag}`;
+    const existing = async () => {
+      const current = await this.api.git.getRef({ ...this.scope, ref }).catch((error: unknown) => {
+        if (missing(error)) return undefined;
+        throw error;
+      });
+      if (!current) return undefined;
+      if (current.data.object.type !== 'tag') return 'conflict' as const;
+      const { data: annotated } = await this.api.git.getTag({ ...this.scope, tag_sha: current.data.object.sha });
+      return annotated.tag === tag && annotated.object.type === 'commit' && annotated.object.sha === mergeSha ?
+        'complete' as const : 'conflict' as const;
+    };
+    const present = await existing();
+    if (present) return present;
+    const { data: merge } = await this.api.git.getCommit({ ...this.scope, commit_sha: mergeSha });
+    const date = merge.committer?.date;
+    if (merge.sha !== mergeSha || !date || !Number.isFinite(Date.parse(date))) throw new Error('Invalid build tag target');
+    // A retry after a lost tag-object response must create the same Git object.
+    const tagger = { name: this.botLogin, email: `${this.botLogin.slice(0, -5)}@users.noreply.github.com`, date };
+    const { data } = await this.api.git.createTag({ ...this.scope, tag, message: `Verified SDLC build ${name}`,
+      object: mergeSha, type: 'commit', tagger });
+    try { await this.api.git.createRef({ ...this.scope, ref: `refs/${ref}`, sha: data.sha }); }
+    catch (error) {
+      if (!(error instanceof Error && 'status' in error && [409, 422].includes(Number(error.status)))) throw error;
+      const observed = await existing();
+      if (observed) return observed;
+      throw error;
+    }
+    return 'complete';
   }
 
   async retireTasks(numbers: number[]): Promise<void> {

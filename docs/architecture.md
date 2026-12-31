@@ -97,6 +97,7 @@ flowchart TD
     ArchArtifacts -->|"Download and validate"| ArchController
     ArchController -->|"Publish accepted changes or approved integration"| ArchBranch
     ArchController -->|"Only publish a ready head after all required gates"| ArchPR
+    ArchPR -->|"Verify spec or build merge before credit"| ArchController
     ArchPR -->|"Optional: poll Copilot review and check on the published head"| ArchController
     ArchTargetCode -->|"Same optional feedback from the registered target"| ArchController
     ArchController -->|"Delivery only: exact maintainer patch-hash command"| ArchMaintenance
@@ -594,8 +595,9 @@ to these records or the build manifest.
 For a `build`, the decompose, code and test roles use the trusted overlays in
 `control/.github/agents/`. They read `specInputs` in the context: the bounded
 in-scope feature files and the constitution at the frozen snapshot, as
-untrusted data. Preparation first derives the spec and manifest hashes from
-the restored checkout, and it refuses a difference from the frozen values.
+untrusted data. Preparation derives the spec and manifest hashes from the
+restored checkout. The spec must match the freeze. The manifest must match
+the freeze on the baseline or the controller's recorded hash on a candidate.
 The frozen `build.automatic` list and the approved grants give
 `mutableBaselineTests`. The frozen `build.removable` list gives
 `removableTests`, and a grant never adds a deletion. The task, job, file and
@@ -667,7 +669,7 @@ sequenceDiagram
     HwWorker->>HwWorker: Render approved blocks from the immutable proposal and allocation
     end
     opt Build agent job
-    HwWorker->>HwWorker: Derive the spec and manifest hashes from the checkout, refuse a difference from the frozen snapshot, and add bounded specInputs as untrusted data
+    HwWorker->>HwWorker: Verify the frozen spec and the expected baseline or candidate manifest, and add bounded specInputs as untrusted data
     end
   HwWorker->>HwWorker: Derive capabilities: immutable, editable and removable baseline tests, change limits, coverage gate, and any current baseline numbers
     opt PR feedback
@@ -749,10 +751,13 @@ sequenceDiagram
         HwControl->>HwState: Retain a separate patch proposal and wait for a writer hash command
         Note over HwControl,HwBranch: Maintenance pass does not publish feature changes or satisfy a gate
           end
-            opt Coding, testing, or documentation stage proposes text changes
+            opt Proposed text changes, or a first build coding result that needs only the manifest
               opt Spec change writer
         HwControl->>HwControl: Verify cumulative blocks, operations, IDs and hashes against approval
         HwControl->>HwControl: Validate generated requirements and issue record separately and include both in the commit and replay checks
+              end
+              opt Build
+        HwControl->>HwControl: Generate the static manifest from frozen records and candidate tests, also for a feedback repair, then include it in change limits and replay checks
               end
               opt Feedback repair on an existing PR
         HwControl->>HwState: Persist the job and exact proposed commit before the ref update
@@ -1314,8 +1319,8 @@ flowchart TD
     RecoveryRollback -->|"Retry after interruption"| RecoveryRollback
     RecoveryRollback -->|"Rollback complete"| RecoveryInvalidate
     RecoveryActive -->|"Feedback policy removed or PR no longer controller-owned"| RecoveryInvalidate
-    RecoveryInvalidate -->|"Merged PR, verified for spec changes"| RecoveryMerged["merged: close child tasks and release locks"]
-    RecoveryInvalidate -->|"Unverified spec merge"| RecoveryCancelled
+    RecoveryInvalidate -->|"Merged PR, verified for spec changes and builds"| RecoveryMerged["merged: close child tasks and release locks"]
+    RecoveryInvalidate -->|"Unverified spec or build merge"| RecoveryCancelled
     RecoveryActive -->|"Unrelated spec movement before publication"| RecoverySpecMerge["Merge snapshots and repeat all spec gates"] --> RecoveryActive
     RecoveryActive -->|"Affected feature moved"| RecoveryBlocked
     RecoveryInvalidate -->|"Outside push: discard findings"| RecoveryPR["pr_open: leave review to humans"]
@@ -1608,6 +1613,7 @@ flowchart LR
         ComponentIntakeRules["intake.ts"]
         ComponentContracts["contracts.ts"]
         ComponentChanges["changes.ts"]
+        ComponentBuild["build.ts"]
         ComponentRecovery["recovery.ts"]
         ComponentDependencies["dependencies.ts"]
     end
@@ -1624,6 +1630,7 @@ flowchart LR
     ComponentReconcile -->|"Select issues and targets, then reconcile"| ComponentController
     ComponentReconcile -->|"Construct a control or target-bound adapter and verify the target"| ComponentGitHub
     ComponentReconcile -->|"Authenticate new target receipts"| ComponentReceipts
+    ComponentReconcile -->|"Report scheduled build debt"| ComponentGitHub
     ComponentReceipts -->|"Start intake through the normal tick"| ComponentController
     ComponentReceipts -->|"Cursor, target API, and control revision"| ComponentGitHub
     ComponentGitHub -->|"Target state paths, run titles, and exposure rank"| ComponentTargets
@@ -1655,11 +1662,13 @@ flowchart LR
     ComponentController -->|"Pinned alternatives and patch authority"| ComponentDependencies
     ComponentGitHub -->|"Validate artifacts and migrate stored state"| ComponentContracts
     ComponentGitHub -->|"Validate writes and compare trusted paths"| ComponentChanges
+    ComponentGitHub -->|"Generate build manifests and compute debt"| ComponentBuild
     ComponentGitHub -->|"Recheck approved integration authority"| ComponentRecovery
     ComponentGitHub -->|"Enforce dependency pins before publication"| ComponentDependencies
     ComponentGitHub -->|"Render feedback summary for the new head"| ComponentFeedback
     ComponentWorker -->|"Select only accepted fixes"| ComponentFeedback
     ComponentWorker -->|"Read registered lifecycle"| ComponentGitHub
+    ComponentWorker -->|"Check build snapshot and manifest binding"| ComponentBuild
     ComponentWorker -->|"Check approval integrity and read current baseline coverage"| ComponentLifecycle
     ComponentWorker -->|"Validate runtime policy, job inputs and reports"| ComponentContracts
     ComponentWorker -->|"Collect bounded text changes"| ComponentChanges
@@ -1811,6 +1820,24 @@ the reported merge commit in the source repository before it stores
 `spec.mergeSha` and reports **Spec merged. Not yet built.** An unverified
 merge ends the lifecycle without credit.
 
+For a build, the controller writes the manifest in the same commit as the
+accepted edit. The first accepted coding result of a nonempty build can
+write only the manifest when the existing code already meets the scope. A
+feedback repair on the original draft build PR regenerates it too. The
+manifest hash is bound to the candidate head in state. The manifest records
+the static test paths and per-ID and per-feature hashes. It carries forward
+unselected hashes and removes retired IDs in scope. It contains no gate
+evidence. The build PR and `SDLC / Complete` show the current-head trace
+summary and links to the full gate evidence.
+
+Before build publication, the controller verifies the lock, rechecks the
+freeze and whole-file test authority on the default branch, and verifies
+the complete candidate diff budget. To credit a merge, it also compares
+the merged manifest bytes with the gated manifest bytes. It saves the
+verified merge and optional tag intent before it closes task issues or
+creates the tag. Scheduled reconciliation finishes those effects and
+reports per-ID and per-feature debt on the configured standing issue.
+
 ### Schema Migration
 
 New records and all writes use `schemaVersion: 2`. The shared loader validates
@@ -1895,8 +1922,9 @@ lifecycle, or a `cancelled` lifecycle without a feature PR, has no pending costs
 and its final status write succeeds. Later reconciliations stop after the state
 read and any migration write, so a finished record costs one read and no issue,
 comment, or PR request. A `cancelled` lifecycle with a PR stays active except
-after confirmed closure or merge of a spec PR and lock cleanup. The stored record still blocks
-a second lifecycle for the same issue.
+after confirmed closure or merge of a spec or build PR and lock cleanup.
+A build also stays active while its task closures or tag intent are pending.
+The stored record still blocks a second lifecycle for the same issue.
 
 The migration does not authorize new work or relax trusted-revision checks.
 Deploy only after older controller and worker runs are idle, following
@@ -1919,6 +1947,8 @@ Deploy only after older controller and worker runs are idle, following
 | `spec.specHash` | Hash of all candidate feature records. A new spec head invalidates this hash and prior evidence. |
 | `job.specSha`, `job.specHash`, `evidence[].specHash` | Required snapshot references for spec candidate gates and frozen builds. Spec candidate jobs use the current head as `specSha`. |
 | `build.conflicts`, `build.automatic`, `build.removable`, `build.grants` | Frozen whole-file baseline test lists: mixed files that need a grant, files a build edits without one, the part of them it may delete, and the approved grants. The plan hash covers the first three. A grant never adds a deletion right. |
+| `buildOutput` | Binds the candidate head to the controller-generated manifest hash, independently of the frozen baseline manifest. |
+| `buildRelease` | Stores the verified merge SHA and tracks task closure and optional annotated tag creation. |
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind the execution breakdown and optional split step; during feedback also bind the round, original head, finding hash, and verdicts |
 | `job.findingsHash` | Bind the read-only triage result to the exact collected findings |
@@ -2374,7 +2404,13 @@ sequenceDiagram
     TeControl->>TeTarget: Check base movement, require revision on overlap or trusted drift, integrate unrelated specs and repeat gates
     TeControl->>TeTarget: Recheck the complete candidate and the snapshot hash against the gated head
     end
+    opt Build publication
+    TeControl->>TeTarget: Recheck the freeze, test authority and candidate manifest before opening the gated PR
+    end
   TeControl->>TeTarget: Publish accepted commits, final PR, and check with the per-target token
+    opt Human merged a build PR
+    TeControl->>TeTarget: Verify PR identity, gated head, merge commit and identical manifest before build credit
+    end
     opt Authorized target feedback round
     TeControl->>TeTarget: Read the target PR and any selected review threads
     TeControl->>TeControl: Use registered workers here for triage and any repair and gates
@@ -2402,8 +2438,8 @@ A missing constitution at baseline preflight reaches the
 spec check so it can report `missing-constitution`. Preparation exposes
 verified metadata as `sourceSpec` in the worker context, not as write grants.
 For a build agent job, preparation also derives the spec and manifest hashes
-from the restored tree. It supplies `specInputs` only when they match the
-frozen values.
+from the restored tree. It supplies `specInputs` only when the spec matches
+the freeze and the manifest matches the state binding for that head.
 
 Consumers verify the manifest against their own registered job and the bundle
 against its size and SHA-256 digest, then restore the commit they need into

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Baseline, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
-import { frozenBuild, staleBuild, type BuildBaseline } from '../src/build.ts';
+import { buildManifest, frozenBuild, staleBuild, type BuildBaseline } from '../src/build.ts';
 import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type FeedbackThread, type Intake,
   type Policy, type Report, type Verdict } from '../src/contracts.ts';
 import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
@@ -203,6 +203,11 @@ class FakePlatform implements Platform {
     }
     this.changed += 1;
     const sha = this.changed.toString(16).padStart(40, '0');
+    if (state.kind === 'build') {
+      const base = await this.buildBaseline({ branch: state.baseBranch, sha: state.baseSha });
+      const candidate = await this.buildBaseline({ branch: state.baseBranch, sha: state.headSha });
+      this.builds.set(sha, { ...candidate, sha, files: new Map(candidate.files).set(buildManifestPath, buildManifest(state, base, candidate, changes)) });
+    }
     if (state.prFeedback) {
       assert.ok(this.draft);
       await beforePush!(sha);
@@ -213,6 +218,10 @@ class FakePlatform implements Platform {
     return sha;
   }
   async publish(state: Lifecycle) {
+    if (state.kind === 'build') {
+      assert.deepEqual(this.stored!.state.publishIntent, state.prNumber ? undefined : { branch: state.branch, headSha: state.headSha });
+      assert.equal(state.buildOutput?.headSha, state.headSha);
+    }
     this.published += 1;
     if (state.prFeedback) {
       assert.ok(this.draft);
@@ -222,9 +231,10 @@ class FakePlatform implements Platform {
     return 126;
   }
   async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
+  buildManifestMatches = true;
   async feedbackPull(state: Lifecycle) {
     return { disposition: await this.pullRequest(), headSha: this.head ?? state.headSha, mergeSha: this.mergeSha,
-      id: 'PR_126', draft: this.draft, reviewPending: this.reviewPending, owned: this.owned };
+      id: 'PR_126', draft: this.draft, reviewPending: this.reviewPending, owned: this.owned, buildManifestMatches: this.buildManifestMatches };
   }
   async copilotReview(_state: Lifecycle, request: boolean) {
     this.polls += 1;
@@ -260,6 +270,7 @@ class FakePlatform implements Platform {
     return { replied: true, resolved: resolve };
   }
   async closeTasks() { this.closedTasks += 1; }
+  async releaseBuildTag(_name: string, _mergeSha: string): Promise<'complete' | 'conflict'> { return 'complete'; }
   async retireTasks(numbers: number[]) { this.retired.push(...numbers); }
   reply(body: string, actor = 'requester') {
     this.messages.push({ id: this.messages.length + 1, body, actor, human: true, createdAt: '2026-09-08T12:00:00Z' });
@@ -5423,6 +5434,7 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
         state.job = undefined;
         state.phase = 'reviewing';
         state.headSha = 'b'.repeat(40);
+        state.buildOutput = { headSha: state.headSha, manifestHash: 'b'.repeat(64) };
         for (const task of state.tasks) task.completed = true;
         const build = frozenBuild(state);
         state.evidence = [{ stage: 'validate', kind: 'build', sha: state.headSha, jobId: 'validation', runId: 7,
@@ -5442,7 +5454,8 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
       platform.finish({ convergence: 'converged', trace: complete });
       await controller.tick(123);
       assert.deepEqual(platform.stored!.state.evidence.find(item => item.stage === 'review')?.trace, complete);
-      assert.match(platform.stored!.state.error!, /requires the build manifest publisher/);
+      assert.equal(platform.stored!.state.phase, 'pr_open');
+      assert.equal(platform.published, 1);
       assert.equal(platform.stored!.state.publishIntent, undefined);
     } else if (variant !== 'repair') {
       if (variant === 'outside scope') platform.finish({ outcome: 'changes_requested', convergence: [{ id: 'REQ-013-001', gap: 'Add a test' }] });
@@ -5465,7 +5478,74 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
       assert.match(platform.stored!.state.error!, /Repair budget exhausted/);
     }
     assert.equal(platform.stored!.state.evidence.some(item => item.stage === 'review'), variant === 'converged');
-    assert.equal(platform.published, 0);
+    assert.equal(platform.published, variant === 'converged' ? 1 : 0);
+  }
+});
+
+test('manifest-only rework passes current-head gates and reconciles verified release effects', async () => {
+  for (const mode of ['off', 'tag', 'wrong head', 'wrong manifest', 'disabled'] as const) {
+    const policy = policySchema.parse({ ...specPolicy, spec: { build: { tag: mode === 'tag' } } });
+    const setup: BuildSetup = baseline => baseline.files.set(buildManifestPath, JSON.stringify({
+      ...manifest, features: { '012': { ...manifest.features['012'], bodyHash: 'e'.repeat(64) } },
+    }));
+    const { platform, controller } = await buildCoding(setup, undefined, policy);
+    platform.finish({});
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    const id = 'REQ-012-001';
+    const gate = state.headSha;
+    assert.notEqual(gate, state.baseSha);
+    assert.equal(state.buildOutput?.headSha, gate);
+    assert.equal(platform.changed, 1);
+    const code = 'apps/reader.js';
+    const path = 'test/reader.test.ts';
+    platform.trees.set(gate, new Map([code, path].map(name => [name, { type: 'blob', mode: '100644' }])));
+    for (const stage of ['scan', 'security', 'test', 'validate', 'document', 'review'] as const) {
+      assert.equal(platform.stored!.state.job?.stage, stage);
+      platform.finish(stage === 'scan' ? { kind: 'build' } : stage === 'validate' ? { kind: 'build', traceability: { buildHash: buildHash(frozenBuild(state)),
+        planHash: state.plan!.hash, tests: { [id]: [{ path, name: [id] }] } } } :
+        stage === 'review' ? { convergence: 'converged', trace: { [id]: { code: [code], tests: [path] } } } : {});
+      await controller.tick(123);
+    }
+    assert.equal(platform.stored!.state.phase, 'pr_open');
+    let tagCalls = 0;
+    platform.releaseBuildTag = async (name, sha) => {
+      assert.deepEqual(platform.stored!.state.buildRelease, { tag: name, mergeSha: sha, tasksClosed: true });
+      assert.equal(name, 'issue-123-v1');
+      if (++tagCalls === 1) throw new Error('Tag acknowledgement lost');
+      return tagCalls === 2 ? 'conflict' : 'complete';
+    };
+    platform.disposition = 'merged';
+    if (mode === 'wrong head') platform.head = 'e'.repeat(40);
+    if (mode === 'wrong manifest') platform.buildManifestMatches = false;
+    if (mode === 'disabled') {
+      const before = platform.raw;
+      await new Controller(platform, policy, undefined, false).tick(123);
+      assert.equal(platform.raw, before);
+      assert.equal(platform.closedTasks, 0);
+      assert.equal(tagCalls, 0);
+      continue;
+    }
+    if (mode === 'tag') {
+      await assert.rejects(controller.tick(123), /Tag acknowledgement lost/);
+      assert.equal(platform.stored!.state.phase, 'merged');
+      assert.equal(platform.stored!.state.quiescent, undefined);
+      await controller.tick(123);
+      assert.match(platform.outputs.get('status')!, /conflicts with the verified merge/);
+      assert.equal(platform.stored!.state.quiescent, undefined);
+    }
+    await controller.tick(123);
+    const finished = platform.stored!.state;
+    const verified = mode === 'off' || mode === 'tag';
+    assert.equal(finished.phase, verified ? 'merged' : 'cancelled');
+    assert.equal(platform.closedTasks, verified ? 1 : 0);
+    assert.equal(platform.locks.size, 0);
+    assert.equal(finished.quiescent, true);
+    assert.equal(finished.buildRelease?.mergeSha, verified ? platform.mergeSha : undefined);
+    assert.match(platform.outputs.get('status')!, verified ? /Built from spec/ : /Build merge not credited/);
+    await controller.tick(123);
+    assert.equal(tagCalls, mode === 'tag' ? 3 : 0);
+    assert.equal(platform.closedTasks, verified ? 1 : 0);
   }
 });
 
@@ -5789,6 +5869,147 @@ test('a retirement-only convergence trace with no paths survives collection, acc
     const stored = lifecycleSchema.parse(JSON.parse(JSON.stringify(platform.stored!.state)));
     assert.deepEqual(stored.evidence.find(item => item.stage === 'review')?.trace, trace);
     assert.equal(platform.published, 0);
+  } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
+});
+
+// Spawns the real worker against the mocked control plane in an existing checkout and returns the process result.
+function workerProcess(checkout: ReturnType<typeof workerCheckout>, state: Lifecycle, operation: string, env: Record<string, string> = {}) {
+  const job = state.job!;
+  const preload = join(checkout.directory, 'mock-github.mjs');
+  writeFileSync(preload, workerMock);
+  return spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, resolve('src/worker.ts'), operation], {
+    cwd: checkout.directory, encoding: 'utf8', env: { ...process.env, MOCK_STATE: JSON.stringify(state), MOCK_SPEC: JSON.stringify({ build: {} }),
+      MOCK_TREE: JSON.stringify(checkout.tree), MOCK_BASE: state.baseSha, GITHUB_WORKSPACE: checkout.directory,
+      GITHUB_OUTPUT: join(checkout.directory, 'github-output.txt'), GITHUB_REPOSITORY: 'owner/repo', GH_TOKEN: 'unused',
+      SDLC_BOT_LOGIN: 'sdlc[bot]', SDLC_ISSUE: String(state.issueNumber), SDLC_JOB: job.id, SDLC_SOURCE_SHA: job.inputSha,
+      SDLC_CONTROL_SHA: job.controlSha, SDLC_STAGE: job.stage, GITHUB_SHA: job.controlSha, GITHUB_ACTOR: 'sdlc[bot]',
+      SDLC_AIC_CREDIT_LIMIT: '', SDLC_KIND: 'build', ...env },
+  });
+}
+
+test('an empty first coding result of a retirement-only or modified-only build commits the manifest before every gate', async () => {
+  const modified = JSON.stringify({ ...manifest, built: { 'REQ-012-001': 'd'.repeat(64) } });
+  const code = 'apps/reader.js';
+  const path = 'test/reader.test.ts';
+  const cases = [['retirement', retirement, 'REQ-012-002', 'retired'], ['modified', modified, 'REQ-012-001', 'modified']] as const;
+  for (const [name, previous, id, kind] of cases) {
+    const checkout = workerCheckout({ [buildManifestPath]: previous, ...kind === 'modified' ? { [code]: 'existing', [path]: annotation(id) } : {} });
+    try {
+      const { platform, controller } = await buildCoding(input => { input.files.set(buildManifestPath, previous); },
+        undefined, specPolicy, [buildTask(kind === 'retired' ? 'remove' : 'confirm', [id])], checkout.sha);
+      const state = platform.stored!.state;
+      assert.deepEqual(frozenBuild(state).scope, { added: [], modified: [], retired: [], rework: [], [kind]: [id] }, name);
+      const { collected, result } = runWorker(checkout, state, {}, {}, { outcome: 'pass', summary: 'The existing code already meets the scope.' });
+      assert.equal(collected.status, 0, collected.stderr);
+      assert.deepEqual(result.changes, [], name);
+      platform.finish(result);
+      await controller.tick(123);
+      const gate = platform.stored!.state;
+      assert.equal(platform.changed, 1, name);
+      assert.notEqual(gate.headSha, gate.baseSha, name);
+      assert.equal(gate.buildOutput?.headSha, gate.headSha, name);
+      const written = JSON.parse(platform.builds.get(gate.headSha)!.files.get(buildManifestPath)!);
+      assert.equal(written.built[id], kind === 'retired' ? undefined : readerRecord.active[id], name);
+      assert.deepEqual(written.scope, frozenBuild(gate).scope, name);
+      platform.trees.set(gate.headSha, new Map([code, path].map(file => [file, { type: 'blob', mode: '100644' }])));
+      const tests: Record<string, { path: string; name: string[] }[]> = kind === 'retired' ? {} : { [id]: [{ path, name: [id] }] };
+      const trace = { [id]: kind === 'retired' ? { code: [], tests: [] } : { code: [code], tests: [path] } };
+      for (const stage of ['scan', 'security', 'test', 'validate', 'document', 'review'] as const) {
+        assert.equal(platform.stored!.state.job?.stage, stage, name);
+        assert.equal(platform.stored!.state.job?.inputSha, gate.headSha, name);
+        platform.finish(stage === 'scan' ? { kind: 'build' } : stage === 'validate' ? { kind: 'build', traceability: {
+          buildHash: buildHash(frozenBuild(gate)), planHash: gate.plan!.hash, tests } } :
+          stage === 'review' ? { convergence: 'converged', trace } : {});
+        await controller.tick(123);
+      }
+      const finished = platform.stored!.state;
+      assert.deepEqual([finished.phase, finished.error, platform.published, platform.changed], ['pr_open', undefined, 1, 1], name);
+    } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
+  }
+});
+
+test('a writer-requested build PR repair regenerates the manifest on the original draft and repeats every gate', async () => {
+  const feedback = policySchema.parse({ ...specPolicy, prFeedback: { autoRound: false, sources: ['copilot_review'], maxRounds: 2,
+    resolveFixedBotThreads: false } });
+  const id = 'REQ-012-001';
+  const code = 'apps/reader.js';
+  const path = 'test/reader.test.ts';
+  const checkout = workerCheckout({ [path]: annotation(id) });
+  try {
+    const { platform, controller } = await buildCoding(undefined, undefined, feedback);
+    const current = () => platform.stored!.state;
+    const gates = async (validate?: () => Partial<Report>) => {
+      platform.trees.set(current().headSha, new Map([code, path].map(file => [file, { type: 'blob', mode: '100644' }])));
+      for (const stage of ['scan', 'security', 'test', 'validate', 'document', 'review'] as const) {
+        assert.equal(current().job?.stage, stage);
+        const state = current();
+        platform.finish(stage === 'scan' ? { kind: 'build' } : stage === 'validate' ? validate?.() ?? { kind: 'build', traceability: {
+          buildHash: buildHash(frozenBuild(state)), planHash: state.plan!.hash, tests: { [id]: [{ path, name: [id] }] } } } :
+          stage === 'review' ? { convergence: 'converged', trace: { [id]: { code: [code], tests: [path] } } } : {});
+        await controller.tick(123);
+      }
+    };
+    platform.finish({ changes: [{ path: code, content: 'first' }] });
+    await controller.tick(123);
+    await gates();
+    const published = current().headSha;
+    assert.deepEqual([current().phase, current().prNumber, current().prFeedback, platform.published], ['pr_open', 126, undefined, 1]);
+    platform.threads = [{ ...thread(1), path: code }];
+    platform.reply('/sdlc address r1', 'maintainer');
+    await controller.tick(123);
+    assert.equal(current().job?.purpose, 'pr_feedback');
+    platform.finish({ verdicts: [verdict('F1', 'fix')], findingsHash: current().job!.findingsHash });
+    await controller.tick(123);
+    assert.deepEqual([current().job?.stage, current().job?.taskId, platform.draft, current().evidence], ['code', null, true, []]);
+    platform.finish({ changes: [{ path: code, content: 'fixed' }] });
+    await controller.tick(123);
+    const repaired = current().headSha;
+    assert.notEqual(repaired, published);
+    assert.equal(current().buildOutput?.headSha, repaired);
+    assert.equal(platform.changed, 2);
+    assert.ok(platform.builds.get(repaired)!.files.has(buildManifestPath));
+    assert.deepEqual(platform.feedbackEvents, ['draft', 'push']);
+    // The real worker prepares the repair's validation job and its traceability job checks the round binding.
+    const validate = () => {
+      const state = current();
+      const prepared = workerProcess(checkout, state, 'prepare');
+      assert.equal(prepared.status, 0, prepared.stderr);
+      const contextPath = join(checkout.directory, '.sdlc-context.json');
+      const context = JSON.parse(readFileSync(contextPath, 'utf8'));
+      assert.equal(context.state.prFeedback, undefined);
+      assert.equal(context.prFeedback.round, 1);
+      for (const [file, text] of platform.builds.get(state.baseSha)!.files) {
+        mkdirSync(dirname(join(checkout.directory, 'baseline', file)), { recursive: true });
+        writeFileSync(join(checkout.directory, 'baseline', file), text);
+      }
+      const results = join(checkout.directory, 'trace-results.jsonl');
+      writeFileSync(results, [['test:start', 0, path, id, null, false, false], ['test:pass', 0, path, id, 'test', false, false],
+        ['summary', true, 1]].map(row => JSON.stringify(row)).join('\n') + '\n');
+      const output = join(checkout.directory, 'github-output.txt');
+      const trace = (env: Record<string, string> = {}) => {
+        writeFileSync(output, '');
+        return workerProcess(checkout, state, 'traceability', { SDLC_TRACE_RESULTS: results, ...env });
+      };
+      const { prFeedback, ...rest } = context;
+      writeFileSync(contextPath, JSON.stringify({ ...rest, state: { ...context.state, prFeedback } }));
+      assert.match(trace().stderr, /Unexpected PR feedback in the ordinary state/);
+      writeFileSync(contextPath, JSON.stringify(rest));
+      assert.match(trace().stderr, /Execution breakdown changed/);
+      writeFileSync(contextPath, JSON.stringify(context));
+      const traced = trace();
+      assert.equal(traced.status, 0, traced.stderr);
+      const traceability = JSON.parse(readFileSync(output, 'utf8').trim().slice('traceability='.length));
+      assert.deepEqual(traceability.tests, { [id]: [{ path, name: [id] }] });
+      return { kind: 'build' as const, traceability };
+    };
+    await gates(validate);
+    const finished = current();
+    assert.deepEqual([finished.phase, finished.prNumber, finished.headSha, finished.prFeedback?.status, finished.prFeedback?.repairedSha],
+      ['pr_open', 126, repaired, 'done', repaired]);
+    assert.deepEqual([platform.published, platform.draft, platform.changed], [2, false, 2]);
+    assert.deepEqual(platform.feedbackEvents, ['draft', 'push', 'publish', 'ready', 'reply:T1']);
+    assert.deepEqual(new Set(finished.evidence.map(item => item.sha)), new Set([repaired]));
+    assert.equal(finished.evidence.length, 6);
   } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
 });
 

@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { approvedGrants, assertFrozen, BuildRefusal, checkedSpecInputs, freezeBuild, frozenBuild, staleBuild, type BuildBaseline } from '../src/build.ts';
+import { approvedGrants, assertFrozen, buildDebt, buildManifest, BuildRefusal, checkedSpecInputs, freezeBuild, frozenBuild, staleBuild,
+  type BuildBaseline } from '../src/build.ts';
 import { assessChanges, changeAuthority, describeCapabilities } from '../src/changes.ts';
-import { buildManifestPath, checkSpecSnapshot, constitutionPath } from '../src/spec.ts';
+import { buildManifestPath, buildManifestSchema, checkSpecSnapshot, constitutionPath, deriveRequirements } from '../src/spec.ts';
 import { approvedBuild, buildRequest, enabledPolicy, fixtureBaseline, manifestText, plannedBuild, readerRecord, readNote,
   type FixtureBaseline } from './fixtures/build.ts';
 
@@ -17,6 +18,38 @@ const matrix = {
 };
 // REQ-012-001 changed since the last build and REQ-012-002 is retired.
 const changed = { 'REQ-012-001': 'd'.repeat(64), 'REQ-012-002': readerRecord.retired['REQ-012-002']! };
+
+test('partial builds retain unselected debt even after the global hash matches', async () => {
+  const baseline = fixtureBaseline({ 'test/old.test.ts': leaf('REQ-012-002') }, changed, 'e'.repeat(64));
+  for (const name of ['spec.md', 'plan.md']) {
+    baseline.files.set(`specs/013-read-note/${name}`, readNote(name).replaceAll('REQ-012-', 'REQ-013-'));
+  }
+  const second = deriveRequirements(baseline.files, { '012': readerRecord, '013': {
+    ...readerRecord, active: {}, retired: { 'REQ-013-002': readerRecord.retired['REQ-012-002']! },
+  } })['013'];
+  baseline.files.set('specs/013-read-note/requirements.json', JSON.stringify(second, null, 2) + '\n');
+  const previous = buildManifestSchema.parse(JSON.parse(baseline.files.get(buildManifestPath)!));
+  previous.built['REQ-013-001'] = 'f'.repeat(64);
+  previous.features['013'] = { bodyHash: 'a'.repeat(64), planHash: readerRecord.planHash };
+  baseline.files.set(buildManifestPath, JSON.stringify(previous));
+  const a = await approvedBuild(baseline, [], ['012']);
+  const changes = [{ path: 'test/old.test.ts', content: null }, { path: 'test/a.test.ts', content: leaf('REQ-012-001') }];
+  const bytes = buildManifest(a, baseline, baseline, changes);
+  assert.equal(bytes, buildManifest(a, baseline, baseline, changes));
+  const first = buildManifestSchema.parse(JSON.parse(bytes));
+  assert.deepEqual(first.built, { ...readerRecord.active, 'REQ-013-001': previous.built['REQ-013-001'] });
+  assert.deepEqual(first.features['013'], previous.features['013']);
+  assert.deepEqual(first.trace, { 'REQ-012-001': ['test/a.test.ts'] });
+  const partial = { ...baseline, files: new Map(baseline.files).set(buildManifestPath, bytes), tests: new Map([['test/a.test.ts', changes[1]!.content!]]) };
+  assert.deepEqual(await buildDebt(partial), { requirements: ['REQ-013-001'], features: ['013'] });
+  const b = await approvedBuild(partial, [], ['013']);
+  assert.equal(frozenBuild(b).specHash, first.specHash);
+  const repaired = buildManifest(b, partial, partial, [{ path: 'test/b.test.ts', content: leaf('REQ-013-001') }]);
+  assert.notEqual(repaired, buildManifest(b, partial, partial, []));
+  assert.deepEqual(JSON.parse(repaired).trace, { 'REQ-012-001': ['test/a.test.ts'], 'REQ-013-001': ['test/b.test.ts'] });
+  assert.deepEqual(await buildDebt({ ...partial, files: new Map(partial.files).set(buildManifestPath, repaired) }),
+    { requirements: [], features: [] });
+});
 function verdict(state: Awaited<ReturnType<typeof plannedBuild>>, input: BuildBaseline, path: string, content: string | null = 'changed') {
   const [kind, context] = changeAuthority(state, [...input.tests.keys()].sort());
   return assessChanges([{ path, content }], 'test', enabledPolicy, kind, context);

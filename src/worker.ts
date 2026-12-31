@@ -5,7 +5,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { checkedBuildSnapshot, checkedSpecInputs, frozenBuild } from './build.ts';
+import { checkedBuildSnapshot, checkedCandidateSpecInputs, frozenBuild } from './build.ts';
 import { assessChanges, changeAuthority, changeLimits, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges,
   type Capabilities, type ChangeContext } from './changes.ts';
 import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, lifecycleSchema, policySchema, reportSchema, resolvePolicy, shaSchema, specPolicySchema,
@@ -215,7 +215,7 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   // matches the freeze fails before any agent runs, and no part of it is cut to fit.
   const specInputs = record.state.kind === 'build' && !isCheck(job.stage) ? (() => {
     if (!policy.spec) throw new Error('Spec policy is required for build jobs');
-    return checkedSpecInputs(requireFrozenBuild(record.state), readSpecFiles(join(workspace, 'source'), policy.spec), policy.spec);
+    return checkedCandidateSpecInputs(record.state, readSpecFiles(join(workspace, 'source'), policy.spec), policy.spec);
   })() : undefined;
   if (!isCheck(job.stage)) {
     writeFileSync(join(workspace, '.sdlc-persona.md'), readPersona(join(root, '.github/agents'), job.stage, profile.kind));
@@ -239,6 +239,8 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     decisions: job.purpose && job.purpose !== 'pr_feedback' ? [] : activeDecisions(record.state),
     ...(job.purpose === 'pr_feedback' ? { findings: prFeedback!.findings } : {}),
     ...(prFeedback?.status === 'repairing' && ['code', 'review'].includes(job.stage) ? { repairs: feedbackFixes(prFeedback) } : {}),
+    // No agent reads the build validation context. Its traceability job rechecks the repair binding with the round.
+    ...(prFeedback && state.kind === 'build' && job.stage === 'validate' ? { prFeedback } : {}),
   }, null, 2));
   mkdirSync(join(workspace, '.sdlc-output'), { recursive: true });
   if (input.stage === 'security' || input.stage === 'code') {
@@ -470,8 +472,11 @@ function checks(): void {
 }
 
 function checkTraceability() {
-  const { state, policy } = z.object({ state: lifecycleSchema, policy: policySchema })
-    .parse(JSON.parse(readFileSync('.sdlc-context.json', 'utf8')));
+  const context = z.object({ state: z.record(z.string(), z.unknown()), policy: z.unknown(), prFeedback: z.unknown().optional() })
+    .loose().parse(JSON.parse(readFileSync('.sdlc-context.json', 'utf8')));
+  if ('prFeedback' in context.state) throw new Error('Unexpected PR feedback in the ordinary state');
+  const state = lifecycleSchema.parse({ ...context.state, ...(context.prFeedback === undefined ? {} : { prFeedback: context.prFeedback }) });
+  const policy = policySchema.parse(context.policy);
   prepareContext(state, { issue: Number(process.env.SDLC_ISSUE), job: process.env.SDLC_JOB ?? '',
     sourceSha: process.env.SDLC_SOURCE_SHA ?? '', controlSha: process.env.SDLC_CONTROL_SHA ?? '', stage: 'validate', kind: 'build' });
   if (!policy.spec || !state.job?.planHash) throw new Error('Missing build validation policy or plan');

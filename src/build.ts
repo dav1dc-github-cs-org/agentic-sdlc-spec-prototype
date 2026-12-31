@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
+import typescript from 'typescript/package.json' with { type: 'json' };
 import { assertSourceConstitution, SourceConstitutionChanged, constitutionHash, isProtectedPath, isReservedForSpec, isSafePath, isTestPath,
   type SnapshotEntry } from './changes.ts';
 import { buildStateSchema, maxAutomaticTests, planPolicySchema, type BuildRequest, type FrozenBuild, type PlanPolicy, type Policy,
-  type SpecPolicy } from './contracts.ts';
+  type SpecPolicy, type Change } from './contracts.ts';
 import { buildHash, digest, hasFrozenInputs, matchesBuildPlan, planHash, type Plan } from './domain.ts';
-import type { Lifecycle } from './lifecycle.ts';
+import type { Job, Lifecycle } from './lifecycle.ts';
 import { buildManifestPath, buildManifestSchema, checkSpecSnapshot, constitutionPath, isSpecArtifact, parseSpec, requirementsSchema,
   scanAnnotations, specFeature, specHash, type BuildManifest, type RequirementsByFeature, type SpecFiles } from './spec.ts';
 
@@ -19,6 +20,7 @@ export interface BuildBaseline {
 }
 
 export const staleBuild = 'the spec changed since the freeze; use /sdlc revise';
+export const manifestHash = (raw?: string) => raw === undefined ? null : createHash('sha256').update(raw).digest('hex');
 const restrict = 'Build refused: restrict the scope by feature.';
 export class BuildRefusal extends Error {}
 // Fixed text for an exhausted budget. The controller never drops, merges or truncates work to fit.
@@ -55,7 +57,7 @@ async function snapshot({ files, policy, source, control, isAncestor }: BuildBas
   const manifest = raw === undefined ? undefined : buildManifestSchema.parse(JSON.parse(raw));
   if (manifest && !await isAncestor(manifest.specSha)) throw new SpecBaselineDefect('manifest-ancestry');
   return { records, manifest, specHash: specHash(records),
-    manifestHash: raw === undefined ? null : createHash('sha256').update(raw).digest('hex'),
+    manifestHash: manifestHash(raw),
     constitutionHash: constitutionHash(source, policy), controlConstitutionHash: constitutionHash(control, policy) };
 }
 
@@ -151,6 +153,14 @@ export function frozenBuild(state: Lifecycle) {
   return state.build;
 }
 
+// The first accepted coding result of an approved, nonempty build commits the controller-generated manifest, even when the
+// existing code already meets the scope. A later empty result or an empty feedback repair never writes.
+export function initialBuildWrite(state: Lifecycle, job: Pick<Job, 'stage'>): boolean {
+  if (state.kind !== 'build' || job.stage !== 'code' || state.buildOutput || state.prNumber !== undefined || state.prFeedback) return false;
+  const build = frozenBuild(state);
+  return build.requirements.length > 0 || build.scope.rework.length > 0;
+}
+
 export async function assertFrozen(state: Lifecycle, baseline: BuildBaseline): Promise<void> {
   const build = frozenBuild(state);
   try {
@@ -242,17 +252,70 @@ export function checkedSpecInputs(build: FrozenBuild, source: SpecFiles, limits:
   return specInputs(build, files, limits);
 }
 
-export function checkedBuildSnapshot(build: FrozenBuild, source: SpecFiles, limits: SpecPolicy) {
+export function checkedCandidateSpecInputs(state: Lifecycle, source: SpecFiles, limits: SpecPolicy) {
+  const build = frozenBuild(state);
+  const output = state.buildOutput;
+  if (state.headSha !== state.baseSha && output?.headSha !== state.headSha) throw new BuildRefusal(staleBuild);
+  const { files } = checkedBuildSnapshot(build, source, limits, output?.manifestHash ?? build.manifestHash);
+  return specInputs(build, files, limits);
+}
+
+export function checkedBuildSnapshot(build: FrozenBuild, source: SpecFiles, limits: SpecPolicy, expected = build.manifestHash) {
   const files = new Map([...source].map(([path, file]) => [path, typeof file === 'string' ? file : file.content]));
   const manifest = files.get(buildManifestPath);
   let records: RequirementsByFeature | undefined;
   try { if (files.has(constitutionPath)) records = checkedRecords(files, limits); }
   catch (error) { if (!(error instanceof SpecBaselineDefect)) throw error; }
-  if (!records || specHash(records) !== build.specHash ||
-      (manifest === undefined ? null : createHash('sha256').update(manifest).digest('hex')) !== build.manifestHash) {
+  if (!records || specHash(records) !== build.specHash || manifestHash(manifest) !== expected) {
     throw new BuildRefusal(staleBuild);
   }
   return { files, records, manifest: manifest === undefined ? undefined : buildManifestSchema.parse(JSON.parse(manifest)) };
+}
+
+export function buildManifest(state: Lifecycle, baseline: BuildBaseline, candidate: BuildBaseline, changes: readonly Change[]): string {
+  const build = frozenBuild(state);
+  const { records, manifest } = checkedBuildSnapshot(build, baseline.files, baseline.policy.spec!);
+  const built = { ...manifest?.built };
+  const features = { ...manifest?.features };
+  const selected = new Set([...build.scope.rework, ...build.requirements.map(({ id }) => id.split('-')[1]!)]);
+  for (const { id, hash } of build.requirements) {
+    if (build.scope.retired.includes(id)) delete built[id];
+    else built[id] = hash;
+  }
+  for (const feature of selected) {
+    const { bodyHash, planHash } = records[feature]!;
+    features[feature] = { bodyHash, planHash };
+  }
+  const tests = new Map(candidate.tests);
+  for (const { path, content } of changes) if (isTestPath(path, baseline.policy)) {
+    if (content === null) tests.delete(path);
+    else tests.set(path, content);
+  }
+  const known = new Set([...Object.keys(built), ...Object.values(records).flatMap(record => Object.keys(record.active))]);
+  const trace: BuildManifest['trace'] = {};
+  for (const [path, scan] of scanAnnotations(tests)) {
+    for (const id of new Set(scan.tests.flatMap(test => test.ids))) {
+      if (known.has(id)) (trace[id] ??= []).push(path);
+    }
+  }
+  const ordered = <T>(record: Record<string, T>) => Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]!]));
+  return JSON.stringify(buildManifestSchema.parse({
+    specSha: build.specSha, specHash: build.specHash, name: build.name, scope: build.scope, planHash: state.plan!.hash,
+    built: ordered(built), features: ordered(features), toolVersions: { typescript: typescript.version }, trace: ordered(trace),
+  }), null, 2) + '\n';
+}
+
+export async function buildDebt(baseline: BuildBaseline) {
+  const { records, manifest } = await snapshot(baseline);
+  const requirements: string[] = [];
+  const features: string[] = [];
+  for (const [feature, current] of Object.entries(records)) {
+    const previous = manifest?.features[feature];
+    if (previous?.bodyHash !== current.bodyHash || previous.planHash !== current.planHash) features.push(feature);
+    for (const [id, hash] of Object.entries(current.active)) if (manifest?.built[id] !== hash) requirements.push(id);
+    for (const id of Object.keys(current.retired)) if (manifest?.built[id]) requirements.push(id);
+  }
+  return { requirements: requirements.sort(), features: features.sort() };
 }
 
 function checkSize(comment: string) {

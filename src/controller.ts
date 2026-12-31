@@ -1,6 +1,6 @@
 import { approvePlan, buildHash, digest, makePlan, parseCommand, type Phase } from './domain.ts';
-import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild,
-  SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
+import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild, initialBuildWrite,
+  manifestHash, SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
@@ -25,6 +25,7 @@ import {
 import { afterGate, afterTasks, isCheck, profileFor, runsBaselinePreflight, stageForPhase } from './profiles.ts';
 import { intakeDecision, labelPresence, refusalText, resolveSpecMode } from './intake.ts';
 import { validateConvergence, validateTraceReceipt } from './traceability.ts';
+import { buildManifestPath } from './spec.ts';
 
 export interface Issue {
   number: number;
@@ -88,6 +89,7 @@ export interface Platform extends LockStore {
     Promise<{ replied: boolean; resolved: boolean; skipped?: boolean }>;
   retryReopen(pull: FeaturePull, thread: FeedbackThread): Promise<void>;
   closeTasks(state: Lifecycle): Promise<void>;
+  releaseBuildTag(name: string, mergeSha: string): Promise<'complete' | 'conflict'>;
   retireTasks(numbers: number[]): Promise<void>;
 }
 
@@ -101,8 +103,9 @@ function finished(state: Lifecycle): boolean {
 }
 
 function quiescent(state: Lifecycle): boolean {
-  return state.quiescent === true && (finished(state) || !!state.spec && state.phase === 'cancelled') && !state.pendingCosts?.length &&
-    !state.publishIntent && !state.locks?.desired.length && !state.locks?.acquired.length;
+  return state.quiescent === true && (finished(state) || !!state.kind && state.phase === 'cancelled') && !state.pendingCosts?.length &&
+    !state.publishIntent && !state.locks?.desired.length && !state.locks?.acquired.length &&
+    (!state.buildRelease || !!state.buildRelease.tasksClosed && (!state.buildRelease.tag || !!state.buildRelease.tagged));
 }
 
 function transientPlatformError(error: unknown): boolean {
@@ -137,11 +140,12 @@ export class Controller {
 
   async tick(number: number, intake?: Intake): Promise<void> {
     let record = await this.platform.load(number);
+    if (record?.state.kind === 'build' && !this.specMode) return;
     if (record?.needsMigration) await this.platform.save(record);
     // Returning here still finds the stored record, so a relabel or a new receipt cannot start a second lifecycle.
     if (record && quiescent(record.state)) return;
     // Reap terminal owners even when the issue is no longer readable. An intent still needs exact PR discovery.
-    if (record?.state.spec && terminalPhases.includes(record.state.phase) && !record.state.publishIntent) {
+    if (record?.state.kind && terminalPhases.includes(record.state.phase) && !record.state.publishIntent) {
       const { state } = record;
       await this.reconcileCosts(record);
       if (state.phase === 'cancelled' && state.prNumber) {
@@ -212,7 +216,7 @@ export class Controller {
     if (finished(state)) return this.finalStatus(record);
     let pull: FeaturePull | undefined;
     if (state.prNumber) {
-      if (state.spec || this.policy.prFeedback && !terminalPhases.includes(state.phase)) pull = await this.platform.feedbackPull(state);
+      if (state.kind || this.policy.prFeedback && !terminalPhases.includes(state.phase)) pull = await this.platform.feedbackPull(state);
       const disposition = pull?.disposition ?? await this.platform.pullRequest(state.prNumber);
       if (state.spec?.superseding && disposition !== 'merged' && !intakeCancelled) {
         await this.syncLocks(record, 'open');
@@ -540,13 +544,6 @@ export class Controller {
         await this.status(state);
         return;
       }
-      if (state.kind === 'build') {
-        state.phase = 'blocked';
-        state.error = 'Build gates passed. Build publication requires the build manifest publisher.';
-        await this.platform.save(record);
-        await this.status(state);
-        return;
-      }
       if (state.spec && !recovered) {
         const target = state.spec.pendingIntegration?.targetSha ?? current.sha;
         if (target !== (state.spec.integratedSha ?? state.baseSha)) {
@@ -575,8 +572,14 @@ export class Controller {
         await this.platform.save(record);
       }
       let number: number;
-      try { number = await this.platform.publish(state, state.spec && !recovered ? current.sha : undefined); }
+      try { number = await this.platform.publish(state, state.kind ? current.sha : undefined); }
       catch (error) {
+        if (error instanceof BuildRefusal && state.kind === 'build') {
+          state.error = error.message;
+          await this.interrupt(record, 'blocked', false);
+          await this.status(state);
+          return;
+        }
         if (!(error instanceof SpecGateError)) throw error;
         return this.rejectCandidate(record, error);
       }
@@ -587,7 +590,7 @@ export class Controller {
       if (round) {
         round.repairedSha = state.headSha;
         round.status = 'replying';
-      } else if (this.policy.prFeedback?.autoRound) {
+      } else if (state.kind !== 'build' && this.policy.prFeedback?.autoRound) {
         beginFeedback(state, this.policy, 1, 'auto', this.clock().toISOString());
       }
       await this.platform.save(record);
@@ -692,6 +695,7 @@ export class Controller {
     state.baseSha = baseline.sha;
     state.controlSha = controlRevision(baseline);
     state.headSha = baseline.sha;
+    delete state.buildOutput;
     state.baseBranch = baseline.branch;
     state.branch = branchFor(state.kind, state.issueNumber, previousPlanVersion(state) + 1);
     state.tasks = [];
@@ -749,12 +753,16 @@ export class Controller {
 
   private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition'], pull?: FeaturePull): Promise<boolean> {
     const state = record.state;
-    if (disposition === 'open' || !state.spec && disposition === 'closed' && state.phase === 'cancelled') return false;
-    const verified = !state.spec || pull?.owned && pull.headSha === state.headSha && pull.mergeSha &&
-      nextPublicationPhase(state) === 'publishing';
+    if (disposition === 'open' || !state.kind && disposition === 'closed' && state.phase === 'cancelled') return false;
+    const recordedKind = state.spec || state.kind === 'build';
+    const verified = !recordedKind || pull?.owned && pull.headSha === state.headSha && pull.mergeSha &&
+      nextPublicationPhase(state) === 'publishing' &&
+      (state.kind !== 'build' || state.buildOutput?.headSha === state.headSha && pull.buildManifestMatches);
     if (state.spec) delete state.spec.superseding;
     if (disposition === 'merged' && !verified) {
-      state.error = 'Spec merge not credited. The PR identity, gated head or merge commit could not be verified.';
+      state.error = state.kind === 'build' ?
+        'Build merge not credited. The PR identity, gated head, merge commit or manifest could not be verified.' :
+        'Spec merge not credited. The PR identity, gated head or merge commit could not be verified.';
     }
     if (state.job || (disposition === 'closed' || !verified) && state.phase !== 'cancelled') {
       await this.interrupt(record, 'cancelled');
@@ -765,21 +773,47 @@ export class Controller {
         state.spec.mergeSha = pull!.mergeSha;
         state.error = undefined;
       }
+      if (state.kind === 'build') {
+        assertApproved(state);
+        const tag = this.policy.spec?.build.tag ? frozenBuild(state).name ?? `issue-${state.issueNumber}-v${state.plan!.version}` : undefined;
+        state.buildRelease = { mergeSha: pull!.mergeSha!, ...(tag ? { tag } : {}) };
+        state.error = undefined;
+      }
       state.phase = 'merged';
-      await this.platform.closeTasks(state);
+      if (state.kind !== 'build') await this.platform.closeTasks(state);
       await this.platform.save(record);
     }
     if (state.locks) await this.syncLocks(record, disposition);
-    if (state.spec) await this.finalStatus(record);
+    if (recordedKind) await this.finalStatus(record);
     else await this.status(state);
     return true;
   }
 
   private async finalStatus(record: RecordState): Promise<void> {
     const { state } = record;
+    const release = state.buildRelease;
+    if (release && !release.tasksClosed) {
+      await this.platform.closeTasks(state);
+      release.tasksClosed = true;
+      await this.platform.save(record);
+    }
+    if (release?.tag && !release.tagged && this.policy.spec?.build.tag) {
+      if (await this.platform.releaseBuildTag(release.tag, release.mergeSha) === 'conflict') {
+        const error = `Build tag build/${release.tag} conflicts with the verified merge. A maintainer must resolve the conflict.`;
+        if (state.error !== error) {
+          state.error = error;
+          await this.platform.save(record);
+        }
+        await this.status(state);
+        return;
+      }
+      release.tagged = true;
+      state.error = undefined;
+      await this.platform.save(record);
+    }
     await this.status(state);
     // A failed status write or unsettled cost keeps this record in the scheduled scan.
-    if (!state.pendingCosts?.length && !state.quiescent) {
+    if (!state.pendingCosts?.length && !state.quiescent && (!release?.tag || release.tagged)) {
       state.quiescent = true;
       await this.platform.save(record);
     }
@@ -1301,7 +1335,7 @@ export class Controller {
     if (job.stage === 'integrate') {
       const sha = await this.platform.applyIntegration(state, job, report.integrationHash!);
       recordChange(state, sha);
-    } else if (report.changes.length) {
+    } else if (report.changes.length || initialBuildWrite(state, job)) {
       const round = state.prFeedback;
       try {
         const patches = validateDependencyChanges(state, job, report.changes);
@@ -1314,11 +1348,28 @@ export class Controller {
           round.pendingPush = undefined;
           if (job.stage === 'code') round.repairJobId ??= job.id;
         }
+        if (state.kind === 'build') {
+          const output = await this.platform.buildBaseline({ branch: state.baseBranch, sha, controlSha: state.controlSha }, 'snapshot');
+          const hash = manifestHash(output.files.get(buildManifestPath));
+          if (!hash || sha === state.baseSha) throw new Error('Missing controller-generated build manifest');
+          state.buildOutput = { headSha: sha, manifestHash: hash };
+        }
         recordChange(state, sha);
         if (patches.length) state.dependencyPatches = [...(state.dependencyPatches ?? []).filter(existing =>
           !patches.some(patch => patch.path === existing.path)), ...patches.map(patch => ({ ...patch, outputSha: sha }))];
       } catch (error) {
-        if (round?.pendingPush || error instanceof Error && 'status' in error) throw error;
+        if (round?.pendingPush || error instanceof Error && 'status' in error ||
+            state.kind === 'build' && transientPlatformError(error)) throw error;
+        if (state.kind === 'build' && error instanceof BudgetExceeded) {
+          state.error = this.budgetError(error);
+          await this.interrupt(record, 'blocked', false);
+          return;
+        }
+        if (state.kind === 'build' && error instanceof BuildRefusal) {
+          state.error = error.message;
+          await this.interrupt(record, 'blocked', false);
+          return;
+        }
         return this.failed(record, `Publisher rejected changes: ${this.message(error)}`);
       }
     }
@@ -1650,6 +1701,7 @@ export class Controller {
     await this.platform.comment(state.issueNumber, 'status',
       `## Agentic SDLC\n\nState: **${state.phase}**\n\n${kindLine}` +
       (state.spec?.mergeSha ? `Spec merged. Not yet built.\n\nMerge commit: \`${state.spec.mergeSha}\`.\n\n` : '') +
+      (state.buildRelease ? `Built from spec ${frozenBuild(state).specSha}.\n\nMerge commit: \`${state.buildRelease.mergeSha}\`.\n\n` : '') +
       (state.approval?.specBinding ? `Approved v${state.plan!.version}. Requirement allocation: \`${JSON.stringify(state.spec!.allocation)}\`.\n\n` : '') +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${changeLimits(this.policy, state.kind).maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +

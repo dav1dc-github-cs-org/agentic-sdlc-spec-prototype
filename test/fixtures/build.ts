@@ -60,8 +60,8 @@ export async function plannedBuild(input: BuildBaseline, grants: string[] = [], 
   return state;
 }
 
-export async function approvedBuild(input: BuildBaseline, grants: string[]) {
-  const state = await plannedBuild(input, grants);
+export async function approvedBuild(input: BuildBaseline, grants: string[], features?: string[]) {
+  const state = await plannedBuild(input, grants, features);
   frozenBuild(state).grants = approvedGrants(state, input);
   return state;
 }
