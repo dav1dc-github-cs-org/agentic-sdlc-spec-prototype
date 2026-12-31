@@ -158,7 +158,9 @@ test('registered check dispatch rejects the wrong kind and stale inputs locally 
       state.kind = kind;
       enterPreflight(state, 'baseline', 'researching');
       if (kind === 'build') {
-        assert.throws(() => startJob(structuredClone(state), 'scan', '2026-09-08T12:00:00Z'), /missing frozen build/);
+        assert.throws(() => startJob(state, 'scan', '2026-09-08T12:00:00Z'), /missing frozen build/);
+        assert.equal(state.job, undefined);
+        assert.equal(state.sequence, 0);
         registerFrozenBuild(state);
       }
       const job = startJob(state, kind === 'spec_change' ? 'validate' : 'scan', '2026-09-08T12:00:00Z');

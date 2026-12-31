@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { FrozenBuild, PlanPolicy, SpecProposal, SpecState } from './contracts.ts';
+import type { BuildState, FrozenBuild, PlanPolicy, SpecProposal, SpecState } from './contracts.ts';
 
 export type Phase =
   | 'researching' | 'awaiting_approval' | 'decomposing' | 'coding'
@@ -76,9 +76,15 @@ export function buildHash({ grants: _grants, ...inputs }: FrozenBuild): string {
   return digest(ordered(inputs));
 }
 
+export function hasFrozenInputs(build?: BuildState): build is FrozenBuild & Required<Pick<FrozenBuild,
+  'controlConstitutionHash' | 'requirements' | 'conflicts' | 'planChanges'>> {
+  return !!build && 'scope' in build && !!build.controlConstitutionHash && !!build.requirements &&
+    !!build.conflicts && !!build.planChanges;
+}
+
 export function matchesBuildPlan(build: FrozenBuild, plan: Plan): boolean {
-  return !!build.controlConstitutionHash && !!build.requirements && plan.buildHash === buildHash(build) &&
-    digest(ordered(plan.policy?.requirements ?? [])) === digest(ordered(build.requirements));
+  return hasFrozenInputs(build) && plan.buildHash === buildHash(build) && !!plan.policy?.requirements &&
+    digest(ordered(plan.policy.requirements)) === digest(ordered(build.requirements));
 }
 
 export function makePlan(body: string, previousVersion: number, policy?: PlanPolicy, specProposal?: SpecProposal,

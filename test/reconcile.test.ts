@@ -296,6 +296,7 @@ test('a target build binds the authenticated label and current target writer bef
   assert.equal(await allowed.run(options), true, allowed.errors.join('\n'));
   assert.ok(allowed.requests.includes('octo/app GET /repos/octo/app/collaborators/maintainer/permission'));
   const path = 'targets/42/locks/build.json';
+  assert.equal(allowed.requests.filter(request => request === `control PUT /repos/owner/control/contents/${path}`).length, 1);
   assert.deepEqual(allowed.states.map(state => state.locks), [
     { desired: [path], acquired: [] }, { desired: [path], acquired: [path] }, { desired: [path], acquired: [path] },
   ]);

@@ -732,7 +732,8 @@ flowchart TD
   Freeze -->|Invalid baseline| Invalid["Blocked: human repairs the default branch"]
   Freeze --> Scope["Compute scope and check test conflicts"]
   Scope -->|Empty, too large or impossible retirement| Refuse["Refuse before build jobs and explain why"]
-  Scope --> Preflight["Baseline code scan and coverage"]
+  Scope -->|Code preflight enabled| Preflight["Baseline code scan and coverage"]
+  Scope -->|Code preflight disabled| Plan
   Preflight --> Plan["Propose build plan, dependency pins and test grants"]
   Plan --> Approve{"Writer approves the exact plan and grants?"}
   Approve -->|Revise| Freeze

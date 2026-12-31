@@ -68,7 +68,7 @@ export function commandRefusal(state: Lifecycle, command: Operation, role: Role,
   if (profile.writerOnly && role !== 'maintainer') return 'Only repository maintainers can control a build.';
   if (role === 'other') return 'only the requester or a repository maintainer can control this lifecycle.';
   if (state.build && !('scope' in state.build) && command !== 'cancel' && command !== 'revise') {
-    if (command === 'retry' && state.build.failure === 'spec_baseline_defect') return;
+    if (command === 'retry' && allowed && state.build.failure === 'spec_baseline_defect') return;
     return 'No frozen build. Use `/sdlc revise <feedback>`.';
   }
   const unavailable = !profile.amendments && unsupported(command);
@@ -115,6 +115,8 @@ export function controls(state: Lifecycle, policy: Policy, pull?: FeaturePull): 
   const commands: string[] = [];
   for (const { command } of rules) {
     if (commandRefusal(state, command, 'maintainer', policy, pull)) continue;
+    if (command === 'approve' && state.build && 'scope' in state.build &&
+        state.build.conflicts?.some(path => !state.plan?.policy?.mutableTests?.includes(path))) continue;
     const writer = !!commandRefusal(state, command, 'requester', policy, pull);
     if (command === 'propose-maintenance') {
       for (const item of pendingMaintenance(state)) commands.push(`\`/sdlc ${command} ${item.id} ${item.maintenance!.hash}\` (maintainer)`);

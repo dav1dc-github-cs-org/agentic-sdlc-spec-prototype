@@ -1193,7 +1193,7 @@ Drain older runs before you deploy the controller, workers, and workflows
 together. Older strict readers cannot read the optional version-2 fields
 `kind`, `intake`, `spec`, `build`, `locks` (including temporary `locks.retained`),
 `publishIntent`, `plan.specProposal`, `plan.changeType`, `plan.fix`,
-`spec.proposalRepair`, `approval.specBinding`,
+`spec.proposalRepair`, `approval.specBinding`, `plan.buildHash`, `plan.policy.mutableTests`,
 `job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
 these records during rollback. Version 1 cannot contain these fields.
 An omitted `kind` means delivery. An omitted `intake` means label intake.

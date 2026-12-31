@@ -4197,6 +4197,7 @@ test('mixed retirements require an exact writer-approved grant; a revision retir
   await controller.tick(123);
   assert.match(planComment(platform), /REQ-012-002 \| retired/);
   assert.match(planComment(platform), /Test conflicts: test\/reader.test.ts/);
+  assert.doesNotMatch(platform.outputs.get('status')!, /\/sdlc approve/);
   platform.reply('/sdlc approve v1', 'maintainer');
   await controller.tick(123);
   assert.match(platform.outputs.get('comment:1')!, /Grant each mixed test/);
@@ -4219,6 +4220,55 @@ test('mixed retirements require an exact writer-approved grant; a revision retir
   assert.equal(platform.stored!.state.approval!.planHash, proposed.plan!.hash);
   assert.deepEqual(platform.stored!.state.build!.grants, [mixedPath]);
   assert.equal(platform.stored!.state.job!.stage, 'decompose');
+});
+
+test('a failed freeze read and an interrupted build approval replay with one lock and one job per stage', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, specPolicy);
+  const read = platform.buildBaseline.bind(platform);
+  platform.buildBaseline = async () => { throw new RetryablePlatformError('Tree unavailable'); };
+  await assert.rejects(controller.tick(123, buildEvent(platform)), /Tree unavailable/);
+  assert.deepEqual(platform.stored!.state.build, { requestedBy: 'maintainer', grants: [] });
+  const lock = [...platform.locks.values()];
+  platform.buildBaseline = read;
+  await controller.tick(123);
+  platform.finish({ plan: 'Use the snapshot.' });
+  await controller.tick(123);
+  platform.reply('/sdlc approve v1', 'maintainer');
+  platform.saveFailure = new Error('Interrupted approval');
+  await assert.rejects(controller.tick(123), /Interrupted approval/);
+  assert.equal(platform.stored!.state.approval, undefined);
+  assert.deepEqual(platform.stored!.state.processedEvents, []);
+  platform.saveFailure = undefined;
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.deepEqual(platform.dispatched.map(job => job.stage), ['research', 'decompose']);
+  assert.deepEqual([...platform.locks.values()], lock);
+  assert.deepEqual(platform.stored!.state.processedEvents, ['comment:1']);
+});
+
+test('a code-only merge cannot introduce an unapproved mixed file or silently remove a proposed grant', async () => {
+  for (const removed of [true, false]) {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, specPolicy);
+    const before = await buildInput(platform);
+    before.files.set(buildManifestPath, retirement);
+    if (removed) before.tests.set(mixedPath, mixed);
+    await controller.tick(123, buildEvent(platform));
+    platform.finish({ plan: 'Retire the test.', planPolicy: { ...buildPermissions, mutableTests: removed ? [mixedPath] : [] } });
+    await controller.tick(123);
+    platform.baselineSha = 'b'.repeat(40);
+    const after = await buildInput(platform, platform.baselineSha);
+    after.files.set(buildManifestPath, retirement);
+    if (!removed) after.tests.set(mixedPath, mixed);
+    platform.reply('/sdlc approve v1', 'maintainer');
+    await controller.tick(123);
+    assert.match(platform.outputs.get('comment:1')!, removed ? /editable baseline test/ : /Grant each mixed test/);
+    const state = platform.stored!.state;
+    assert.equal(state.approval, undefined);
+    assert.equal(state.baseSha, baseSha);
+    assert.deepEqual(state.build!.grants, []);
+  }
 });
 
 test('a build rejects agent replacement references, unregistered grants, and changes after the plan was hashed', async () => {
@@ -4286,7 +4336,7 @@ test('build preflight keeps coverage, rejects stale jobs, and stops if the snaps
   const state = platform.stored!.state;
   assert.equal(state.job!.purpose, 'baseline_preflight');
   assert.equal(state.job!.specHash, frozenBuild(state).specHash);
-  for (const stale of [{ specSha: 'e'.repeat(40) }, { specHash: 'f'.repeat(64) }, { specHash: undefined }]) {
+  for (const stale of [{ specSha: 'e'.repeat(40) }, { specHash: 'f'.repeat(64) }, { specHash: undefined }, { executionHash: undefined }]) {
     const job = { ...state.job!, runId: 1, ...stale };
     assert.throws(() => assertJobAuthorization(state, job), /Stale/);
     assert.throws(() => assertCurrentResult({ ...state, job }, job.id, baseSha, 1), /Stale/);

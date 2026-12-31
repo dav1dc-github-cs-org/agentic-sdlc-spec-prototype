@@ -1,4 +1,4 @@
-import { buildHash, digest, matchesBuildPlan, planHash, resolveRequirement, type Approval, type Phase, type Plan } from './domain.ts';
+import { buildHash, digest, hasFrozenInputs, matchesBuildPlan, planHash, resolveRequirement, type Approval, type Phase, type Plan } from './domain.ts';
 import type { Advisories, Amendment, AmendmentDecision, BuildRequest, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
 import { profileFor, stageForPhase, stagePhases, usagePersona, type Stage } from './profiles.ts';
@@ -421,8 +421,8 @@ export function jobPlan(state: Lifecycle, job: Pick<Job, 'purpose'>): Plan | und
 
 export function assertJobAuthorization(state: Lifecycle, job: Job): void {
   const profile = profileFor(state.kind);
-  if (state.kind === 'build' && (!state.build || !('scope' in state.build) || !state.build.controlConstitutionHash ||
-      !state.build.requirements || job.specSha !== state.build.specSha || job.specHash !== state.build.specHash)) {
+  if (state.kind === 'build' && (!hasFrozenInputs(state.build) || job.specSha !== state.build.specSha ||
+      job.specHash !== state.build.specHash || job.executionHash !== executionHash(state))) {
     throw new Error('Stale or missing frozen build inputs');
   }
   if (state.kind && (stageForPhase(profile, state.phase) !== job.stage || job.purpose === 'amendment')) {
@@ -464,6 +464,7 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
 
 export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
   if (state.job) throw new Error('A job is already active');
+  if (state.kind === 'build' && !hasFrozenInputs(state.build)) throw new Error('Stale or missing frozen build inputs');
   if (stageForPhase(profileFor(state.kind), state.phase) !== stage || state.phase === 'preflighting' && !state.preflight) {
     throw new Error('Stage does not match lifecycle phase');
   }

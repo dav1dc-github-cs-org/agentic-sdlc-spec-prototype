@@ -54,7 +54,7 @@ export interface Platform extends LockStore {
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
   proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalBase>;
-  buildBaseline(base: Baseline): Promise<BuildBaseline>;
+  buildBaseline(base: Baseline, mode?: 'snapshot' | 'with-tests'): Promise<BuildBaseline>;
   baselineTests(state: Lifecycle): Promise<string[]>;
   integration(state: Lifecycle): Promise<string>;
   applyIntegration(state: Lifecycle, job: Job, expectedHash: string): Promise<string>;
@@ -161,7 +161,6 @@ export class Controller {
         this.requestText(intake.title, intake.body), baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target,
         initial) };
       if (record.state.kind === 'build') {
-        if (await acquireBuildLock(this.platform, record)) return;
         issue.labeled = issue.buildLabeled === true;
       } else {
         if (this.baselinePreflight(record.state)) enterPreflight(record.state, 'baseline', 'researching');
@@ -183,7 +182,7 @@ export class Controller {
         await this.platform.save(record);
       }
     }
-    if (provisionalBuild(state) && !terminalPhases.includes(state.phase)) {
+    if (state.kind === 'build' && (!record.version || provisionalBuild(state)) && !terminalPhases.includes(state.phase)) {
       if (await acquireBuildLock(this.platform, record)) return;
     } else if (state.locks && (!state.prNumber || state.phase === 'merged')) {
       await this.syncLocks(record, state.phase === 'merged' && state.prNumber ? 'merged' : publication);
@@ -394,7 +393,7 @@ export class Controller {
             if (state.recoveries?.some(item => baselineRecheck(state, item))) {
               checkingSpec = true;
               const baseline = await this.platform.baseline();
-              if (state.kind === 'build') await assertFrozen(state, await this.platform.buildBaseline(baseline));
+              if (state.kind === 'build') await assertFrozen(state, await this.platform.buildBaseline(baseline, 'snapshot'));
               checkingSpec = false;
               if (baseline.branch !== state.baseBranch || state.approval && baseline.sha !== state.baseSha) {
                 throw new Error('The approved baseline changed. Use `/sdlc revise <feedback>`.');
@@ -609,7 +608,7 @@ export class Controller {
 
   private async checkFreeze(record: RecordState, base: Baseline): Promise<boolean> {
     try {
-      await assertFrozen(record.state, await this.platform.buildBaseline(base));
+      await assertFrozen(record.state, await this.platform.buildBaseline(base, 'snapshot'));
       return true;
     } catch (error) {
       if (!(error instanceof BuildRefusal)) throw error;
@@ -620,8 +619,8 @@ export class Controller {
     }
   }
 
-  private async frozenInputs(state: Lifecycle): Promise<BuildBaseline> {
-    return this.platform.buildBaseline({ branch: state.baseBranch, sha: frozenBuild(state).specSha, controlSha: state.controlSha });
+  private async frozenInputs(state: Lifecycle, mode: 'snapshot' | 'with-tests'): Promise<BuildBaseline> {
+    return this.platform.buildBaseline({ branch: state.baseBranch, sha: frozenBuild(state).specSha, controlSha: state.controlSha }, mode);
   }
 
   private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition']): Promise<boolean> {
@@ -908,7 +907,8 @@ export class Controller {
           const base = await this.platform.proposalBase(job.inputSha, proposalFeatures(report.specDelta));
           proposed = prepareSpecPlan(report, base, state.issueNumber, previousPlanVersion(state), this.policy.spec);
         } else {
-          const inputs = state.kind === 'build' ? await this.frozenInputs(state) : undefined;
+          const inputs = state.kind === 'build' ? await this.frozenInputs(state, report.planPolicy?.mutableTests?.length ?
+            'with-tests' : 'snapshot') : undefined;
           const policy = inputs ? buildPolicy(state, inputs, report.planPolicy) : report.planPolicy;
           researchPlan = makePlan(report.plan ?? '',
             job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), policy);
@@ -1386,7 +1386,7 @@ export class Controller {
         description += `\n\n${request}`;
       }
       await this.platform.comment(state.issueNumber, `plan:${state.plan.hash}`,
-        state.kind === 'build' ? buildComment(state, state.plan, (await this.frozenInputs(state)).files) :
+        state.kind === 'build' ? buildComment(state, state.plan, (await this.frozenInputs(state, 'snapshot')).files) :
         `## Proposed plan v${state.plan.version}\n\n${kindLine}${description}\n\nPlan hash: \`${state.plan.hash}\`\n\n` +
         `@${state.requester}: ` +
         `approve with \`/sdlc approve v${state.plan.version}\` or request changes with \`/sdlc revise <feedback>\`.`);

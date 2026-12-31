@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { assertSourceConstitution, SourceConstitutionChanged, constitutionHash, isProtectedPath, isReservedForSpec, isSafePath, isTestPath,
   type SnapshotEntry } from './changes.ts';
 import { buildStateSchema, planPolicySchema, type BuildRequest, type FrozenBuild, type PlanPolicy, type Policy } from './contracts.ts';
-import { buildHash, digest, matchesBuildPlan, planHash, type Plan } from './domain.ts';
+import { buildHash, digest, hasFrozenInputs, matchesBuildPlan, planHash, type Plan } from './domain.ts';
 import type { Lifecycle } from './lifecycle.ts';
 import { buildManifestPath, buildManifestSchema, checkSpecSnapshot, constitutionPath, parseSpec, requirementsSchema,
   scanAnnotations, specFeature, specHash, type BuildManifest, type RequirementsByFeature } from './spec.ts';
@@ -101,7 +101,6 @@ function conflicts(scope: FrozenBuild['scope'], baseline: BuildBaseline) {
     if (!grantable(path, baseline)) throw new BuildRefusal('Build refused: split the protected test file first.');
     if (!scan.fullyAnnotated || ids.some(id => !changed.has(id))) paths.push(path);
   }
-  if (paths.length > 60) throw new BuildRefusal(restrict);
   return paths;
 }
 
@@ -127,9 +126,8 @@ export async function freezeBuild(request: BuildRequest, baseline: BuildBaseline
   return build;
 }
 
-export function frozenBuild(state: Lifecycle): FrozenBuild {
-  if (state.kind !== 'build' || !state.build || !('scope' in state.build) || !state.build.controlConstitutionHash ||
-      !state.build.requirements || !state.build.conflicts || !state.build.planChanges) throw new BuildRefusal(staleBuild);
+export function frozenBuild(state: Lifecycle) {
+  if (state.kind !== 'build' || !hasFrozenInputs(state.build)) throw new BuildRefusal(staleBuild);
   return state.build;
 }
 
@@ -155,7 +153,7 @@ function checkGrants(paths: string[], baseline: BuildBaseline) {
 export function buildPolicy(state: Lifecycle, baseline: BuildBaseline, proposal?: PlanPolicy) {
   const build = frozenBuild(state);
   checkGrants(proposal?.mutableTests ?? [], baseline);
-  return checkedPolicy(proposal, build.requirements!);
+  return checkedPolicy(proposal, build.requirements);
 }
 
 export function bindBuildPlan(state: Lifecycle, plan: Plan, baseline: BuildBaseline): void {
@@ -170,7 +168,7 @@ export function approvedGrants(state: Lifecycle, baseline: BuildBaseline): strin
   if (!matchesBuildPlan(build, plan)) throw new Error('Plan does not match the frozen build');
   const paths = plan.policy?.mutableTests ?? [];
   checkGrants(paths, baseline);
-  if ([...build.conflicts!, ...conflicts(build.scope, baseline)].some(path => !paths.includes(path))) {
+  if ([...build.conflicts, ...conflicts(build.scope, baseline)].some(path => !paths.includes(path))) {
     throw new Error('Grant each mixed test in mutableTests or split the file first. Use /sdlc revise.');
   }
   return [...paths];
@@ -207,7 +205,7 @@ export function buildComment(state: Lifecycle, plan: Plan, files: ReadonlyMap<st
     `Proposed mutableTests grants: ${grants.join(', ') || 'none'}.\n\n${plan.body}\n\n` +
     `Permissions and pins:\n\n\`\`\`json\n${JSON.stringify(plan.policy)}\n\`\`\`\n\nPlan hash: \`${plan.hash}\`\n\n` +
     `Repository writers (requested by @${build.requestedBy}): ` +
-    (build.conflicts!.some(path => !grants.includes(path)) ? 'Grant each conflict or split the file before approval. ' :
+    (build.conflicts.some(path => !grants.includes(path)) ? 'Grant each conflict or split the file before approval. ' :
       `Approve this release and its grants with \`/sdlc approve v${plan.version}\`. `) +
     'Use `/sdlc revise <feedback>` to freeze again.');
 }

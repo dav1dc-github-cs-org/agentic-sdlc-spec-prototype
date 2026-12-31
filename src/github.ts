@@ -316,9 +316,10 @@ export class GitHub implements Platform {
     return base;
   }
 
-  async buildBaseline(base: Baseline): Promise<BuildBaseline> {
+  async buildBaseline(base: Baseline, mode: 'snapshot' | 'with-tests' = 'with-tests'): Promise<BuildBaseline> {
     const policy = this.policy;
     if (!policy.spec) throw new BuildRefusal('Build refused: spec mode is not enabled.');
+    if (this.target && !base.controlSha) throw new Error('Missing control revision for target build');
     const source = await this.sourceFiles(base.sha);
     const control = this.target ? (await this.tree(base.controlSha!, this.controlApi, this.control)).files : source;
     const files = new Map<string, string>();
@@ -329,7 +330,8 @@ export class GitHub implements Platform {
       const spec = path === 'specs' || path.startsWith('specs/');
       const snapshot = spec || path === constitutionPath || path === buildManifestPath;
       if (entry.type === 'tree' && path !== constitutionPath && path !== buildManifestPath) continue;
-      if (!snapshot && !isTestPath(path, policy)) continue;
+      const test = mode === 'with-tests' && isTestPath(path, policy);
+      if (!snapshot && !test) continue;
       if (entry.type !== 'blob' || !entry.sha || entry.mode !== '100644' && (snapshot || entry.mode !== '100755') ||
           entry.size === undefined || entry.size > maxStateBytes) {
         if (snapshot) throw new SpecBaselineDefect('file-mode-or-size');
@@ -344,7 +346,7 @@ export class GitHub implements Platform {
       try {
         const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
         if (snapshot) files.set(path, text);
-        if (isTestPath(path, policy)) tests.set(path, text);
+        if (test) tests.set(path, text);
       } catch (error) {
         if (!(error instanceof TypeError)) throw error;
         if (snapshot) throw new SpecBaselineDefect('invalid-utf8');
