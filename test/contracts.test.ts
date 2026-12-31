@@ -199,6 +199,22 @@ test('worker proposals cannot supply hashes, and report extensions require the r
   }
 });
 
+test('a budget stop is a bare blocked result that only the collector can add', () => {
+  const stop = { jobId: '12-1', inputSha: sha, outcome: 'blocked', summary: 'Build stopped', budget: { limit: 'files', observed: 61 }, changes: [] };
+  assert.deepEqual(reportSchema.parse(stop), stop);
+  assert.equal(reportSchema.parse({ ...stop, budget: { limit: 'bytes', observed: 1_000_001 } }).budget?.limit, 'bytes');
+  for (const extra of [{ outcome: 'pass' }, { outcome: 'changes_requested' }, { changes: [{ path: 'apps/a.js', content: 'a' }] },
+    { blocker: { category: 'incomplete_work', scope: 'task', paths: [], constraint: 'Stopped', diagnostics: [], remedies: ['Retry'] } },
+    { plan: 'A smaller plan' }, { tasks: [{ id: 'first', title: 'First', description: 'Work', acceptance: ['Works'], dependsOn: [] }] },
+    { trace: { 'REQ-012-001': { code: ['a.ts'], tests: ['a.test.ts'] } } }, { convergence: 'converged' },
+    { budget: { limit: 'tasks', observed: 13 } }, { budget: { limit: 'files', observed: 0 } }, { budget: { limit: 'files', observed: 1.5 } },
+    { budget: { limit: 'files', observed: 61, summary: 'More text' } }, { budget: { limit: 'files' } }]) {
+    assert.throws(() => reportSchema.parse({ ...stop, ...extra }), JSON.stringify(extra));
+  }
+  // The agent's own report has no field for it, so a stop can only come from the collector.
+  assert.throws(() => workerReportSchema.parse({ outcome: 'blocked', summary: 'Build stopped', budget: stop.budget }));
+});
+
 test('runtime credit limit defaults to 250 and overrides only the policy credit budget', () => {
   assert.equal(policy.maxJobCredits, 250);
   for (const value of [undefined, '']) assert.deepEqual(resolvePolicy(policy, value), policy);

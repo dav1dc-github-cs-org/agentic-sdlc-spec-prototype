@@ -2,7 +2,7 @@ import { posix } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Change, IntegrationResolution, Policy } from './contracts.ts';
 import { digest } from './domain.ts';
-import { BudgetExceeded, hasApprovedPlan, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
+import { BudgetExceeded, hasApprovedPlan, type BudgetBreach, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 import { isSpecArtifact, specArtifactPatterns, specFeature, specIssue } from './spec.ts';
 
 export function isTestPath(path: string, policy: Policy): boolean {
@@ -65,6 +65,20 @@ export interface ChangeContext {
 export function changeLimits(policy: Policy, kind: LifecycleKind | undefined) {
   const { maxTasks, maxJobs, maxFiles, maxChangeBytes } = kind === 'build' && policy.spec ? policy.spec.build : policy;
   return { maxTasks, maxJobs, maxFiles, maxChangeBytes };
+}
+
+const budgetMessages = { files: 'Changed-file budget exceeded', bytes: 'Change-size budget exceeded' } as const;
+
+// The collector reports a build that outgrew its file or byte budget as a stop-only result. The controller accepts it only for a
+// stage that may change files, and only while the observed value is still over the policy limit. It words the stop itself, so
+// nothing from the worker reaches the status text.
+export function acceptBudgetStop(kind: LifecycleKind | undefined, stage: Stage, budget: BudgetBreach, policy: Policy): BudgetExceeded {
+  const limits = changeLimits(policy, kind);
+  const limit = budget.limit === 'files' ? limits.maxFiles : limits.maxChangeBytes;
+  if (kind !== 'build' || !permissions.build.agents[stage] || budget.observed <= limit) {
+    throw new Error('Budget stop does not match a build stage that may change files');
+  }
+  return new BudgetExceeded(budgetMessages[budget.limit], budget);
 }
 
 // Frozen automatic files and approved grants make the whole-file mutable list. A grant never adds a deletion right.
@@ -264,7 +278,9 @@ function validateSpecWrite({ path, mode, content }: ProposedChange, permission: 
 function validateBatch(changes: ProposedChange[], permission: Permission, policy: Policy,
   kind: LifecycleKind, context: ChangeContext): void {
   const limits = changeLimits(policy, kind);
-  if (permission !== 'candidate' && changes.length > limits.maxFiles) throw new BudgetExceeded('Changed-file budget exceeded');
+  if (permission !== 'candidate' && changes.length > limits.maxFiles) {
+    throw new BudgetExceeded(budgetMessages.files, { limit: 'files', observed: changes.length });
+  }
   if (kind !== 'delivery' && !policy.spec && (changes.length || permission === 'candidate')) {
     if (permission === 'candidate') throw new SpecGateError('candidate-diff');
     throw new Error('Spec policy is required for spec and build changes');
@@ -308,6 +324,6 @@ function validateBatch(changes: ProposedChange[], permission: Permission, policy
     }
     if (change.content?.includes('\0')) throw new Error('Binary files are not supported');
     bytes += Buffer.byteLength(change.content ?? '', 'utf8');
-    if (bytes > limits.maxChangeBytes) throw new BudgetExceeded('Change-size budget exceeded');
+    if (bytes > limits.maxChangeBytes) throw new BudgetExceeded(budgetMessages.bytes, { limit: 'bytes', observed: bytes });
   }
 }

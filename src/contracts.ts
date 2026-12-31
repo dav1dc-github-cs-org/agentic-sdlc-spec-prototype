@@ -350,6 +350,9 @@ const traceSchema = z.record(finalIdSchema, z.object({ code: paths, tests: paths
     'Trace budget exceeded');
 const convergenceSchema = z.union([z.literal('converged'),
   z.array(z.object({ id: finalIdSchema, gap: text.max(2000) }).strict()).min(1).max(maxPlanRequirements)]);
+// Only the worker's collector can name a build budget breach, and a breach is a result of its own.
+const budgetStopSchema = z.object({ limit: z.enum(['files', 'bytes']), observed: numberSchema }).strict();
+const stopOnlyFields = new Set(['jobId', 'inputSha', 'outcome', 'summary', 'budget', 'changes']);
 const reportObjectSchema = z.object({
   jobId: jobIdSchema,
   inputSha: shaSchema,
@@ -377,11 +380,14 @@ const reportObjectSchema = z.object({
   verdicts: z.array(verdictSchema).min(1).max(maxFindings).optional(),
   maintenanceChanges: z.array(changeSchema).min(1).max(30).optional(),
   tasks: z.array(taskSchema).max(12).optional(),
+  budget: budgetStopSchema.optional(),
   changes: z.array(changeSchema).max(60).default([]),
 }).strict();
-// Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors.
+// Only the deterministic check result measures a baseline; an agent cannot report numbers for its successors. The agent's own
+// report never carries a budget stop either: the collector adds it.
 export const workerReportSchema = reportObjectSchema.omit({
   jobId: true, inputSha: true, kind: true, specHash: true, changes: true, baselineCoverage: true, advisories: true, findingsHash: true,
+  budget: true,
 });
 export const reportSchema = reportObjectSchema.refine(report => report.outcome !== 'pass' || report.blocker === undefined,
   'Passing reports cannot contain unresolved blockers').refine(report => report.split === undefined ||
@@ -392,7 +398,10 @@ export const reportSchema = reportObjectSchema.refine(report => report.outcome !
     report.outcome === 'blocked' && report.blocker?.category === 'decision_required',
   'Delegated decisions require a blocked report with a decision-required blocker')
   .refine(report => report.decision === undefined || report.changes.length === 0,
-    'Delegated decisions cannot include code or test changes');
+    'Delegated decisions cannot include code or test changes')
+  .refine(report => report.budget === undefined || report.outcome === 'blocked' && report.changes.length === 0 &&
+    Object.entries(report).every(([key, value]) => value === undefined || stopOnlyFields.has(key)),
+  'A budget stop is a blocked result with no changes and no other proposal');
 export type Report = z.infer<typeof reportSchema>;
 
 function requirementsMatch(kind: LifecycleKind, policy?: PlanPolicy, tasks?: Report['tasks']): boolean {

@@ -5,7 +5,7 @@ import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, t
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
-import { changeAuthority, changeLimits, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
+import { acceptBudgetStop, changeAuthority, changeLimits, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
 import { allocate, changeRecord, checkFeatures, classifyFindings, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
   type ProposalSnapshot } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
@@ -996,7 +996,9 @@ export class Controller {
     // A stale freeze rejects every result of the job: an accepted one, a failed one and an interrupted checkpoint.
     if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
     if (failed) {
-      if (await this.recoverCheckpoint(record, job, run)) return;
+      // A failed run can still have uploaded a result: a build's budget stop, or the checkpoint of interrupted work.
+      const result = await this.failedResult(state, job, run);
+      if (result && (await this.stopOnBudget(record, job, run, result) || await this.recoverCheckpoint(record, job, run, result))) return;
       // The worker's strict schema can reject a malformed delta before a result artifact exists.
       if (state.kind === 'spec_change' && job.stage === 'research' && run.conclusion === 'failure') {
         return this.rejectProposal(record, 'research-failed');
@@ -1014,6 +1016,7 @@ export class Controller {
       report = reportSchema.parse(await this.platform.report(run, job, state.kind));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       assertReportFor(state.kind, job.stage, report, this.policy.spec);
+      if (report.budget) throw acceptBudgetStop(state.kind, job.stage, report.budget, this.policy);
       if (state.kind === 'spec_change' && (report.specHash !== job.specHash || report.outcome === 'pass' && run.conclusion !== 'success' ||
           job.purpose !== 'baseline_preflight' && report.blocker?.category === 'spec_baseline_defect')) {
         throw new Error('Spec result does not match the registered snapshot or purpose');
@@ -1116,9 +1119,7 @@ export class Controller {
         return this.interrupt(record, 'blocked', false);
       }
       if (state.kind === 'build' && error instanceof BudgetExceeded) {
-        const { maxTasks, maxJobs, maxFiles, maxChangeBytes } = changeLimits(this.policy, state.kind);
-        state.error = budgetStop(`${error.message} (build limits: ${maxTasks} tasks, ${maxJobs} jobs, ${maxFiles} files, ` +
-          `${maxChangeBytes} bytes)`);
+        state.error = this.budgetError(error);
         return this.interrupt(record, 'blocked', false);
       }
       if (transientPlatformError(error)) {
@@ -1407,12 +1408,36 @@ export class Controller {
         'Telemetry warning: inspect the run and remaining work. Telemetry alone does not prove review completion.') + checkpoint);
   }
 
-  private async recoverCheckpoint(record: RecordState, job: Job, run: Run): Promise<boolean> {
-    if (job.purpose === 'pr_feedback' || !['code', 'security', 'test', 'document', 'review'].includes(job.stage)) return false;
-    let report: Report;
+  // The result that a failed run uploaded, if any. A missing, malformed or unavailable artifact leaves the ordinary failure rules.
+  private async failedResult(state: Lifecycle, job: Job, run: Run): Promise<Report | undefined> {
+    if (job.purpose === 'pr_feedback' || !['code', 'security', 'test', 'document', 'review'].includes(job.stage)) return undefined;
+    try {
+      return reportSchema.parse(await this.platform.report(run, job, state.kind));
+    } catch { return undefined; }
+  }
+
+  // The worker's collector returns a stop-only result when a build outgrows its file or byte budget. A failed run can carry it
+  // too. It is checked like any result of the job, and it blocks the build without a retry, a checkpoint or a follow-on job.
+  private async stopOnBudget(record: RecordState, job: Job, run: Run, report: Report): Promise<boolean> {
+    const { state } = record;
+    if (state.kind !== 'build' || !report.budget) return false;
+    try {
+      assertCurrentResult(state, report.jobId, report.inputSha, run.id);
+      assertReportFor(state.kind, job.stage, report, this.policy.spec);
+      state.error = this.budgetError(acceptBudgetStop(state.kind, job.stage, report.budget, this.policy));
+    } catch { return false; }
+    await this.interrupt(record, 'blocked', false);
+    return true;
+  }
+
+  private budgetError(error: BudgetExceeded): string {
+    const { maxTasks, maxJobs, maxFiles, maxChangeBytes } = changeLimits(this.policy, 'build');
+    return budgetStop(`${error.message} (build limits: ${maxTasks} tasks, ${maxJobs} jobs, ${maxFiles} files, ${maxChangeBytes} bytes)`);
+  }
+
+  private async recoverCheckpoint(record: RecordState, job: Job, run: Run, report: Report): Promise<boolean> {
     let baseline: string[];
     try {
-      report = reportSchema.parse(await this.platform.report(run, job, record.state.kind));
       if (report.outcome !== 'blocked' || report.blocker?.category !== 'incomplete_work') return false;
       if (record.state.kind === 'spec_change' && (report.specHash !== job.specHash || report.findings?.length)) return false;
       assertCurrentResult(record.state, report.jobId, report.inputSha, run.id);

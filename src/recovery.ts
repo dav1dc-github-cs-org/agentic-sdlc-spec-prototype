@@ -1,7 +1,7 @@
 import { assessChanges, changeAuthority, isImmutableTest, isProtectedPath, isReservedForSpec, isSafePath, maintenanceForbidden,
   validateChanges } from './changes.ts';
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
-import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
+import { approvePlan, digest, hasFrozenInputs, type Approval, type Plan } from './domain.ts';
 import { assertApproved, branchFor, nextTask, previousPlanVersion, resolvedRequirements, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
 import { isCheck, profileFor } from './profiles.ts';
 
@@ -268,6 +268,19 @@ export function validateRequirementCoverage(tasks: Task[], state: Lifecycle): vo
   const assigned = new Set(tasks.flatMap(task => task.requirementIds ?? []));
   if (required.size !== requirements.length || assigned.size !== required.size || [...assigned].some(id => !required.has(id))) {
     throw new Error('Task breakdown must cover the approved requirement identifiers exactly');
+  }
+  // A build removes what the frozen scope retires. A task that names a live requirement cannot also stand for a removal, so
+  // each retired identifier has a task of retired identifiers only. The frozen scope decides this, never a title or text.
+  if (state.kind === 'build' && hasFrozenInputs(state.build)) {
+    const retired = new Set(state.build.scope.retired);
+    const joined = new Set<string>();
+    for (const { requirementIds = [] } of tasks) {
+      if (requirementIds.some(id => !retired.has(id))) requirementIds.filter(id => retired.has(id)).forEach(id => joined.add(id));
+    }
+    if (joined.size) {
+      throw new Error('Task breakdown must give each retired requirement a removal task that names retired requirements only: ' +
+        `${[...joined].sort().join(', ')}`);
+    }
   }
 }
 

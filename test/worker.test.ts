@@ -633,19 +633,49 @@ test('a build collects under its own budgets and deletes a baseline test only wh
     writeFileSync(join(directory, 'test/immutable.test.ts'), 'after');
     assert.throws(() => collect('build'), /baseline tests are immutable/);
     reset();
-    // A build reads its own budgets. The same policy leaves a delivery on the global limits.
-    const budgets: [Record<string, string>, RegExp][] = [
-      [{ 'test/a.test.ts': 'x', 'test/b.test.ts': 'x', 'test/c.test.ts': 'x' }, /Changed-file budget exceeded/],
-      [{ 'test/large.test.ts': 'x'.repeat(13) }, /regular text files/],
+    // A build reads its own budgets. The same policy leaves a delivery on the global limits. A file or byte breach names the
+    // limit and the first value over it, so the collector can report it and the controller can check it.
+    const failure = (run: () => unknown): unknown => { try { run(); } catch (error) { return error; } return undefined; };
+    const budgets: [Record<string, string>, RegExp, { limit: string; observed: number }][] = [
+      [{ 'test/a.test.ts': 'x', 'test/b.test.ts': 'x', 'test/c.test.ts': 'x' }, /Changed-file budget exceeded/, { limit: 'files', observed: 3 }],
+      [{ 'test/large.test.ts': 'x'.repeat(13) }, /Change-size budget exceeded/, { limit: 'bytes', observed: 13 }],
+      [{ 'test/a.test.ts': 'x'.repeat(7), 'test/b.test.ts': 'y'.repeat(7) }, /Change-size budget exceeded/, { limit: 'bytes', observed: 14 }],
     ];
-    for (const [files, error] of budgets) {
+    for (const [files, message, budget] of budgets) {
       for (const [path, content] of Object.entries(files)) writeFileSync(join(directory, path), content);
-      assert.throws(() => collect('build'), error);
+      const thrown = failure(() => collect('build'));
+      assert.ok(thrown instanceof BudgetExceeded, message.source);
+      assert.match(thrown.message, message);
+      assert.deepEqual(thrown.budget, budget);
       assert.equal(collect('delivery').length, Object.keys(files).length);
       reset();
     }
-    for (const name of ['a', 'b', 'c']) writeFileSync(join(directory, `test/${name}.test.ts`), 'x');
-    assert.throws(() => collect('build'), BudgetExceeded);
+    // The limits are inclusive: a result exactly at a limit is collected whole.
+    for (const files of [{ 'test/a.test.ts': 'x', 'test/b.test.ts': 'x' }, { 'test/a.test.ts': 'x'.repeat(12) },
+      { 'test/a.test.ts': 'x'.repeat(6), 'test/b.test.ts': 'y'.repeat(6) }]) {
+      for (const [path, content] of Object.entries(files)) writeFileSync(join(directory, path), content);
+      assert.deepEqual(collect('build').map(change => change.path), Object.keys(files).sort());
+      reset();
+    }
+    // An oversize file is reported after the whole scan, so a path error wins whether it sorts before or after the file.
+    for (const other of ['README.md', 'zz.md']) {
+      writeFileSync(join(directory, 'test/large.test.ts'), 'x'.repeat(13));
+      writeFileSync(join(directory, other), 'x');
+      const thrown = failure(() => collect('build'));
+      assert.ok(thrown instanceof Error && !(thrown instanceof BudgetExceeded), other);
+      assert.match(thrown.message, /Testing agent may only change tests/, other);
+      reset();
+    }
+    // Only a build treats the size of a single file as a budget. A delivery and every other failure keep their plain errors.
+    writeFileSync(join(directory, 'test/large.test.ts'), 'x'.repeat(13));
+    const oversize = failure(() => collectChanges(directory, sha, 'test', { ...enabled, maxChangeBytes: 12 }, 'delivery', context));
+    assert.ok(oversize instanceof Error && !(oversize instanceof BudgetExceeded));
+    assert.match(oversize.message, /regular text files/);
+    reset();
+    symlinkSync('/etc/hosts', join(directory, 'test/linked.test.ts'));
+    const linked = failure(() => collect('build'));
+    assert.ok(linked instanceof Error && !(linked instanceof BudgetExceeded));
+    assert.match(linked.message, /regular text files/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

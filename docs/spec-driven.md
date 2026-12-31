@@ -787,7 +787,7 @@ flowchart TD
   Approve -->|Revise| Freeze
   Approve -->|Approve vN| Frozen{"Frozen inputs unchanged?"}
   Frozen -->|No| Stale["Blocked: use /sdlc revise to freeze again"]
-  Frozen -->|Yes| Tasks["Decompose with exact scope coverage"]
+  Frozen -->|Yes| Tasks["Decompose with exact scope coverage and a removal task for each retired ID"]
   Tasks -->|Recheck frozen inputs for each job and result| Code["Implement code and tests; specs are read-only"]
   Tasks -->|Over the task limit| Budget["Blocked: build limit reached. Restrict the scope and use /sdlc revise"]
   Code -->|Frozen input changed| Stale
@@ -872,7 +872,12 @@ snapshot again whenever the default branch moves and on every result.
 `specs/**`, `.specify/**` and the manifest are read-only in every stage,
 and the shared path checker enforces this for every proposal. Decomposition
 must cover the added, modified and retired IDs exactly. A retired ID needs a
-removal task. Each job binds the registered plan, the frozen `specSha` and
+removal task, which is a task whose `requirementIds` name retired IDs only.
+The controller derives this from the frozen `scope.retired` before it links a
+task issue or starts a job, never from a title or a description. A task that
+names a retired ID together with another ID is rejected, even when the IDs of
+all tasks are exact. Several live IDs can share a task, and so can several
+retired IDs. Each job binds the registered plan, the frozen `specSha` and
 `specHash`, the workflow revision and the source commit, so new code makes
 older evidence stale. A pause or an interruption invalidates the job. The
 controller accepts no later result of that job.
@@ -882,8 +887,15 @@ controller accepts no later result of that job.
 spec changes keep the global limits. The controller checks tasks at
 decomposition, jobs before each dispatch (the count includes every plan
 version), and files and bytes for each result and at publication. The worker
-applies the file and byte limits when it collects changes, and a breach fails
-its run before any upload. The controller never truncates, merges or defers a
+applies the file and byte limits when it collects changes. A breach makes
+`collect` replace the seeded checkpoint with a stop-only result and exit with
+code 0: `blocked`, the limit, the count or size, no changes and no agent text.
+The agent's own report cannot carry that field. The controller accepts the
+stop, from a passing or a failed run, only for the current job of a build
+stage that can change files, after the freeze check, and only while the value
+is above the limit of the current policy. It records no failure, keeps no
+checkpoint and starts no job. A stop that fails these checks follows the
+ordinary failure rules. The controller never truncates, merges or defers a
 requirement to fit. A build that exceeds a limit stops as `blocked`, with a
 status that starts `Build stopped` and names the limit. `/sdlc retry` cannot
 continue it. Restrict the scope by feature and use `/sdlc revise <feedback>`.
@@ -946,7 +958,7 @@ pass `validate` until the traceability gate exists.
 | Preflight | Code scan and coverage when `policy.preflight` is on | Always: deterministic spec baseline check, stage `validate` | Always: snapshot, scope and baseline test lists. Code scan and coverage when `policy.preflight` is on |
 | `research` | Delivery plan | Requirements and plan | Approach, dependencies and grants |
 | Approval | Requester or writer | Requester or writer | Writer |
-| `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage |
+| `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage and a removal task for each retired ID |
 | `code` | Implementation | Prose and `plan.md` | Code and tests |
 | `scan` | CodeQL, audit and secrets | Secrets only | Same as delivery |
 | `security` | Agent | Not selected | Agent |

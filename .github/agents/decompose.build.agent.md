@@ -22,13 +22,16 @@ ID of a reworked feature. Put `requirementIds` on each applicable task so that
 the tasks together name every one of these IDs and no other ID. Never add,
 rename or omit an ID, and never use an ID that is out of scope.
 
-A retired requirement produces a removal task. Name it with a title that starts
-with `Remove`, and state which behavior, code paths and tests of the retired ID
-go away. Name each baseline test file that the removal changes, and say if
-`state.build.removable` lists it, so the file can be deleted. Do not combine a
-removal with the change of an unrelated requirement. Give each new test file a
-single requirement ID, and give each task the `@req` annotation work that its
-requirements need.
+A retired requirement produces a removal task: a task whose `requirementIds` name
+retired IDs only. One removal task can cover several retired IDs. The controller
+rejects the breakdown when a task names a retired ID together with any other ID,
+even if the IDs of all tasks are exact. It decides this from the frozen
+`state.build.scope.retired`, never from a title or text, so keep each removal
+apart from the change of a live requirement. State which behavior, code paths
+and tests of the retired ID go away. Name each baseline test file that the
+removal changes, and say if `state.build.removable` lists it, so the file can
+be deleted. Give each new test file a single requirement ID, and give each task
+the `@req` annotation work that its requirements need.
 
 A budget in `policy.spec.build` limits tasks, jobs, files and change bytes. The
 controller never truncates the scope. Never drop or merge requirements to fit a

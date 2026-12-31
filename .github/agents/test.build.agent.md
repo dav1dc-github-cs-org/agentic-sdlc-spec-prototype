@@ -60,8 +60,9 @@ missing product decisions.
   tests. Use one file for each ID. Never annotate a test with an ID that the
   test does not check.
 - Stay within `capabilities.maxFiles` and `capabilities.maxChangeBytes`. The
-  controller never truncates the scope: a result over a budget is rejected and
-  stops the build.
+  controller never truncates the scope: a result over a budget stops the
+  build. `collect` then writes a stop-only result with no changes and prints
+  `Build stopped`. Do not shorten, split or retry the work to fit the budget.
 
 ## Assertions and Execution
 

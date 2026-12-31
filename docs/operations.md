@@ -1078,7 +1078,11 @@ behavior and tests of a retired ID. It reads `specInputs` in
 constitution at the frozen snapshot. It never writes `specs/**`, `.specify/**`
 or the manifest. A requirement that cannot be implemented as written is a
 `spec_defect` blocker, not a spec edit. Each new or changed leaf test carries
-an `@req` annotation. See [Blocked Build](#blocked-build).
+an `@req` annotation. A task of retired IDs only is a removal task, and the
+controller requires one for each retired ID. If the changes are over the file
+or byte budget, `collect` returns a stop-only result instead of the
+checkpoint, and the build stops without a retry. See
+[Blocked Build](#blocked-build).
 
 ## Test Design and Coverage
 
@@ -2061,7 +2065,17 @@ below. A writer uses `/sdlc revise <feedback>`.
   first raises `policy.spec.build.maxJobs` in a reviewed change. The limit
   cannot exceed 100. After 100 jobs, cancel the build and start a new one
   with a smaller feature list. A worker that breaches a file or byte limit
-  fails at collection, and the normal failure rules apply.
+  does not fail at collection. `collect` replaces the seeded checkpoint with
+  a stop-only result and exits with code 0. The result is `blocked`, names
+  the limit and the count or size that went over it, and has no changes and
+  no agent text. A failed run can carry it, like a passing run. The
+  controller accepts it only for the current job of a code, test or
+  documentation stage, after the freeze check, and only while the value is
+  above the limit of the current policy. It then blocks the build with no
+  failure count, no checkpoint and no new job, so there is no retry. A stop
+  that is stale, does not fit the stage, or is not above the limit is an
+  ordinary failed or rejected result. A result that the controller finds
+  over a limit gives the same stop.
 2. **Stale snapshot.** The status says "the spec changed since the freeze; use
   /sdlc revise". The spec set, the manifest or a constitution differs from
   the freeze. The controller checks this whenever the default branch moves
@@ -2080,3 +2094,10 @@ below. A writer uses `/sdlc revise <feedback>`.
   normal invalid-result rules apply. Check the path with
   `node control/src/worker.ts check <path>...`. For a test that needs
   another file, request a revision, and the plan can grant the file.
+  A decomposition is also rejected when one task names a retired ID
+  together with another ID, even if all tasks name exactly the frozen
+  scope. The status says each retired requirement needs a removal task that
+  names retired requirements only, and lists the IDs that were joined. The
+  controller links no task issue and starts no code job. The stage counts one
+  failure and is retried within the failure budget. If the agent cannot
+  separate the work, request a revision.

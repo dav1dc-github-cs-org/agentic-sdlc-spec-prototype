@@ -188,13 +188,14 @@ hash before `/sdlc approve vN`. Use `/sdlc revise <feedback>` for a new
 freeze or `/sdlc cancel` to release the lock. After approval, the controller
 runs the build stages against the frozen spec: decomposition, coding, scanning,
 security, testing, validation and documentation. Specs and the constitution are
-read-only in every stage. The tasks must cover the scope exactly, with a
-removal task for each retired requirement. A build uses the task, job, file
-and byte limits of `policy.spec.build`. It never truncates the scope and
-stops with a `Build stopped` status when a limit is reached. Validation also
-requires a traceability gate, and that gate is not complete. Until it exists,
-a build cannot pass validation, so it does not reach release publication.
-The committed policy does not enable spec mode.
+read-only in every stage. The tasks must cover the scope exactly. A removal
+task names retired requirements only, and each retired requirement has one.
+A build uses the task, job, file and byte limits of `policy.spec.build`. It
+never truncates the scope and stops with a `Build stopped` status when a limit
+is reached, with no retry. Validation also requires a traceability gate, and
+that gate is not complete. Until it exists, a build cannot pass validation, so
+it does not reach release publication. The committed policy does not enable
+spec mode.
 
 For a [spec change](docs/spec-driven.md#spec-change), check the request type,
 fix classification, requirement text, scenarios, and controller hashes before

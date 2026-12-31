@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { assessChanges, changeAuthority, changeLimits, describeCapabilities, isProtectedPath, validateChanges, validateControllerChanges,
+import { acceptBudgetStop, assessChanges, changeAuthority, changeLimits, describeCapabilities, isProtectedPath, validateChanges, validateControllerChanges,
   validateSpecCandidate } from '../src/changes.ts';
 import { policySchema } from '../src/contracts.ts';
 import { approvePlan, makePlan } from '../src/domain.ts';
@@ -164,9 +164,10 @@ test('a build runs under its own task, job, file and byte budgets and every othe
   const files = (count: number, size = 1) => Array.from({ length: count }, (_, index) => ({ path: `apps/notes/f${index}.js`, content: 'x'.repeat(size) }));
   validateChanges(files(4, 7), 'code', limited, 'build', {});
   validateChanges(files(2, 5), 'code', limited, 'delivery', {});
-  for (const [changes, message] of [[files(5), /Changed-file budget/], [files(1, 31), /Change-size budget/]] as const) {
+  for (const [changes, message, budget] of [[files(5), /Changed-file budget/, { limit: 'files', observed: 5 }],
+    [files(1, 31), /Change-size budget/, { limit: 'bytes', observed: 31 }]] as const) {
     assert.throws(() => validateChanges([...changes], 'code', limited, 'build', {}), error => error instanceof BudgetExceeded &&
-      message.test(error.message));
+      message.test(error.message) && JSON.stringify(error.budget) === JSON.stringify(budget));
   }
   for (const [changes, message] of [[files(3), /Changed-file budget/], [files(1, 11), /Change-size budget/]] as const) {
     assert.throws(() => validateChanges([...changes], 'code', limited, 'delivery', {}), message);
@@ -177,6 +178,28 @@ test('a build runs under its own task, job, file and byte budgets and every othe
   validateChanges(files(2, 3), 'code', { ...generous, spec: policy.spec }, 'build', {});
   assert.deepEqual([describeCapabilities('code', limited, 'build', {}).maxFiles, describeCapabilities('code', limited, 'build', {}).maxChangeBytes], [4, 30]);
   assert.deepEqual([describeCapabilities('code', limited, 'delivery', {}).maxFiles, describeCapabilities('code', limited, 'delivery', {}).maxChangeBytes], [2, 10]);
+});
+
+test('a budget stop is accepted only from a build stage that may change files, and only while the policy limit is exceeded', () => {
+  const limited = policySchema.parse({ ...legacy, maxFiles: 2, maxChangeBytes: 10, spec: { build: { maxFiles: 4, maxChangeBytes: 30 } } });
+  const files = { limit: 'files', observed: 5 } as const;
+  const bytes = { limit: 'bytes', observed: 31 } as const;
+  for (const stage of ['code', 'test', 'document'] as const) {
+    const stop = acceptBudgetStop('build', stage, files, limited);
+    assert.ok(stop instanceof BudgetExceeded);
+    assert.deepEqual([stop.message, stop.budget], ['Changed-file budget exceeded', files]);
+    assert.equal(acceptBudgetStop('build', stage, bytes, limited).message, 'Change-size budget exceeded');
+  }
+  // The limits of the build apply, not the smaller global ones, and a value at a limit is no breach.
+  assert.throws(() => acceptBudgetStop('build', 'code', { limit: 'files', observed: 4 }, limited), /does not match/);
+  assert.throws(() => acceptBudgetStop('build', 'code', { limit: 'bytes', observed: 30 }, limited), /does not match/);
+  // A stage with no write permission has nothing to breach, and neither does another kind.
+  for (const stage of stages.filter(stage => !['code', 'test', 'document'].includes(stage))) {
+    assert.throws(() => acceptBudgetStop('build', stage, files, limited), /does not match/, stage);
+  }
+  for (const kind of ['delivery', 'spec_change', undefined] as const) {
+    assert.throws(() => acceptBudgetStop(kind, 'code', files, limited), /does not match/, String(kind));
+  }
 });
 
 test('build authority lists the frozen automatic files and the approved grants, and records which files can be deleted', () => {

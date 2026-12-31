@@ -601,6 +601,14 @@ The frozen `build.automatic` list and the approved grants give
 `removableTests`, and a grant never adds a deletion. The task, job, file and
 byte limits come from `policy.spec.build`. The controller applies these rules
 to each result, and `applyChanges` applies them again before it commits.
+When `collect` finds a result over the file or byte limit, it replaces the
+seeded checkpoint with a stop-only `blocked` result. That result names the
+limit and the count or size, and it has no changes and no agent text. The
+agent's own report cannot carry it. The controller accepts it as a stop, for a
+passing or a failed run, only for the current job of a build stage that can
+change files, after the freeze check, and only while the value is above the
+limit of the current policy. Any other stop is an ordinary failed or rejected
+result.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -675,6 +683,9 @@ sequenceDiagram
     HwWorker->>HwWorker: Agent packages blocked checkpoint before costly work and refreshes progress
     end
   HwWorker->>HwWorker: Execute assigned role or deterministic checks
+    opt Build collection over its file or byte budget
+    HwWorker->>HwWorker: Replace the seeded checkpoint with a stop-only blocked result that has the limit, the count or size and no changes, and exit with code 0
+    end
   HwWorker-->>HwActions: Execution finishes or fails
     alt Agent workflow post-steps
     HwActions->>HwArtifacts: Attempt sdlc-cost upload with limit, selector, models, and token counts
@@ -754,7 +765,7 @@ sequenceDiagram
         HwControl->>HwState: Block for revision on bound text, otherwise request bounded prose or plan repair
         else Structured non-passing result
         HwControl->>HwState: Validate blocker authority and record bounded recovery, with suggested issue text for a build spec defect
-        else Build result over its task, file or byte budget
+        else Build result over its task, file or byte budget, or a worker stop-only budget result
         HwControl->>HwState: Block with a Build stopped status and accept no change, without truncating the scope
         else Rejected PR feedback result
         HwControl->>HwState: Block without accepting changes or replying to threads
@@ -763,10 +774,15 @@ sequenceDiagram
         end
     else Failed worker workflow
       opt Eligible coding, Security, Testing, Documentation or publication Review stage
-    HwControl->>HwArtifacts: Read optional current-job incomplete checkpoint
-    HwControl->>HwControl: Check binding, path authority and continuation budget
+    HwControl->>HwArtifacts: Read the optional current-job result and check its binding
       end
-    HwControl->>HwState: Retain valid incomplete draft within budget or count failure
+        alt Build stop-only budget result for the current job, still above the policy limit
+    HwControl->>HwState: Block with a Build stopped status, with no draft, failure count or follow-on job
+        else Incomplete checkpoint within path authority and the continuation budget
+    HwControl->>HwState: Retain the valid draft
+        else Any other failed run
+    HwControl->>HwState: Count a failure
+        end
     Note over HwControl,HwState: Failed runs never supply accepted results or gate evidence
     end
 ```
@@ -1353,7 +1369,7 @@ flowchart TD
     RecoveryIntegrate -->|"Unresolved overlap"| RecoveryBlocked
     RecoveryCode --> RecoveryActive
     RecoveryActive -->|"Legacy blocked report or total job limit"| RecoveryBlocked
-    RecoveryActive -->|"Build: a task, job, file or byte budget is exceeded"| RecoveryBlocked
+    RecoveryActive -->|"Build: a task, job, file or byte budget is exceeded, or a worker stop-only budget result, from a passing or failed run"| RecoveryBlocked
     RecoveryActive -->|"Build: a frozen spec, manifest or constitution input changed, seen on any result"| RecoveryInvalidate
     RecoveryActive -->|"Issue, base branch, or protected paths changed"| RecoveryInvalidate
     RecoveryBlocked -->|"Eligible legacy or infrastructure retry, or feedback retry after the cause is fixed"| RecoveryRetry
@@ -1438,12 +1454,22 @@ flowchart TD
 - **Build budgets:** a build uses the task, job, file and byte limits of
   `policy.spec.build`. A decomposition over the task limit, a total job count
   at the limit and a result over a file or byte limit block the build with a
-  `Build stopped` status. A worker that breaches a file or byte limit fails at
-  collection and follows the normal failure rules. The controller never
-  truncates the scope, drops a requirement or changes how delivery is limited.
+  `Build stopped` status. A worker that breaches a file or byte limit returns
+  a stop-only result from `collect`: `blocked`, the limit and the value, no
+  changes. The controller accepts it from a passing or a failed run when it
+  is bound to the current job, the freeze check passed and the value is above
+  the current limit, and it counts no failure, keeps no checkpoint and
+  dispatches no job. A stop that does not meet these checks follows the
+  ordinary failure rules. The controller never truncates the scope, drops a
+  requirement or changes how delivery is limited.
   `/sdlc retry` cannot continue the stop. A writer restricts the scope and uses
   `/sdlc revise`. The job count includes earlier plan versions, so a maintainer
   raises `maxJobs` first after a jobs stop.
+- **Build removal tasks:** the controller checks decomposition against the
+  frozen scope. The task IDs must equal the scope, and a task that names a
+  retired ID names retired IDs only. The check is structural, so a title or a
+  description cannot satisfy it, and a breakdown that fails it reaches no
+  task issue and no code job. It counts as a failed decomposition.
 - **Capability prerequisites:** a `capability_gap` remains a maintainer wait,
   not a baseline defect, even when paths are protected. Task-local gaps may let
   unrelated dependency-ready work continue. After supplying the prerequisite,

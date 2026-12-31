@@ -13,7 +13,7 @@ import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { feedbackFixes } from './feedback.ts';
 import { GitHub } from './github.ts';
-import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
+import { activeDecisions, assertJobAuthorization, BudgetExceeded, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
   type TargetRef } from './lifecycle.ts';
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, requireFrozenBuild,
@@ -67,6 +67,9 @@ export function collectChanges(source: string, sha: string, stage: Stage, policy
   ]);
   const changes: Change[] = [];
   const unsupported = 'Only bounded regular text files can be collected';
+  const limits = changeLimits(policy, kind);
+  // The first file over the byte limit. A build reports it after the scan, so a path or content error elsewhere wins in any order.
+  let oversize: number | undefined;
   for (const path of paths) {
     validateChanges([{ path, content: '' }], stage, policy, kind, context);
     const absolute = resolve(directory, path);
@@ -79,7 +82,12 @@ export function collectChanges(source: string, sha: string, stage: Stage, policy
       // O_NOFOLLOW rejects a swapped symlink, and the descriptor is then the only path-independent view.
       handle = openSync(absolute, constants.O_RDONLY | constants.O_NOFOLLOW);
       const info = fstatSync(handle);
-      if (!info.isFile() || info.size > changeLimits(policy, kind).maxChangeBytes) throw new Error(unsupported);
+      if (!info.isFile()) throw new Error(unsupported);
+      if (info.size > limits.maxChangeBytes) {
+        if (kind !== 'build') throw new Error(unsupported);
+        oversize ??= info.size;
+        continue;
+      }
       if (kind === 'spec_change' && (info.mode & 0o111)) throw new Error(`Invalid spec file mode: ${path}`);
       changes.push({ path, content: new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(handle)) });
     } catch (error) {
@@ -91,6 +99,7 @@ export function collectChanges(source: string, sha: string, stage: Stage, policy
       if (handle !== undefined) closeSync(handle);
     }
   }
+  if (oversize !== undefined) throw new BudgetExceeded('Change-size budget exceeded', { limit: 'bytes', observed: oversize });
   validateChanges(changes, stage, policy, kind, context);
   return changes.sort((first, second) => first.path.localeCompare(second.path));
 }
@@ -255,8 +264,22 @@ function collect(): void {
   };
   const job = context.state.job!;
   const raw = workerReportSchema.parse(JSON.parse(readFileSync(join(workspace, '.sdlc-output/report.json'), 'utf8')));
-  const changes = collectChanges(join(workspace, 'source'), job.inputSha, job.stage, context.policy,
-    ...changeAuthority(context.state, allBaselineTests(context.capabilities)));
+  let changes: Change[];
+  try {
+    changes = collectChanges(join(workspace, 'source'), job.inputSha, job.stage, context.policy,
+      ...changeAuthority(context.state, allBaselineTests(context.capabilities)));
+  } catch (error) {
+    if (context.state.kind !== 'build' || !(error instanceof BudgetExceeded) || !error.budget) throw error;
+    // The prepared checkpoint would otherwise stay as the result, and the controller would retry it. A build over its file or
+    // byte budget returns this stop and nothing else: no changes, and no text from the agent's report.
+    writeFileSync(join(workspace, '.sdlc-output/result.json'), JSON.stringify(reportSchema.parse({
+      jobId: job.id, inputSha: job.inputSha, outcome: 'blocked', budget: error.budget, changes: [],
+      summary: `Build stopped: ${error.message}. The build budget in policy.spec.build is exhausted. No changes were collected.`,
+    })));
+    console.error(`Build stopped: ${error.message}. The controller stops this build and never truncates the scope. ` +
+      'Do not shorten, split or retry the work to fit the budget.');
+    return;
+  }
   const report = reportSchema.parse({ ...raw, jobId: job.id, inputSha: job.inputSha, changes,
     ...(context.state.kind === 'spec_change' && job.stage === 'review' ? { kind: context.state.kind, specHash: job.specHash } : {}),
     ...(job.purpose === 'pr_feedback' ? { findingsHash: job.findingsHash } : {}) });

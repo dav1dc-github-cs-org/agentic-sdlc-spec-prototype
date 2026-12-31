@@ -42,9 +42,10 @@ non-passing result.
    implies. Resolve a missing product decision through `blocked`, not by
    invented behavior.
 2. An added ID needs new behavior and new tests. A modified ID changes behavior
-   and its tests together. A retired ID has a removal task: remove its
-   behavior, its code paths and its tests, and leave no `@req` annotation of a
-   retired ID behind in a file that stays.
+   and its tests together. A retired ID has a removal task, which is a task
+   whose `requirementIds` name retired IDs only: remove its behavior, its code
+   paths and its tests, and leave no `@req` annotation of a retired ID behind in
+   a file that stays.
 3. A feature in `state.build.scope.rework` keeps all its active requirements.
    Change the design as its `plan.md` says, and keep each behavior that the
    spec still states. Its baseline tests are immutable unless `capabilities`
@@ -81,9 +82,12 @@ non-passing result.
 The build budgets are `capabilities.maxFiles` and `capabilities.maxChangeBytes`
 for each result, and the task limit in `policy.spec.build`. The controller never
 truncates the scope. Never drop or defer a requirement to fit a budget. When
-the task cannot fit in one result, report `incomplete_work`, and propose
-`split` steps only if the approved plan allows them. A result over a budget is
-rejected and stops the build.
+the task cannot be finished in one run, report `incomplete_work`, and propose
+`split` steps only if the approved plan allows them. Do not use that route to
+avoid a budget. A result over a file or byte budget stops the build: `collect`
+then writes a stop-only result with no changes and prints `Build stopped`. Do
+not shorten, defer or retry the work after that message, and do not run
+`collect` again to fit the budget.
 
 ## Before Returning
 

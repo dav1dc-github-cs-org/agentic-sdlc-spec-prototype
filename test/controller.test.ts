@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Baseline, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
@@ -5341,11 +5341,15 @@ function buildTask(id: string, requirementIds: string[], dependsOn: string[] = [
   return { id, title: id, description: `Do ${id}`, acceptance: ['Works'], dependsOn, requirementIds };
 }
 
+// The breakdown of the changed manifest: the live requirement, then the removal of the retired one.
+const modifyAndRemove = [buildTask('modify', ['REQ-012-001']), buildTask('remove', ['REQ-012-002'], ['modify'])];
+
 // A build that a writer approved. Its decomposition job runs next.
-async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, controllerPolicy: Policy = specPolicy) {
+async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, controllerPolicy: Policy = specPolicy, sha = baseSha) {
   const platform = new FakePlatform();
+  platform.baselineSha = sha;
   const controller = new Controller(platform, controllerPolicy);
-  const input = await buildInput(platform);
+  const input = await buildInput(platform, sha);
   setup?.(input);
   platform.immutableTests = [...input.tests.keys()].sort();
   await controller.tick(123, buildEvent(platform));
@@ -5356,36 +5360,55 @@ async function approvedBuild(setup?: BuildSetup, plan: Partial<Report> = {}, con
   return { platform, controller };
 }
 
-async function buildCoding(setup?: BuildSetup, plan?: Partial<Report>, controllerPolicy?: Policy, ids = ['REQ-012-001']) {
-  const context = await approvedBuild(setup, plan, controllerPolicy);
-  context.platform.finish({ tasks: [buildTask('implement', ids)] });
+async function buildCoding(setup?: BuildSetup, plan?: Partial<Report>, controllerPolicy?: Policy,
+  tasks = [buildTask('implement', ['REQ-012-001'])], sha?: string) {
+  const context = await approvedBuild(setup, plan, controllerPolicy, sha);
+  context.platform.finish({ tasks });
   await context.controller.tick(123);
   assert.equal(context.platform.stored!.state.job!.stage, 'code');
   return context;
 }
 
-test('build decomposition accepts exactly the frozen scope and needs a removal task for every retired requirement', async () => {
+test('build decomposition accepts exactly the frozen scope and gives every retired requirement a removal task of its own', async () => {
   const setup: BuildSetup = input => { input.files.set(buildManifestPath, changedManifest); };
-  const rejected: [string, ReturnType<typeof buildTask>[]][] = [
-    ['no requirement', [buildTask('first', [])]],
-    ['the retired requirement has no task', [buildTask('modify', ['REQ-012-001'])]],
-    ['the live requirement has no task', [buildTask('remove', ['REQ-012-002'])]],
-    ['a requirement outside the scope', [buildTask('all', [...bothIds, 'REQ-012-003'])]],
+  const exact = /Worker output rejected: Task breakdown must cover the approved requirement identifiers exactly$/;
+  const removal = /Worker output rejected: Task breakdown must give each retired requirement a removal task that names retired requirements only: REQ-012-002$/;
+  const generic = { ...buildTask('both', bothIds), title: 'Implement both requirements', acceptance: ['Both features are active.'] };
+  const rejected: [string, ReturnType<typeof buildTask>[], RegExp][] = [
+    ['no requirement', [buildTask('first', [])], exact],
+    ['the retired requirement has no task', [buildTask('modify', ['REQ-012-001'])], exact],
+    ['the live requirement has no task', [buildTask('remove', ['REQ-012-002'])], exact],
+    ['a requirement outside the scope', [buildTask('all', [...bothIds, 'REQ-012-003'])], exact],
+    // The identifiers are exact in each of these, yet no task stands for the removal of the retired requirement.
+    ['one generic task for the live and the retired requirement', [generic], removal],
+    ['a removal task next to a task that still names the retired requirement',
+      [buildTask('both', bothIds), buildTask('remove', ['REQ-012-002'], ['both'])], removal],
   ];
-  for (const [name, tasks] of rejected) {
+  for (const [name, tasks, message] of rejected) {
     const { platform, controller } = await approvedBuild(setup);
     assert.deepEqual(frozenBuild(platform.stored!.state).scope, scopeOfChanged);
+    const created: Task[] = [];
+    const create = platform.task.bind(platform);
+    platform.task = async (state, task) => { created.push(task); return create(state, task); };
+    const before = platform.dispatched.length;
     platform.finish({ tasks });
     await controller.tick(123);
     const state = platform.stored!.state;
-    assert.match(state.error!, /Worker output rejected: Task breakdown must cover the approved requirement identifiers exactly/, name);
-    assert.deepEqual([state.phase, state.tasks.length], ['decomposing', 0], name);
+    assert.match(state.error!, message, name);
+    // A rejected breakdown reaches neither the lifecycle nor GitHub, and no coding job starts.
+    assert.deepEqual([state.phase, state.tasks.length, state.tasksLinked, state.failures, created.length, platform.linked],
+      ['decomposing', 0, undefined, 1, 0, 0], name);
+    assert.deepEqual(platform.dispatched.slice(before).map(job => job.stage), ['decompose'], name);
   }
-  const { platform, controller } = await approvedBuild(setup);
-  platform.finish({ tasks: [buildTask('modify', ['REQ-012-001']), buildTask('remove', ['REQ-012-002'], ['modify'])] });
-  await controller.tick(123);
-  const state = platform.stored!.state;
-  assert.deepEqual([state.phase, state.job!.stage, state.tasks.map(task => task.requirementIds)], ['coding', 'code', [['REQ-012-001'], ['REQ-012-002']]]);
+  // A removal task stands for the retired requirement alone, in either order, and the live requirement keeps its own task.
+  for (const tasks of [modifyAndRemove, [buildTask('remove', ['REQ-012-002']), buildTask('modify', ['REQ-012-001'], ['remove'])]]) {
+    const { platform, controller } = await approvedBuild(setup);
+    platform.finish({ tasks });
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.job!.stage, state.tasks.map(task => task.requirementIds), platform.linked],
+      ['coding', 'code', tasks.map(task => task.requirementIds), 1]);
+  }
 });
 
 test('an approved build edits only automatic tests and granted files, and deletes only files whose requirements are retired', async () => {
@@ -5405,7 +5428,7 @@ test('an approved build edits only automatic tests and granted files, and delete
     ['test/regression.test.ts', 'changed', /baseline tests are immutable/], ['test/regression.test.ts', null, /baseline tests are immutable/],
   ];
   for (const [path, content, refusal] of results) {
-    const { platform, controller } = await buildCoding(setup, grant, undefined, bothIds);
+    const { platform, controller } = await buildCoding(setup, grant, undefined, modifyAndRemove);
     const state = platform.stored!.state;
     assert.deepEqual([state.build!.grants, frozenBuild(state).automatic, frozenBuild(state).removable],
       [['test/mixed.test.ts'], ['test/modified.test.ts', 'test/retired.test.ts'], ['test/retired.test.ts']]);
@@ -5413,7 +5436,12 @@ test('an approved build edits only automatic tests and granted files, and delete
     await controller.tick(123);
     assert.equal(platform.changed, refusal ? 0 : 1, `${path} ${content}`);
     if (refusal) assert.match(platform.stored!.state.error!, refusal, `${path} ${content}`);
-    else assert.equal(platform.stored!.state.phase, 'scanning', `${path} ${content}`);
+    else {
+      // The result completes the first task, and the task that removes the retired requirement starts next.
+      const next = platform.stored!.state;
+      assert.deepEqual([next.phase, next.tasks.map(task => task.completed), next.job?.stage, next.job?.taskId],
+        ['coding', [true, false], 'code', 'remove'], `${path} ${content}`);
+    }
   }
 });
 
@@ -5484,12 +5512,13 @@ test('the result of a build job that a pause interrupted is never accepted after
   assert.equal(platform.changed, 0);
 });
 
-test('a stale spec snapshot rejects every result of a job: accepted, interrupted checkpoint and failed run', async () => {
+test('a stale spec snapshot rejects every result of a job: accepted, interrupted checkpoint, budget stop and failed run', async () => {
   const changes = [{ path: 'apps/notes/main.js', content: 'feature' }];
   const checkpoint = { outcome: 'blocked' as const, summary: 'Time limit', changes, blocker: { category: 'incomplete_work' as const,
     scope: 'task' as const, paths: [], constraint: 'Time limit', diagnostics: [], remedies: ['Continue'] } };
+  const stop = { outcome: 'blocked' as const, summary: 'Build stopped', changes: [], budget: { limit: 'files' as const, observed: 99 } };
   for (const [mode, report, conclusion] of [['accepted', { changes }, 'success'], ['checkpoint', checkpoint, 'failure'],
-    ['failed', undefined, 'failure']] as const) {
+    ['budget stop', stop, 'success'], ['failed budget stop', stop, 'failure'], ['failed', undefined, 'failure']] as const) {
     const { platform, controller } = await buildCoding();
     const job = platform.stored!.state.job!;
     if (report) platform.finish(report, conclusion);
@@ -5556,6 +5585,201 @@ test('an exhausted build budget stops the lifecycle without truncating the scope
     const revised = platform.stored!.state;
     assert.deepEqual([revised.phase, revised.error, revised.job?.stage, revised.tasks.length], ['researching', undefined, 'research', 0], name);
   }
+});
+
+// The real worker runs against a git checkout of the frozen baseline. Prepare writes the checkpoint, the agent edits the checkout
+// and reports, and collect packages the result. GitHub is mocked, and the controller reads exactly the file that collect wrote.
+function workerCheckout() {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-build-worker-'));
+  const source = join(directory, 'source');
+  const files = new Map([[constitutionPath, 'Constitution']]);
+  for (const name of ['spec.md', 'plan.md', 'requirements.json']) files.set(`specs/012-read-note/${name}`, readNote(name));
+  for (const [path, text] of files) {
+    mkdirSync(dirname(join(source, path)), { recursive: true });
+    writeFileSync(join(source, path), text);
+  }
+  const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+  git('init', '--quiet');
+  git('config', 'user.name', 'Test');
+  git('config', 'user.email', 'test@example.invalid');
+  git('config', 'commit.gpgsign', 'false');
+  git('add', '.');
+  git('commit', '--quiet', '-m', 'baseline');
+  const tree = [...files.keys()].map((path, index) => ({ path, mode: '100644', type: 'blob', sha: String(index).repeat(40) }));
+  return { directory, source, sha: git('rev-parse', 'HEAD'), tree };
+}
+
+const workerMock = `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFileSync;
+fs.readFileSync = (path, ...args) => {
+  const result = read(path, ...args);
+  return String(path).endsWith('/.github/sdlc/policy.json') ? JSON.stringify({ ...JSON.parse(result), spec: JSON.parse(process.env.MOCK_SPEC) }) : result;
+};
+syncBuiltinESMExports();
+globalThis.fetch = async (input, init) => {
+  const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+  if ((input instanceof Request ? input.method : init?.method || 'GET') !== 'GET') throw new Error('Unexpected method');
+  const path = decodeURIComponent(url.pathname);
+  if (path.endsWith('/git/ref/heads/main')) return Response.json({ object: { sha: process.env.MOCK_BASE } });
+  if (path.includes('/git/commits/')) return Response.json({ tree: { sha: 'c'.repeat(40) } });
+  if (path.includes('/git/trees/')) return Response.json({ truncated: false, tree: JSON.parse(process.env.MOCK_TREE) });
+  if (!path.endsWith('/repos/owner/repo/contents/issues/123.json') || url.searchParams.get('ref') !== 'sdlc-state') {
+    throw new Error('Unexpected request: ' + url);
+  }
+  const raw = process.env.MOCK_STATE;
+  return new Response(JSON.stringify({ type: 'file', sha: 'c'.repeat(40), size: Buffer.byteLength(raw),
+    content: Buffer.from(raw).toString('base64') }), { status: 200, headers: { 'content-type': 'application/json' } });
+};
+`;
+
+function runWorker(checkout: ReturnType<typeof workerCheckout>, state: Lifecycle, limits: object, edits: Record<string, string>) {
+  const { directory, source } = checkout;
+  const job = state.job!;
+  const preload = join(directory, 'mock-github.mjs');
+  writeFileSync(preload, workerMock);
+  const run = (operation: string) => spawnSync(process.execPath, ['--import', pathToFileURL(preload).href, resolve('src/worker.ts'), operation], {
+    cwd: directory, encoding: 'utf8', env: { ...process.env, MOCK_STATE: JSON.stringify(state), MOCK_SPEC: JSON.stringify({ build: limits }),
+      MOCK_TREE: JSON.stringify(checkout.tree), MOCK_BASE: state.baseSha, GITHUB_WORKSPACE: directory,
+      GITHUB_OUTPUT: join(directory, 'github-output.txt'), GITHUB_REPOSITORY: 'owner/repo', GH_TOKEN: 'unused', SDLC_BOT_LOGIN: 'sdlc[bot]',
+      SDLC_ISSUE: String(state.issueNumber), SDLC_JOB: job.id, SDLC_SOURCE_SHA: job.inputSha, SDLC_CONTROL_SHA: job.controlSha,
+      SDLC_STAGE: job.stage, GITHUB_SHA: job.controlSha, GITHUB_ACTOR: 'sdlc[bot]', SDLC_AIC_CREDIT_LIMIT: '', SDLC_KIND: 'build' },
+  });
+  const prepared = run('prepare');
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const result = join(directory, '.sdlc-output/result.json');
+  // Prepare leaves an incomplete-work checkpoint as the result until the agent collects a real one.
+  const checkpoint = JSON.parse(readFileSync(result, 'utf8')) as Report;
+  for (const [path, text] of Object.entries(edits)) {
+    mkdirSync(dirname(join(source, path)), { recursive: true });
+    writeFileSync(join(source, path), text);
+  }
+  writeFileSync(join(directory, '.sdlc-output/report.json'), JSON.stringify({ outcome: 'pass', summary: 'Implemented the task.' }));
+  const collected = run('collect');
+  return { checkpoint, collected, result: JSON.parse(readFileSync(result, 'utf8')) as Report };
+}
+
+test('a build over its file or byte budget returns a stop-only result from the real collector, and the controller blocks without a retry', async () => {
+  const sameBytes = /Change-size budget exceeded \(build limits: 12 tasks, 80 jobs, 60 files, 10 bytes\)/;
+  const breaches: [string, Parameters<typeof budgeted>[0], Record<string, string>, { limit: string; observed: number }, RegExp][] = [
+    ['two files and a limit of one', { maxFiles: 1 }, { 'apps/notes/a.js': 'a', 'apps/notes/b.js': 'b' }, { limit: 'files', observed: 2 },
+      /Changed-file budget exceeded \(build limits: 12 tasks, 80 jobs, 1 files, 1000000 bytes\)/],
+    ['one file of 11 bytes and a limit of 10', { maxChangeBytes: 10 }, { 'apps/notes/a.js': 'x'.repeat(11) }, { limit: 'bytes', observed: 11 }, sameBytes],
+    ['two files of 6 bytes and a limit of 10', { maxChangeBytes: 10 }, { 'apps/notes/a.js': 'x'.repeat(6), 'apps/notes/b.js': 'y'.repeat(6) },
+      { limit: 'bytes', observed: 12 }, sameBytes],
+  ];
+  for (const conclusion of ['success', 'failure']) {
+    for (const [name, limits, edits, budget, message] of breaches) {
+      const label = `${name}, ${conclusion} run`;
+      const checkout = workerCheckout();
+      try {
+        const { platform, controller } = await buildCoding(undefined, undefined, budgeted(limits), undefined, checkout.sha);
+        const before = platform.stored!.state;
+        const dispatched = platform.dispatched.length;
+        const { checkpoint, collected, result } = runWorker(checkout, before, limits, edits);
+        assert.equal(checkpoint.blocker?.category, 'incomplete_work', label);
+        // The collector replaces the checkpoint with a stop: bound to the job, no changes, and nothing else to retry.
+        assert.equal(collected.status, 0, collected.stderr);
+        assert.match(collected.stderr, /^Build stopped: .*Do not shorten, split or retry the work/, label);
+        assert.deepEqual(result, { jobId: before.job!.id, inputSha: before.job!.inputSha, outcome: 'blocked', budget, changes: [],
+          summary: result.summary }, label);
+        assert.ok(result.summary.length < 200, label);
+        platform.finish(result, conclusion);
+        await controller.tick(123);
+        const state = platform.stored!.state;
+        assert.deepEqual([state.phase, state.resumePhase, state.job, state.failures, state.recoveries], ['blocked', undefined, undefined, 0, undefined], label);
+        assert.match(state.error!, message, label);
+        assert.match(state.error!, /^Build stopped: .* The controller never truncates the scope\. Restrict the scope by feature/, label);
+        // Nothing was applied, truncated or retried: no follow-on job, no completed task, no change.
+        assert.deepEqual([platform.dispatched.length, platform.changed, state.tasks], [dispatched, 0, before.tasks], label);
+        platform.reply('/sdlc retry', 'maintainer');
+        await controller.tick(123);
+        assert.deepEqual([platform.stored!.state.phase, platform.dispatched.length], ['blocked', dispatched], label);
+      } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
+    }
+  }
+});
+
+test('a build exactly at its file or byte limit is collected whole, and an unrelated collection failure keeps the checkpoint path', async () => {
+  const exact: [string, Parameters<typeof budgeted>[0], Record<string, string>][] = [
+    ['two files and a limit of two', { maxFiles: 2 }, { 'apps/notes/a.js': 'a', 'apps/notes/b.js': 'b' }],
+    ['one file of 10 bytes and a limit of 10', { maxChangeBytes: 10 }, { 'apps/notes/a.js': 'x'.repeat(10) }],
+    ['two files of 5 bytes and a limit of 10', { maxChangeBytes: 10 }, { 'apps/notes/a.js': 'x'.repeat(5), 'apps/notes/b.js': 'y'.repeat(5) }],
+  ];
+  for (const [name, limits, edits] of exact) {
+    const checkout = workerCheckout();
+    try {
+      const { platform, controller } = await buildCoding(undefined, undefined, budgeted(limits), undefined, checkout.sha);
+      const { collected, result } = runWorker(checkout, platform.stored!.state, limits, edits);
+      assert.equal(collected.status, 0, collected.stderr);
+      assert.equal(result.budget, undefined, name);
+      assert.deepEqual(result.changes, Object.entries(edits).map(([path, content]) => ({ path, content })), name);
+      platform.finish(result);
+      await controller.tick(123);
+      const state = platform.stored!.state;
+      assert.deepEqual([state.phase, state.error, platform.changed], ['scanning', undefined, 1], name);
+    } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
+  }
+  // A change that no result may carry fails collection. The checkpoint stays, and the controller keeps it for the next attempt.
+  const checkout = workerCheckout();
+  try {
+    const { platform, controller } = await buildCoding(undefined, undefined, budgeted({ maxFiles: 1 }), undefined, checkout.sha);
+    const { checkpoint, collected, result } = runWorker(checkout, platform.stored!.state, { maxFiles: 1 },
+      { 'apps/notes/a.js': 'a', '.github/workflows/ci.yml': 'name: ci' });
+    assert.notEqual(collected.status, 0);
+    assert.match(collected.stderr, /Protected file/);
+    assert.deepEqual(result, checkpoint);
+    platform.finish(result, 'failure');
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.failures, state.recoveries?.map(item => item.blocker.category)], ['coding', 1, ['incomplete_work']]);
+  } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
+});
+
+test('a budget stop that is stale, inconsistent or outside a build stage is an ordinary failure', async () => {
+  const stop = (budget: { limit: 'files' | 'bytes'; observed: number }, extra: Partial<Report> = {}): Partial<Report> =>
+    ({ outcome: 'blocked', summary: 'Build stopped', budget, changes: [], ...extra });
+  const over = { limit: 'files' as const, observed: 61 };
+  const cases: [string, Partial<Report>, RegExp][] = [
+    ['a result of another job', stop(over, { jobId: '123-99' }), /Stale or unrecognized worker result/],
+    ['a result of another source commit', stop(over, { inputSha: 'e'.repeat(40) }), /Stale or unrecognized worker result/],
+    ['a file count within the limit', stop({ limit: 'files', observed: 60 }), /Budget stop does not match a build stage/],
+    ['a byte count within the limit', stop({ limit: 'bytes', observed: 1_000_000 }), /Budget stop does not match a build stage/],
+  ];
+  for (const conclusion of ['success', 'failure']) {
+    for (const [name, report, rejection] of cases) {
+      const label = `${name}, ${conclusion} run`;
+      const { platform, controller } = await buildCoding();
+      const first = platform.stored!.state.job!.id;
+      platform.finish(report, conclusion);
+      await controller.tick(123);
+      const state = platform.stored!.state;
+      // A failed run has no accepted result to name, so it takes the failure rule of any failed run.
+      assert.match(state.error!, conclusion === 'success' ? rejection : /^Worker failure: .* The code stage is incomplete/, label);
+      // The ordinary rules count one failure and retry the task with a new job.
+      assert.deepEqual([state.phase, state.failures, state.job?.stage, state.job?.id !== first, platform.changed], ['coding', 1, 'code', true, 0], label);
+      assert.equal(state.tasks.some(task => task.completed), false, label);
+    }
+  }
+  // A stage that cannot change files has no budget to breach, and a stop inside it is not a stop.
+  const { platform, controller } = await approvedBuild();
+  platform.finish(stop(over));
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Budget stop does not match a build stage/);
+  assert.deepEqual([platform.stored!.state.phase, platform.stored!.state.failures], ['decomposing', 1]);
+  // Delivery and spec-change results never carry a build budget.
+  const delivery = (await planned()).platform;
+  const deliveryController = new Controller(delivery, policy);
+  delivery.reply('/sdlc approve v1');
+  await deliveryController.tick(123);
+  delivery.finish({ tasks: [{ id: 'first', title: 'First task', description: 'Independent', acceptance: ['Works'], dependsOn: [] }] });
+  await deliveryController.tick(123);
+  assert.equal(delivery.stored!.state.job!.stage, 'code');
+  delivery.finish(stop({ limit: 'files', observed: 99 }));
+  await deliveryController.tick(123);
+  assert.match(delivery.stored!.state.error!, /Worker output rejected: Budget stop does not match a build stage/);
+  assert.deepEqual([delivery.stored!.state.phase, delivery.stored!.state.failures, delivery.changed], ['coding', 1, 0]);
 });
 
 test('the build budgets leave a delivery under the same policy on its own limits', async () => {

@@ -683,6 +683,42 @@ test('an exhausted task budget is a budget error, and an empty task list is not'
   validateTasks(tasks, 2);
 });
 
+test('a build gives each retired requirement a removal task of retired requirements only and groups every other requirement freely', () => {
+  const state = approvedState();
+  const build = registerFrozenBuild(state);
+  const live = ['REQ-012-001', 'REQ-012-003'];
+  const retired = ['REQ-012-002', 'REQ-012-004'];
+  const scope = (modified: string[], removed: string[]) => {
+    build.scope = { added: [], modified, retired: removed, rework: [] };
+    state.plan!.policy!.requirements = [...modified, ...removed].map(id => ({ id, hash: digest(id) }));
+  };
+  const cover = (...groups: string[][]) => validateRequirementCoverage(groups.map((requirementIds, index) => ({
+    id: `task-${index}`, title: `Task ${index}`, description: 'Work', acceptance: ['Works'], dependsOn: [], completed: false, requirementIds,
+  })), state);
+  const joined = (ids: string) => new RegExp(`removal task that names retired requirements only: ${ids}$`);
+
+  scope(live, retired);
+  // Several live requirements share a task, and so do several retired ones. A removal task may stand alone as well.
+  cover(live, retired);
+  cover(['REQ-012-001'], ['REQ-012-003'], ['REQ-012-002'], ['REQ-012-004']);
+  cover(live, ['REQ-012-002'], ['REQ-012-004']);
+  // A live requirement in a task of a retired one leaves the removal unassigned, even when the identifiers are exact.
+  assert.throws(() => cover(['REQ-012-001', 'REQ-012-002'], ['REQ-012-003', 'REQ-012-004']), joined('REQ-012-002, REQ-012-004'));
+  assert.throws(() => cover([...live, 'REQ-012-002'], ['REQ-012-004']), joined('REQ-012-002'));
+  assert.throws(() => cover(['REQ-012-001', 'REQ-012-002'], ['REQ-012-002'], ['REQ-012-003', 'REQ-012-004']), joined('REQ-012-002, REQ-012-004'));
+  // The exact coverage of the approved identifiers is still checked first.
+  assert.throws(() => cover(live), /cover the approved requirement identifiers exactly/);
+  assert.throws(() => cover([...live, 'REQ-012-002']), /cover the approved requirement identifiers exactly/);
+
+  // Without a retired requirement the grouping stays free, and so it does for a lifecycle that is not a build.
+  scope(live, []);
+  cover(live);
+  cover(['REQ-012-001'], ['REQ-012-003']);
+  scope(live, retired);
+  state.kind = undefined;
+  cover([...live, ...retired]);
+});
+
 test('coding cannot start without approval or in the wrong phase', () => {
   const state = approvedState();
   assert.throws(() => startJob(state, 'code', at), /phase/);
