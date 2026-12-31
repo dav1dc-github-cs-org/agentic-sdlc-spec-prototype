@@ -177,6 +177,7 @@ function fixture(options: Fixture = {}) {
       if (path === `/repos/${repository}/git/trees/source`) return { tree: blobs, truncated: false };
       if (path === `/repos/${repository}/actions/workflows/sdlc-intake.yml/runs`) {
         const runs = options.runs?.[target.id] ?? [];
+        if (_query.get('event') === 'issue_comment') return { total_count: 0, workflow_runs: [] };
         return runs instanceof Response ? runs : { total_count: runs.length, workflow_runs: runs };
       }
       if (path === `/repos/${repository}/contents/${intakeWorkflow}`) {

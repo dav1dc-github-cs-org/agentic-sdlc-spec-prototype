@@ -2,7 +2,8 @@ name: SDLC Intake Receipt
 
 # Registered target repositories call this workflow at the commit pinned in .github/sdlc/targets.json.
 # It holds no token permissions and no secrets. It records an allowlisted snapshot of the caller's
-# labeled-issue event as an artifact; the controller authenticates the run before trusting the snapshot.
+# issue event as an artifact; the controller authenticates the run and reads live comment text itself.
+# sdlc-intake-comment-receipt: v2
 on:
   workflow_call: {}
 
@@ -15,17 +16,26 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Snapshot the labeled issue event
+      - name: Snapshot the intake event
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           mkdir -p "$RUNNER_TEMP/sdlc-intake"
-          jq -c '{
+          body_hash=""
+          if [[ "$EVENT_NAME" == issue_comment ]]; then
+            body_hash=$(jq -erj '.comment.body | strings' "$GITHUB_EVENT_PATH" | sha256sum | cut -d ' ' -f 1)
+          fi
+          jq -c --arg event "$EVENT_NAME" --arg bodyHash "$body_hash" '{
             schemaVersion: 1,
             action: .action,
-            label: (.label.name // ""),
             repository: { id: .repository.id, fullName: .repository.full_name },
             issue: { number: .issue.number, title: .issue.title, body: (.issue.body // ""), author: .issue.user.login },
             sender: { login: .sender.login, type: .sender.type }
-          }' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/sdlc-intake/receipt.json"
+          } + if $event == "issue_comment" then {
+            schemaVersion: 2, kind: "comment",
+            comment: { id: .comment.id, author: .comment.user.login, createdAt: .comment.created_at, bodyHash: $bodyHash }
+          } else { label: (.label.name // "") } end' "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/sdlc-intake/receipt.json"
       - name: Publish the receipt for the controller
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:

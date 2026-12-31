@@ -369,13 +369,38 @@ test('setup renames a label whose case differs because receipts compare it exact
 });
 
 test('setup moves the receipt pin in the registry and the caller together', { skip }, () => {
-  const result = run(setupScript, ['--target', target, '--receipt-ref', 'default'], ready(), registry(entry({
+  const registered = registry(entry({
     enabled: true, intake: { workflow: '.github/workflows/sdlc-intake.yml', receiptRef: older },
-  })));
+  }));
+  const blocked = run(setupScript, ['--target', target, '--receipt-ref', 'default', '--apply'], ready(), registered);
+  assert.equal(blocked.status, 1);
+  assert.match(blocked.stdout + blocked.stderr, /--confirm-drained/);
+  assert.deepEqual(blocked.writes, []);
+  assert.equal(blocked.after, blocked.before);
+  const result = run(setupScript, ['--target', target, '--receipt-ref', 'default', '--confirm-drained', '--apply'], ready(), registered);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, new RegExp(`\\[plan\\].*Move the receipt pin of ${target} from ${older} to ${head}`));
   assert.match(result.stdout, /intake from ctl-org\/app stops while their pins differ/);
   assert.match(result.stdout, /\[ok\].*matches the template pinned/);
+});
+
+test('a v2 pin proposes the exact comment caller and verifies both rollout versions', { skip }, () => {
+  const table = ready();
+  table[`GET repos/${control}/contents/.github/workflows/sdlc-intake-receipt.yml?ref=${head}`] =
+    content(readFileSync('.github/workflows/sdlc-intake-receipt.yml', 'utf8'));
+  const args = ['--target', target];
+  const verify = run(verifyScript, args, table, registry(entry()));
+  assert.equal(verify.status, 0, verify.stdout + verify.stderr);
+  assert.match(verify.stdout, /two-label caller; upgrade available/);
+  const setup = run(setupScript, [...args, '--apply'], table, registry(entry()));
+  assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+  const rendered = renderIntakeWorkflow(template, control, head, label, undefined, true);
+  const file = setup.writes.find(call => call.path === callerPath);
+  assert.equal(Buffer.from(String(file?.body?.content), 'base64').toString('utf8'), rendered);
+  table[`GET ${callerPath}?ref=main`] = content(rendered);
+  const upgraded = run(verifyScript, args, table, registry(entry()));
+  assert.equal(upgraded.status, 0, upgraded.stdout + upgraded.stderr);
+  assert.doesNotMatch(upgraded.stdout, /upgrade available/);
 });
 
 test('setup refuses a registry entry whose repository was renamed or recreated', { skip }, () => {

@@ -406,12 +406,11 @@ require `/sdlc address rN` on the target's parent issue, not the PR.
 
 ## Upgrading the Intake Caller
 
-The current caller sends receipts for `agentic-SDLC` and the configured
-build label (default `agentic-SDLC-build`). `/sdlc build [name]` is available
-only in the spec-enabled control repository. It does not start a build in a
-registered target; targets need authenticated comment receipts first. An exact single-label caller
-still works for the original label. Both scripts report **upgrade available**.
-To add the second label filter without changing the receipt pin:
+The single-label caller still works for the original intake label. The
+two-label caller also supports the configured build label (default
+`agentic-SDLC-build`). Both old callers and old pins show **upgrade available**.
+Setup selects the caller for the receipt version at the selected pin. To
+upgrade a single-label caller without changing the pin:
 
 ```sh
 scripts/sdlc-target-setup.sh --target octo-org/app
@@ -422,25 +421,45 @@ Review the dry run before you use `--apply`. Merge the caller PR unchanged.
 Then run `scripts/sdlc-target-verify.sh --target octo-org/app`.
 For an opted-in target in spec mode, setup also manages the build label.
 Verification checks its exact spelling after the caller upgrade.
-The caller alone does not enable builds. The control policy needs `spec`,
+
+A version 2 pin and its matching caller also accept `/sdlc build [name]`
+in a new comment on an open issue with no lifecycle. No label is necessary.
+The controller reads the comment again and rejects a missing, edited, or
+unauthorized command without a reply. The control policy still needs `spec`,
 and the target entry needs `spec: true`. The [build freeze](spec-driven.md#build)
-checks both the control and target constitutions before it starts a job.
-The receipt workflow and its pin do not need to change.
+checks both constitutions before it starts a job. The pilot can keep the label route.
+
+The comment-enabled caller starts a skipped workflow run for each unrelated
+new issue or pull request comment. Its filter avoids running a receipt job
+for those comments, but skipped runs still count in the Actions run listing.
+On a busy target, consider this run volume before you upgrade.
 
 ## Upgrading the Receipt Pin
 
-Move the pin after the receipt workflow changes here, or to adopt a newer
-reviewed revision:
+Select a reviewed commit on the control default branch that contains the
+receipt version you want. To enable comment receipts, select a version 2
+pin. Review each target's registry change separately.
+
+For an enabled target, drain the old receipts before you move the pin. Pause
+new intake requests but keep the old caller, pin, and controller scans active.
+Check the target run list and controller intake outcomes. Wait until each
+old receipt has a final outcome or is more than 24 hours old. Do not disable
+the target to drain it: that stops its scans.
 
 ```sh
-scripts/sdlc-target-setup.sh --target octo-org/app --receipt-ref default --apply
+scripts/sdlc-target-setup.sh --target octo-org/app --receipt-ref <reviewed-sha> --apply --confirm-drained
 ```
 
-This opens a new caller pull request in the target and moves the pin in your
-registry file. Merge the two close together: while the caller and the registry
-disagree, receipts fail authentication and labels applied in that window are
-rejected. Reapply the label to any such issue afterwards. Run the verify script
-once both have merged.
+The flag records your confirmation for this command; it does not check the
+remote run history. The script proposes a caller pull request and changes
+the pin in your local registry file. Merge the caller and the reviewed registry
+change close together. Receipts fail authentication while the pins differ.
+Run verify, then resume intake. For a missed request, reapply the label or
+post the build command in a new comment.
+
+To roll back to label-only intake, drain again and restore the old caller and
+its pin. Keep the current controller: an older controller does not read the
+new comment cursor field.
 
 ## Disabling and Removing a Target
 

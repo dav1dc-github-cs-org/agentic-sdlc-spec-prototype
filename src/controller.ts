@@ -142,7 +142,7 @@ export class Controller {
     let record = await this.platform.load(number);
     let issue: Issue | undefined;
     if (buildComment) {
-      if (this.platform.target || buildComment.issueNumber !== number ||
+      if (buildComment.issueNumber !== number ||
           !record && (!this.specMode || !buildComment.open)) return;
       const { actor, commentId, commentBody, createdAt, command } = buildComment;
       const live = (await this.platform.comments(number)).find(comment => comment.id === commentId);
@@ -155,6 +155,7 @@ export class Controller {
           if (!issue.open) return;
         }
         if (command.kind === 'invalid' || record) {
+          if (this.platform.target) return;
           const reason = command.kind === 'invalid' ?
             `${command.reason} Edited comments are not read, so post the corrected command in a new comment.` :
             commandRefusal(record!.state, 'build', 'maintainer', this.policy);
@@ -167,7 +168,7 @@ export class Controller {
         }
         const baseline = await this.platform.baseline();
         const state = createLifecycle(number, actor, this.requestText(buildComment.title, buildComment.body),
-          baseline.sha, baseline.branch, controlRevision(baseline), undefined,
+          baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target,
           { requestedBy: actor, grants: [], ...(command.name ? { name: command.name } : {}) });
         state.intake = 'comment';
         state.processedEvents.push(key);
