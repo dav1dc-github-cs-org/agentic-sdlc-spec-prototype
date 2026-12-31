@@ -368,6 +368,15 @@ For the default branch, require pull requests, `CI / Verify`, `CI / CodeQL`, and
 Protect automation and policy changes with code-owner or designated maintainer
 review. Do not permit the controller App to bypass these requirements.
 
+Before you require the [merge queue](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/configuring-pull-request-merges/managing-a-merge-queue),
+merge [CI](../.github/workflows/ci.yml) into `main`, confirm that both checks
+run, and verify that the repository permits squash merges. A maintainer adds
+each reviewed PR to the queue. The `merge_group` event with activity type
+`checks_requested` runs both checks on the proposed merge commit. CodeQL
+reads the validator and policy from `merge_group.base_sha`, not that commit.
+The queue can check five entries in parallel. Each entry must pass both
+checks within 60 minutes. GitHub squash-merges groups of one to five PRs.
+
 ```sh
 gh api -X POST "/repos/$repo/rulesets" --input - <<'JSON'
 {
@@ -387,7 +396,15 @@ gh api -X POST "/repos/$repo/rulesets" --input - <<'JSON'
         "required_review_thread_resolution": false } },
     { "type": "required_status_checks", "parameters": {
         "strict_required_status_checks_policy": true,
-        "required_status_checks": [{ "context": "CI / Verify" }, { "context": "CI / CodeQL" }] } }
+        "required_status_checks": [{ "context": "CI / Verify" }, { "context": "CI / CodeQL" }] } },
+    { "type": "merge_queue", "parameters": {
+        "merge_method": "SQUASH",
+        "grouping_strategy": "ALLGREEN",
+        "max_entries_to_build": 5,
+        "min_entries_to_merge": 1,
+        "max_entries_to_merge": 5,
+        "min_entries_to_merge_wait_minutes": 0,
+        "check_response_timeout_minutes": 60 } }
   ]
 }
 JSON
@@ -413,7 +430,9 @@ confirm GitHub resolves it:
 `gh api "/repos/$repo/codeowners/errors"` reports unknown owners and owners
 without write access, and an unresolvable owner silently disables the rule.
 
-In a dedicated pipeline-only sandbox, also require `SDLC / Complete` and select
+Do not require `SDLC / Complete` for the merge queue. The controller reports
+it on the reviewed PR head, not on the merge group commit.
+In a dedicated pipeline-only sandbox without a queue, also require `SDLC / Complete` and select
 the controller App as its expected source after the first pilot check appears.
 This check is deliberately absent on unprocessed commits. Requiring it for all
 PRs also blocks manually authored maintenance PRs; handle those through an
