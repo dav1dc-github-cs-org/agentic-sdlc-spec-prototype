@@ -12,7 +12,7 @@ import { describeCapabilities } from '../src/changes.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '../src/recovery.ts';
 import { readSpecFiles } from '../src/spec-io.ts';
-import { requirementHash } from '../src/spec.ts';
+import { requirementHash, specHash } from '../src/spec.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
 import { registerFrozenBuild } from './fixtures/build.ts';
 
@@ -134,6 +134,12 @@ test('the spec check lists its failed rules for the checks workflow and leaves n
   const valid = check(failure);
   assert.equal(valid.status, 0, valid.stderr);
   assert.equal(readdirSync(root).includes('spec-failure.json'), false);
+  const hash = specHash({ '012': JSON.parse(readFileSync(join(root, 'specs/012-read-note/requirements.json'), 'utf8')) });
+  const candidate = (expected: string) => spawnSync(process.execPath, ['src/worker.ts', 'spec-check', '--source', root],
+    { encoding: 'utf8', env: { ...process.env, SDLC_SPEC_HASH: expected } });
+  assert.equal(candidate(hash).status, 0);
+  const mismatch = candidate(digest('different snapshot'));
+  assert.deepEqual([mismatch.status, mismatch.stderr], [1, 'candidate-hash specs/:1\n']);
   // An unreadable input is listed too; the check result decides that it says nothing about the checked branch.
   assert.equal(check(failure, '--level', 'typo').status, 1);
   assert.deepEqual(JSON.parse(readFileSync(failure, 'utf8')), [{ rule: 'arguments', path: 'specs/', line: 1 }]);
@@ -363,6 +369,14 @@ globalThis.fetch = async (input, init) => {
     assert.deepEqual(specContext.requirementBlocks,
       [{ feature: '123', id: 'REQ-123-001', op: 'add',
         block: '#### REQ-123-001\n\nSee REQ-123-001.\n\n- Given a note, When I open it, Then I see it\n\n' }]);
+    writer.job = undefined;
+    writer.phase = 'scanning';
+    writer.spec.specHash = digest('spec candidate');
+    const specGate = startJob(writer, 'scan', job.createdAt);
+    const specScan = execute('spec-scan', writer, { SDLC_JOB: specGate.id, SDLC_STAGE: 'scan', SDLC_KIND: 'spec_change' });
+    assert.equal(specScan.result.status, 0, specScan.result.stderr);
+    assert.equal(readFileSync(specScan.output, 'utf8'), `base_sha=${sourceSha}\nscan_sha=${sourceSha}\nmeasure_baseline=false\n` +
+      `kind=spec_change\nscanners=["secrets"]\ncodeql=false\nvalidation=spec-check\nbaseline_preflight=false\nspec_hash=${specGate.specHash}\n`);
     const plain = execute('plain-kind', state, { SDLC_KIND: 'delivery' });
     assert.equal(plain.result.status, 0, plain.result.stderr);
     assert.match(readFileSync(plain.output, 'utf8'), /validation=tests\nbaseline_preflight=false\n$/);
@@ -508,6 +522,17 @@ test('collect entry point derives authority and changes from registered state', 
     execFileSync(process.execPath, [script, 'collect'], { cwd: directory, env: { ...process.env, GITHUB_WORKSPACE: directory } });
     assert.deepEqual(JSON.parse(readFileSync(join(output, 'result.json'), 'utf8')), {
       ...triage, jobId: job.id, inputSha: sha, findingsHash: job.findingsHash, changes: [],
+    });
+    state.kind = 'spec_change';
+    job.purpose = undefined;
+    job.specHash = digest('registered snapshot');
+    writeFileSync(join(directory, '.sdlc-context.json'), JSON.stringify({ state, policy }));
+    const analyze = { outcome: 'changes_requested', summary: 'Clarify the design',
+      findings: [{ path: 'specs/012-read-note/plan.md', line: 5, requirementIds: [], target: 'plan', text: 'Missing design.' }] };
+    writeFileSync(join(output, 'report.json'), JSON.stringify(analyze));
+    execFileSync(process.execPath, [script, 'collect'], { cwd: directory, env: { ...process.env, GITHUB_WORKSPACE: directory } });
+    assert.deepEqual(JSON.parse(readFileSync(join(output, 'result.json'), 'utf8')), {
+      ...analyze, jobId: job.id, inputSha: sha, kind: state.kind, specHash: job.specHash, changes: [],
     });
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
@@ -672,11 +697,14 @@ test('check results use the verified kind, not the dispatch kind or the last sca
   };
   try {
     for (const target of ['', '42']) {
-      const prepare = { ...ok, outputs: { kind: 'spec_change' } };
+      const prepare = { ...ok, outputs: { kind: 'spec_change', spec_hash: digest('snapshot') } };
       const inputs = { prepare, ...(target ? { source: ok } : {}) };
       const report = execute('spec_change', 'scan', { ...inputs, security: ok }, target);
       assert.equal(report.outcome, 'pass');
       assert.equal(report.kind, 'spec_change');
+      assert.equal(report.specHash, digest('snapshot'));
+      assert.throws(() => execute('spec_change', 'scan', { prepare: { ...ok, outputs: { kind: 'spec_change' } }, security: ok }, target),
+        /Missing registered spec candidate hash/);
       assert.equal(execute('spec_change', 'scan', { ...inputs, security: { result: 'skipped' } }, target).outcome, 'changes_requested');
       assert.equal(execute('spec_change', 'validate', inputs, target).outcome, 'changes_requested');
       assert.equal(execute('spec_change', 'validate', { ...inputs, tests: ok }, target).summary, 'Spec check passed.');
@@ -812,7 +840,8 @@ test('a failed baseline spec check names its rules and paths only from a validat
       const { baseline = 'true', kind = 'spec_change', tests = 'failure' } = options;
       execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
         ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: 'validate', SDLC_KIND: kind,
-        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success', outputs: { kind, baseline_preflight: baseline } },
+        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success', outputs: { kind, baseline_preflight: baseline,
+          spec_hash: baseline === 'false' ? digest('candidate') : undefined } },
           tests: { result: tests } }),
         SDLC_SPEC_FAILURE: artifact, GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '1',
       } });
@@ -866,7 +895,14 @@ test('a failed baseline spec check names its rules and paths only from a validat
     rmSync(artifact);
     generic(execute());
     writeFileSync(artifact, valid);
-    generic(execute({ baseline: 'false' }));
+    const rejected = execute({ baseline: 'false' });
+    assert.equal(rejected.blocker.category, 'spec_defect');
+    assert.equal(rejected.specHash, digest('candidate'));
+    assert.match(rejected.summary, /^The candidate spec check failed: missing-constitution/);
+    writeFileSync(artifact, JSON.stringify([{ rule: 'clarification', path: 'specs/012-read-note/plan.md', line: 12 }]));
+    const repair = execute({ baseline: 'false' });
+    assert.equal(repair.blocker.category, 'candidate_defect');
+    assert.equal(repair.blocker.diagnostics[0].message, 'clarification specs/012-read-note/plan.md:12');
     generic(execute({ kind: 'delivery' }));
     assert.equal(execute({ tests: 'success' }).outcome, 'pass');
   } finally { rmSync(directory, { recursive: true, force: true }); }

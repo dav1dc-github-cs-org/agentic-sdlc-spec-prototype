@@ -60,7 +60,7 @@ flowchart TD
     subgraph ArchExecution["Separate hosted worker jobs"]
       ArchBudget["Validate and snapshot repository AI credit limit"]
         ArchAgent["Fresh Copilot role worker in sdlc-agent"]
-        ArchChecks["Scanner, sandboxed test, and integration jobs without App credentials"]
+        ArchChecks["Scanner, spec check, sandboxed test and integration jobs without App credentials"]
         ArchInference["Copilot inference service"]
         ArchContext["Repository and allowlisted documentation"]
     end
@@ -560,7 +560,7 @@ from lifecycle state, not from the report. The worker lists `writablePaths`,
 `.sdlc-context.json`. The controller checks proposals again, including drafts,
 feedback fixes, dependency files and integration resolutions.
 
-For `spec_change`, the research and code roles use the trusted Spec Kit
+For `spec_change`, the research, code and read-only analyze roles use the trusted Spec Kit
 references in `control/.specify/` and read the source inventory in `sourceSpec`.
 The writer inserts `requirementBlocks` without editing them. The controller
 checks the resulting `spec.md` and `plan.md` for each approved feature at
@@ -572,7 +572,9 @@ changes. Both sets of bytes count toward the commit budget and replay checks.
 The GitHub adapter compares the complete spec change source trees at
 `baseSha` and `headSha` before it dispatches a candidate `scan`, `validate` or
 `review` job and again before PR publication. The comparison checks both sides
-of each change, including deletions and mode changes. A baseline preflight
+of each change, including deletions and mode changes. It repeats the approved
+delta and exact block checks, verifies each generated record byte for byte,
+and computes the snapshot hash over all feature records. A baseline preflight
 checks the default branch and has no candidate, so the adapter skips the
 comparison for it. The reduced gates require only approved feature
 artifacts and permitted controller records in the diff. The separate
@@ -603,9 +605,12 @@ sequenceDiagram
     HwControl->>HwState: Settle attributed usage once or retain until the fixed deadline
     Note over HwControl,HwState: Accounting never reads or accepts old worker results
     end
-  HwControl->>HwState: Persist job, source, workflow, plan and execution hashes and any build spec SHA and hash
+  HwControl->>HwState: Persist job, source, workflow, plan and execution hashes and any spec candidate or build snapshot binding
   HwState-->>HwControl: Updated state-file version
   HwControl->>HwState: Persist dispatch timestamp
+    opt Spec change candidate gate
+    HwControl->>HwBranch: Verify complete diff, approved delta, generated records and registered snapshot hash
+    end
   HwControl->>HwActions: workflow_dispatch on trusted default branch
     opt Agent workflow
     HwActions->>HwActions: Validate and snapshot SDLC_AIC_CREDIT_LIMIT after activation
@@ -685,7 +690,10 @@ sequenceDiagram
     HwControl->>HwControl: For builds, compare the current default branch with the frozen inputs
     HwControl->>HwArtifacts: Download exactly one eligible result artifact
     HwArtifacts-->>HwControl: Untrusted result JSON
-    HwControl->>HwControl: Check schema, current job, kind, required job conclusions, plan, source, policy, and any feedback binding
+    HwControl->>HwControl: Check schema, current job, kind, required job conclusions, plan, source, snapshot hash, policy and any feedback binding
+        opt Spec change analyze findings
+        HwControl->>HwControl: Reject edits and classify findings by reviewed line and approved IDs
+        end
         alt Exact unused decision option is authorized by the current approved plan
         HwControl->>HwState: Persist rationale and evidence with registered job and plan identity
         HwControl->>HwState: Clear old gate evidence and resume the same stage
@@ -718,6 +726,8 @@ sequenceDiagram
             end
         HwControl->>HwState: Annotate usage with accepted outcome and resulting commit
         HwControl->>HwState: Record stage result and next phase, retaining unresolved costs
+        else Spec change analyze findings
+        HwControl->>HwState: Block for revision on bound text, otherwise request bounded prose or plan repair
         else Structured non-passing result
         HwControl->>HwState: Validate blocker authority and record bounded recovery
         else Rejected PR feedback result
@@ -809,8 +819,8 @@ flowchart TD
         GateSecrets["Checksum-pinned Gitleaks with trusted config"]
     end
     GateMeasure["Optional job: measure probed baseline coverage for agents in the test sandbox"]
-    GateSpec["Spec change: run the deterministic spec check on the bound snapshot and, in a baseline preflight, list each failed rule and path in a bounded artifact"]
-    subgraph GateTests["validate stage: one required test job"]
+    GateSpec["Spec change: check the baseline or verify the candidate snapshot and registered hash. Report bounded rule, path and line diagnostics"]
+    subgraph GateTests["Delivery and build validation: required test job"]
         GateInstall["Install dependencies with scripts disabled"]
         GateHints["Compare coverage-ignore hints with baseline and record file digests before any code runs"]
         GateProbe["Before each suite, probe the test sandbox: unprivileged user, read-only checkout, hidden control files, no network"]
@@ -822,7 +832,7 @@ flowchart TD
     GateResult["Separate result job checks required job conclusions"]
     GateIntegration["This repository: read exact three-way trees and approved conflict resolutions"]
     GatePass["Return pass report"]
-    GateFail["Return structured blocker with failed jobs and CodeQL, security, or test diagnostics"]
+    GateFail["Return structured blocker with failed jobs and CodeQL, security, spec or test diagnostics"]
     GateController["Controller authenticates result and chooses next phase"]
 
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
@@ -839,7 +849,7 @@ flowchart TD
     GateAudit -->|"Conclusion and any advisory diagnostics"| GateResult
     GateStage -->|"Delivery or build baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
-    GateStage -->|"delivery validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
+    GateStage -->|"Delivery or build validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
     GateStage -->|"Spec change validate, including its baseline preflight"| GateSpec
     GateSpec -->|"Conclusion and any failed rules"| GateResult
     GateHints -->|"Failure with each new or moved hidden line"| GateResult
@@ -990,17 +1000,18 @@ output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
 each suite's `lcov.info` and `tests.tap` reports and the collected raw coverage
 data.
 
-The spec check of a baseline preflight reports a failure in the same way, but
-from a bounded file. The `spec` step of the `tests` job writes up to 20 failed
+The baseline and candidate spec checks report failures from a bounded file.
+The `spec` step of the `tests` job writes up to 20 failed
 rules, paths, and lines to `SDLC_SPEC_FAILURE`, and the workflow uploads that
-file as `sdlc-spec-failure`. Only a baseline preflight uploads it. The result
-job reads it only when `prepare` marked the run as a baseline preflight and the
-`tests` job failed. It rebuilds the blocker from validated fields and takes no
+file as `sdlc-spec-failure`. The result job reads it only for a failed spec
+validator with no other required job failure. It rebuilds the blocker from validated fields and takes no
 other text from the file: a rule name, a safe path, and a line. It drops the
 rules that describe the check's own input, such as an unreadable base commit,
-and it rejects a file of more than 16,000 characters. The result is a
-repository-wide `spec_baseline_defect` with one `policy` diagnostic for each
-failure and a summary that names the first five. A missing or invalid file
+and it rejects a file of more than 16,000 characters. Only a registered
+baseline preflight can report `spec_baseline_defect`. Candidate failures
+on spec or plan documents report `candidate_defect`; other candidate rule
+failures report `spec_defect`. The result includes one `policy` diagnostic
+per failure and a summary that names the first five. A missing or invalid file
 keeps the generic failed-check blocker. The recovery comment shows the summary,
 so the rule and the path stay visible.
 
@@ -1272,6 +1283,8 @@ flowchart TD
     RecoveryActive -->|"Invalid feedback result"| RecoveryInvalidate
     RecoveryActive -->|"Invalid spec proposal, first correction within budget"| RecoveryRetry
     RecoveryActive -->|"Spec proposal correction failed or out of attempts"| RecoveryBlocked
+    RecoveryActive -->|"Analyze: only prose or plan findings, within budget"| RecoveryCode
+    RecoveryActive -->|"Analyze: bound text or exhausted repair budget. Spec gate: invalid cumulative diff"| RecoveryBlocked
     RecoveryActive -->|"Other invalid result or failed worker without usable draft"| RecoveryFailure
     RecoveryActive -->|"Bound valid incomplete checkpoint"| RecoveryContinue
     RecoveryActive -->|"Cost receipt rejected or retrieval deadline exceeded"| RecoveryFailure
@@ -1599,7 +1612,7 @@ flowchart LR
 | [Intake](../src/intake.ts) | Domain | Rules | Map issue labels to a lifecycle kind or a refusal, and decide spec mode from the policy and the repository |
 | [Contracts](../src/contracts.ts) | Validation | Schemas | Parse untrusted data |
 | [Spec](../src/spec.ts) | Validation | Rules | Derive and check requirement hashes, retired IDs, and the build manifest schema |
-| [Spec proposal](../src/spec-proposal.ts) | Domain | Rules | Validate previews, allocate final IDs and compare rendered blocks byte for byte |
+| [Spec proposal](../src/spec-proposal.ts) | Domain | Rules | Validate previews, allocate final IDs, compare exact blocks and classify analyze findings |
 | [Spec input](../src/spec-io.ts) | Execution | Adapter | Read candidate files and local Git records for the worker |
 | [Changes](../src/changes.ts) | Validation | Policy | Restrict paths and sizes |
 | [Recovery](../src/recovery.ts) | Domain | Rules | Bound remedies, proposals, amendments and task steps |
@@ -1808,7 +1821,8 @@ Deploy only after older controller and worker runs are idle, following
 | `plan.specProposal` | Optional requirement text, scenarios, and controller hashes. The plan hash covers this proposal separately from the 16,000-character permission budget. |
 | `plan.changeType`, `plan.fix` | Type and any fix details that the human confirms with the plan hash |
 | `approval.specBinding` | Spec change kind, source commit, plan hash, features, type, fix details and allocation digest. The job execution hash also covers these inputs. |
-| `job.specSha`, `job.specHash`, `evidence[].specHash` | Optional spec snapshot references for a registered job and its evidence |
+| `spec.specHash` | Hash of all candidate feature records. A new spec head invalidates this hash and prior evidence. |
+| `job.specSha`, `job.specHash`, `evidence[].specHash` | Required snapshot references for spec candidate gates and frozen builds. Spec candidate jobs use the current head as `specSha`. |
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind the execution breakdown and optional split step; during feedback also bind the round, original head, finding hash, and verdicts |
 | `job.findingsHash` | Bind the read-only triage result to the exact collected findings |
@@ -1891,8 +1905,10 @@ Before publishing either the original PR or a feedback repair, the controller re
 1. An intact plan whose hash matches the recorded human approval.
 2. Phase `publishing`, no active job, and at least one task.
 3. Every task marked implemented and a head commit different from the baseline.
-4. Accepted `scan`, `security`, `test`, `validate`, `document`, and `review` evidence on the
-   exact candidate head SHA.
+4. Accepted evidence on the exact head for all profile gates. Delivery and
+   build require `scan`, `security`, `test`, `validate`, `document` and `review`.
+   Spec changes require `scan` (secrets only), `validate` (`spec-check`) and
+   `review` (analyze), with the same `specHash` and a fresh candidate check.
 5. No unresolved recovery, amendment, preflight or dependency-only repair.
 6. The working branch still pointing to that reviewed commit.
 7. For feedback, the original open draft PR, a bound triage and repair job,
@@ -2248,6 +2264,9 @@ sequenceDiagram
     TeWorker->>TeArtifacts: Upload the result and evidence
     end
   TeControl->>TeArtifacts: Authenticate the run and check any build freeze before accepting the result
+    opt Spec change publication
+    TeControl->>TeTarget: Recheck the complete candidate and the snapshot hash against the gated head
+    end
   TeControl->>TeTarget: Publish accepted commits, final PR, and check with the per-target token
     opt Authorized target feedback round
     TeControl->>TeTarget: Read the target PR and any selected review threads

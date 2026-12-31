@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { Change, IntegrationResolution, Policy } from './contracts.ts';
 import { digest } from './domain.ts';
 import { hasApprovedPlan, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
-import { isSpecArtifact, specArtifactPatterns, specFeature } from './spec.ts';
+import { isSpecArtifact, specArtifactPatterns, specFeature, specIssue } from './spec.ts';
 
 export function isTestPath(path: string, policy: Policy): boolean {
   return policy.testPaths.some(pattern => posix.matchesGlob(path, pattern));
@@ -207,6 +207,13 @@ export function validateControllerChanges(changes: ProposedChange[], policy: Pol
   validateBatch(changes, permission, policy, kind, context);
 }
 
+export class SpecGateError extends Error {
+  constructor(rule: string, path = 'specs/', line = 1) {
+    const issue = specIssue(rule, path, line);
+    super(`${issue.rule} ${issue.path}:${issue.line}`);
+  }
+}
+
 // Compare both complete trees, not the last report or a capped compare-commits response.
 export function validateSpecCandidate(base: Snapshot, head: Snapshot, policy: Policy, context: ChangeContext): void {
   const changes: ProposedChange[] = [];
@@ -216,7 +223,7 @@ export function validateSpecCandidate(base: Snapshot, head: Snapshot, policy: Po
     if ((!before || before.type === 'tree') && (!after || after.type === 'tree')) continue;
     for (const entry of [before, after]) {
       if (entry && (entry.type !== 'blob' || entry.mode !== '100644' || !entry.sha)) {
-        throw new Error(`Invalid spec file mode or type: ${path}`);
+        throw new SpecGateError('candidate-mode', path);
       }
     }
     changes.push({ path, content: after ? '' : null });
@@ -235,6 +242,7 @@ function validateSpecWrite({ path, mode, content }: ProposedChange, permission: 
   if ((permission === 'records' || permission === 'candidate') && derived && content !== null &&
       (context.issueNumber && path === `specs/changes/issue-${context.issueNumber}.md` ||
        approved && /^specs\/[^/]+\/requirements\.json$/.test(path))) return;
+  if (permission === 'candidate') throw new SpecGateError('candidate-diff', path);
   throw new Error(`Not an approved spec change: ${path}`);
 }
 
@@ -242,6 +250,7 @@ function validateBatch(changes: ProposedChange[], permission: Permission, policy
   kind: LifecycleKind, context: ChangeContext): void {
   if (permission !== 'candidate' && changes.length > policy.maxFiles) throw new Error('Changed-file budget exceeded');
   if (kind !== 'delivery' && !policy.spec && (changes.length || permission === 'candidate')) {
+    if (permission === 'candidate') throw new SpecGateError('candidate-diff');
     throw new Error('Spec policy is required for spec and build changes');
   }
   const seen = new Set<string>();
@@ -249,22 +258,26 @@ function validateBatch(changes: ProposedChange[], permission: Permission, policy
   let bytes = 0;
   for (const change of changes) {
     const path = change.path;
-    if (!isSafePath(path)) throw new Error(`Unsafe file path: ${path}`);
+    const reject = (message: string) => {
+      if (permission === 'candidate') throw new SpecGateError('candidate-diff', path);
+      throw new Error(message);
+    };
+    if (!isSafePath(path)) reject(`Unsafe file path: ${path}`);
     const normalized = path.toLowerCase();
-    if (seen.has(normalized)) throw new Error('Duplicate or case-colliding file paths');
-    if (prefixes.has(normalized)) throw new Error('Conflicting file and directory changes');
+    if (seen.has(normalized)) reject('Duplicate or case-colliding file paths');
+    if (prefixes.has(normalized)) reject('Conflicting file and directory changes');
     const segments = path.split('/');
     for (let depth = 1; depth <= segments.length; depth += 1) {
       const prefix = segments.slice(0, depth).join('/');
       const folded = prefix.toLowerCase();
-      if (seen.has(folded)) throw new Error('Conflicting file and directory changes');
+      if (seen.has(folded)) reject('Conflicting file and directory changes');
       const previous = prefixes.get(folded);
-      if (previous && previous !== prefix) throw new Error('Case-colliding directory paths');
+      if (previous && previous !== prefix) reject('Case-colliding directory paths');
       prefixes.set(folded, prefix);
     }
     seen.add(normalized);
-    if (permission !== 'manifest' && isProtectedPath(path, policy)) throw new Error(`Protected file: ${path}`);
-    if (isImmutableTest(path, policy, kind, context)) throw new Error('Existing baseline tests are immutable');
+    if (permission !== 'manifest' && isProtectedPath(path, policy)) reject(`Protected file: ${path}`);
+    if (isImmutableTest(path, policy, kind, context)) reject('Existing baseline tests are immutable');
     if (permission === 'tests' && !isTestPath(path, policy)) throw new Error('Testing agent may only change tests');
     if (permission === 'docs' && !isDocsPath(path, policy)) {
       throw new Error('Documentation agent may only change documentation');

@@ -1194,7 +1194,7 @@ Drain older runs before you deploy the controller, workers, and workflows
 together. Older strict readers cannot read the optional version-2 fields
 `kind`, `intake`, `spec`, `build`, `locks` (including temporary `locks.retained`),
 `publishIntent`, `plan.specProposal`, `plan.changeType`, `plan.fix`,
-`spec.proposalRepair`, `approval.specBinding`, `plan.buildHash`, `plan.policy.mutableTests`,
+`spec.proposalRepair`, `spec.specHash`, `approval.specBinding`, `plan.buildHash`, `plan.policy.mutableTests`,
 `job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
 these records during rollback. Version 1 cannot contain these fields.
 An omitted `kind` means delivery. An omitted `intake` means label intake.
@@ -1526,6 +1526,14 @@ the approved blocks, including the final blank line. A retry can correct
 the prose or restore the exact approved bytes. Use `/sdlc revise <feedback>`
 to change requirement text, scenarios or the fix classification. A repair
 to `plan.md` alone still requires the entire approved delta.
+
+Expect a secret scan, `spec-check`, then a read-only analyze review. Check
+that each evidence entry has the current `headSha` as `sha` and the current
+`spec.specHash` as `specHash`. A missing or skipped job cannot pass.
+If the status names a `bound_text` finding or an approved requirement, use
+`/sdlc revise <feedback>`. A retry cannot authorize a text change. For prose
+or plan findings, the writer can make a repair within `maxRepairs`. The
+controller repeats all three gates after the repair.
 
 For delivery, only an approved plan with no pending amendment, a current
 trusted head and no ready work qualifies for an automatic amendment.
@@ -1943,6 +1951,16 @@ every gate runs again.
   the generic failed-check blocker.
 7. Repair the code or add tests. Do not lower thresholds, change the coverage
   policy, add coverage-ignore hints, or remove existing tests.
+
+### Blocked Spec Candidate
+
+For a **candidate** failure, read the rule, path and line in the
+`sdlc-spec-failure` artifact. A failure in `spec.md` or `plan.md` can
+request a bounded repair. A failure in a derived record requires revision.
+If the controller rejects the complete diff before dispatch or publication,
+the status gives the rule and location instead. For example,
+`candidate-mode specs/012-read-note/spec.md:1` identifies a disallowed
+file mode. Do not repair the default branch for a candidate failure.
 
 ### Blocked Spec Baseline
 

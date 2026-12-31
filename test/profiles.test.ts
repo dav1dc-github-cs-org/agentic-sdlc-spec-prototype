@@ -67,6 +67,7 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
     assert.deepEqual(profile.synthesized, synthesized);
     const state = createLifecycle(123, 'writer', 'Request', 'a'.repeat(40));
     if (kind !== 'delivery') state.kind = kind;
+    if (kind === 'spec_change') state.spec = { changeType: 'feature', features: ['012'], allocation: {}, specHash: digest('spec') };
     state.plan = makePlan('Approved plan', 0);
     if (kind === 'build') registerFrozenBuild(state);
     state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1, authorized: true,
@@ -80,10 +81,19 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
       assert.throws(() => assertPublishable(state), new RegExp(`Missing current ${gate}`));
       const id = state.evidence.length + 1;
       state.evidence.push({ kind: state.kind, stage: gate, jobId: `123-${id}`, runId: id, sha: state.headSha, summary: 'Passed',
-        ...(kind === 'build' ? { specHash: digest('spec') } : {}) });
+        ...(kind !== 'delivery' ? { specHash: digest('spec') } : {}) });
       assert.equal(afterGate(profile, gate, false, false), nextPublicationPhase(state));
     }
     assert.doesNotThrow(() => assertPublishable(state));
+    if (kind === 'spec_change') {
+      for (const specHash of [undefined, digest('old')]) {
+        state.evidence[1]!.specHash = specHash;
+        assert.throws(() => assertPublishable(state), /Missing current validate/);
+      }
+      state.evidence[1]!.specHash = state.spec!.specHash;
+      state.evidence[2]!.sha = state.baseSha;
+      assert.throws(() => assertPublishable(state), /Missing current review/);
+    }
     state.evidence[0]!.kind = kind === 'spec_change' ? 'build' : 'spec_change';
     assert.throws(() => assertPublishable(state), /Missing current scan/);
     for (const stage of [...profile.skipped, ...profile.synthesized]) {

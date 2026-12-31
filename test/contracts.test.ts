@@ -174,7 +174,8 @@ test('worker proposals cannot supply hashes, and report extensions require the r
   }
   for (const [kind, stage, fields] of [
     ['spec_change', 'research', research],
-    ['spec_change', 'review', { findings: [{ requirementIds: ['REQ-012-001'], target: 'bound_text', text: 'Ambiguous' }] }],
+    ['spec_change', 'review', { kind: 'spec_change', outcome: 'changes_requested', findings: [
+      { path: 'specs/012-notes/spec.md', line: 12, requirementIds: ['REQ-012-001'], target: 'bound_text', text: 'Ambiguous' }] }],
     ['build', 'review', { trace: { 'REQ-012-001': { code: ['a.ts'], tests: ['a.test.ts'] } }, convergence: 'converged' }],
     ['build', 'review', { convergence: [{ id: 'REQ-012-001', gap: 'Missing test' }] }],
   ] as const) {

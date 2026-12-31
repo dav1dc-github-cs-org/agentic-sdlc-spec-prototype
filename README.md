@@ -198,6 +198,11 @@ After approval, the controller creates one `update-specs` task. It does not
 call a decomposition agent or create sub-issues. The writer supplies prose
 and `plan.md`. The controller checks every requirement block and the complete
 delta before it commits the changes with the derived `requirements.json` files.
+The candidate must pass a secret scan, the deterministic `spec-check`, and
+an independent read-only review, in that order. All three results must match
+the same commit and `specHash`. A prose or plan repair repeats all three
+checks. A finding on approved text stops the lifecycle. Use
+`/sdlc revise <feedback>` to request a new plan and approval.
 
 | Command | Who | Effect |
 | --- | --- | --- |

@@ -8,7 +8,8 @@ import { GitHub, decodeCostArchive, decodeReportArchive, neutralizeClosingKeywor
 import { Controller, RetryablePlatformError } from '../src/controller.ts';
 import { phaseSchema, policySchema, type Policy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
-import { branchFor, createLifecycle, recordChange, startJob, type Lifecycle } from '../src/lifecycle.ts';
+import { branchFor, createLifecycle, recordChange, specBinding, startJob, type Lifecycle } from '../src/lifecycle.ts';
+import { deriveRequirements, parseSpec, requirementBlocks, requirementsSchema, specHash } from '../src/spec.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { reconcileLocks, releaseLock, withFeatureLocks } from '../src/locks.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
@@ -764,25 +765,28 @@ test('only positive check jobs for the registered kind can authenticate a pass l
   for (const target of [undefined, { id: 42, repository: 'octo/app' }]) {
     for (const [kind, stage, checks] of [
       [undefined, 'scan', ['codeql', 'audit', 'secrets']], ['spec_change', 'scan', ['secrets']],
-      ['spec_change', 'validate', ['spec-check']], ['build', 'validate', ['tests', 'traceability']],
+      ['spec_change', 'validate', ['spec-check']], ['spec_change', 'review', ['agent']],
+      ['build', 'validate', ['tests', 'traceability']],
     ] as const) {
       const state = kind === 'spec_change' ? publishableSpec() : publishable();
       state.kind = kind;
       state.target = target;
-      state.phase = stage === 'scan' ? 'scanning' : 'validating';
+      state.phase = stage === 'scan' ? 'scanning' : stage === 'review' ? 'reviewing' : 'validating';
       state.evidence = [];
       if (kind === 'build') registerFrozenBuild(state);
       const job = startJob(state, stage, '2026-09-08T12:00:00Z');
-      const names = ['SDLC Check Result', 'prepare', ...target ? ['source / source'] : [], ...checks];
+      const names = [...stage === 'review' ? [] : ['SDLC Check Result', 'prepare'], ...target ? ['source / source'] : [], ...checks];
       let jobs = names.map(name => ({ name, conclusion: 'success' }));
-      const report = { jobId: job.id, inputSha: job.inputSha, kind: kind ?? 'delivery', outcome: 'pass', summary: 'Done' };
+      const report = { jobId: job.id, inputSha: job.inputSha, kind: kind ?? 'delivery', outcome: 'pass', summary: 'Done',
+        specHash: kind === 'spec_change' ? job.specHash : undefined };
+      const snapshots = gateTrees();
       const control = api((_method, path, body) => {
         if (path === '/repos/owner/repo') return { default_branch: 'main' };
         if (path.endsWith('/git/ref/heads/main')) return { object: { sha: job.controlSha } };
         const source = `/repos/${target?.repository ?? 'owner/repo'}/git`;
         if (path.startsWith(`${source}/commits/`)) return { tree: { sha: path.endsWith(baseSha) ? baseSha : newSha } };
-        if (path.startsWith(`${source}/trees/`)) return { truncated: false, tree: path.endsWith(baseSha) ? [] :
-          [{ path: 'specs/012-notes/spec.md', type: 'blob', mode: '100644', sha: newSha }] };
+        if (path.startsWith(`${source}/trees/`) || path.startsWith(`${source}/blobs/`)) return snapshots.read(path);
+        if (stage === 'review' && path.endsWith('/sdlc-agent.lock.yml/dispatches')) return new Response(null, { status: 204 });
         if (path.endsWith('/sdlc-checks.yml/dispatches')) {
           assert.equal((body.inputs as Record<string, string>).kind, kind ?? 'delivery');
           return new Response(null, { status: 204 });
@@ -798,7 +802,7 @@ test('only positive check jobs for the registered kind can authenticate a pass l
       const github = new GitHub('owner/repo', enabled, 'sdlc[bot]', control, 'auto', target && { ...target, api: control });
       await github.dispatch(job, state);
       assert.equal((await github.report(run, job, state.kind)).outcome, 'pass');
-      for (const name of names.slice(1)) {
+      for (const name of names.filter(name => name !== 'SDLC Check Result')) {
         const complete = jobs;
         jobs = jobs.filter(item => item.name !== name);
         await assert.rejects(github.report(run, job, state.kind), /Missing successful/);
@@ -1701,17 +1705,47 @@ test('only the exact configured build manifest is exempt from trusted .sdlc move
   }
 });
 
+const specPath = 'specs/012-read-note/spec.md';
+const note = (name: string) => readFileSync(`test/fixtures/spec/012-read-note/${name}`, 'utf8');
+const candidateSpec = note('spec.md').replace('saved note.', 'saved note and title.');
+const previous = requirementsSchema.parse(JSON.parse(note('requirements.json')));
+const untouched = requirementsSchema.parse(JSON.parse(note('requirements.json').replaceAll('REQ-012-', 'REQ-013-')));
+const records = deriveRequirements(new Map([[specPath, candidateSpec], ['specs/012-read-note/plan.md', note('plan.md')]]),
+  { '012': previous });
+
+function gateTrees() {
+  const blobs = new Map<string, Buffer>();
+  function file(path: string, content: string) {
+    const bytes = Buffer.from(content);
+    const sha = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    blobs.set(sha, bytes);
+    return { path, sha, size: bytes.length, mode: '100644', type: 'blob' };
+  }
+  const shared = [file('specs/012-read-note/plan.md', note('plan.md')),
+    ...['requirements.json', 'spec.md', 'plan.md'].map(name =>
+      file(`specs/013-read-note/${name}`, note(name).replaceAll('REQ-012-', 'REQ-013-')))];
+  const base = [file(specPath, note('spec.md')), file('specs/012-read-note/requirements.json', note('requirements.json')), ...shared];
+  const head = [file(specPath, candidateSpec), file('specs/012-read-note/requirements.json',
+    JSON.stringify(records['012'], null, 2) + '\n'), ...shared];
+  return { head, file, read(path: string) {
+    if (path.includes('/trees/')) return { truncated: false, tree: path.endsWith(baseSha) ? base : head };
+    const sha = path.split('/').at(-1)!;
+    return { content: blobs.get(sha)!.toString('base64'), sha, encoding: 'base64' };
+  } };
+}
+
 function publishableSpec() {
   const state = publishable();
   state.kind = 'spec_change';
-  state.spec = { changeType: 'feature', features: ['012', '013'], allocation: {} };
-  state.plan = makePlan('Approved spec', 0, undefined, [{ feature: '012', op: 'modify', id: 'REQ-012-001',
-    text: 'Read a note', scenarios: [{ given: 'a note', when: 'opened', then: 'show the note' }],
-    baseHash: digest('original'), contentHash: digest('changed') }]);
+  state.spec = { changeType: 'feature', features: ['012'], allocation: {}, specHash: specHash({ ...records, '013': untouched }) };
+  const { id, text, scenarios, contentHash } = parseSpec(candidateSpec).requirements[0]!;
+  state.plan = makePlan('Approved spec', 0, undefined, [{ feature: '012', op: 'modify', id, text, scenarios,
+    baseHash: previous.active[id]!, contentHash }], state.spec);
   state.approval!.planHash = state.plan.hash;
+  state.approval!.specBinding = specBinding(state);
   state.branch = branchFor(state.kind, 123, 1);
   state.evidence = (['scan', 'validate', 'review'] as const).map(stage =>
-    ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha }));
+    ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha, specHash: state.spec!.specHash }));
   return state;
 }
 
@@ -1719,32 +1753,50 @@ test('spec gate dispatch and publication reject a cumulative change outside the 
   const state = publishableSpec();
   const enabled = policySchema.parse({ ...policy, spec: {} });
   let dispatches = 0;
-  let extra = true;
+  const snapshots = gateTrees();
+  snapshots.head.push(snapshots.file('apps/earlier.js', 'earlier'));
   const github = new GitHub('owner/repo', enabled, 'sdlc[bot]', api((method, path) => {
     if (path.includes('/git/ref/')) return { object: { sha: newSha } };
     if (path.includes('/git/commits/')) return { tree: { sha: path.endsWith(baseSha) ? baseSha : newSha } };
-    if (path.includes('/git/trees/')) return { truncated: false, tree: path.endsWith(baseSha) ? [] :
-      ['specs/012-notes/spec.md', ...(extra ? ['apps/earlier.js'] : [])].map(path => ({ path, type: 'blob', mode: '100644', sha: newSha })) };
+    if (path.includes('/git/trees/') || path.includes('/git/blobs/')) return snapshots.read(path);
     if (method === 'POST' && path.endsWith('/dispatches')) {
       dispatches++;
       return {};
     }
     throw new Error(`Unexpected request: ${method} ${path}`);
   }));
-  const job = { ...active().job, inputSha: newSha, stage: 'scan' as const };
+  const job = { ...active().job, inputSha: newSha, stage: 'scan' as const, specHash: state.spec!.specHash };
   for (const stage of ['scan', 'validate', 'review'] as const) {
-    await assert.rejects(github.dispatch({ ...job, stage }, state), /earlier\.js/);
+    await assert.rejects(github.dispatch({ ...job, stage }, state), /candidate-diff apps\/earlier\.js:1/);
   }
   assert.equal(dispatches, 0);
-  extra = false;
+  snapshots.head.pop();
+  assert.equal(await github.specCandidate(state), state.spec!.specHash);
   await github.dispatch(job, state);
   assert.equal(dispatches, 1);
   const stale = structuredClone(state);
   stale.plan!.specProposal![0]!.text = 'Not approved';
-  await assert.rejects(github.dispatch(job, stale), /approved spec change/);
+  await assert.rejects(github.dispatch(job, stale), /candidate-diff/);
   assert.equal(dispatches, 1);
-  extra = true;
+  snapshots.head.push(snapshots.file('apps/earlier.js', 'earlier'));
   await assert.rejects(github.publish(state), /earlier\.js/);
+  snapshots.head.pop();
+  const original = snapshots.head[0]!;
+  const derived = snapshots.head[1]!;
+  snapshots.head[1] = snapshots.file(derived.path, JSON.stringify(records['012']));
+  await assert.rejects(github.publish(state), /candidate-derived specs\/012-read-note\/requirements.json:1/);
+  snapshots.head[1] = derived;
+  snapshots.head[0] = { ...original, mode: '100755' };
+  await assert.rejects(github.dispatch(job, state), /candidate-mode specs\/012-read-note\/spec.md:1/);
+  const block = requirementBlocks(candidateSpec).get('REQ-012-001')!;
+  for (const body of [candidateSpec.replace('saved note and title.', 'saved  note and title.'),
+    candidateSpec.replace(block, block + block.replace('001', '003'))]) {
+    snapshots.head[0] = snapshots.file(specPath, body);
+    await assert.rejects(github.publish(state), /candidate-plan specs\/:1/);
+  }
+  snapshots.head[0] = original;
+  await assert.rejects(github.dispatch({ ...job, specHash: digest('old') }, state), /candidate-hash/);
+  assert.equal(dispatches, 1);
 });
 
 test('a spec baseline preflight dispatches the spec check without reading a candidate tree', async () => {

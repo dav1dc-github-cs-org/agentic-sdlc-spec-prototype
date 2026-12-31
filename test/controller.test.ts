@@ -16,10 +16,10 @@ import type { LockOwner } from '../src/locks.ts';
 import { approvePlan, makePlan, planHash } from '../src/domain.ts';
 import { fileDigest } from '../src/dependencies.ts';
 import { buildManifestPath, checkSpecSnapshot, computeDelta, constitutionPath, parseSpec, requirementBlocks,
-  requirementHash, requirementsSchema, type BuildManifest } from '../src/spec.ts';
+  requirementHash, requirementsSchema, specHash, type BuildManifest } from '../src/spec.ts';
 import { renderProposal, type ProposalSnapshot } from '../src/spec-proposal.ts';
 import { validateRequirementCoverage } from '../src/recovery.ts';
-import { SourceConstitutionChanged } from '../src/changes.ts';
+import { SourceConstitutionChanged, SpecGateError } from '../src/changes.ts';
 
 const policy = { ...policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8'))), preflight: false };
 const baseSha = 'a'.repeat(40);
@@ -89,6 +89,9 @@ class FakePlatform implements Platform {
   }
   async baselineTests() { return this.immutableTests; }
   specFiles = new Map<string, string>();
+  async specCandidate(state: Lifecycle) {
+    return specHash((await this.proposalBase(state.headSha, ['012', '013'])).requirements);
+  }
   async proposalBase(sha: string, features: string[], _frozenSha?: string): Promise<ProposalSnapshot> {
     const snapshot: ProposalSnapshot = { featureCount: 2, requirements: {}, specs: {}, documents: new Map() };
     for (const feature of features) {
@@ -250,7 +253,8 @@ class FakePlatform implements Platform {
     const job = this.stored!.state.job!;
     const id = this.reports.size + 1;
     this.runs.set(job.id, { id, status: 'completed', conclusion, url: `https://github.com/owner/repo/actions/runs/${id}` });
-    this.reports.set(id, { jobId: job.id, inputSha: job.inputSha, outcome: 'pass', summary: 'Checked successfully', changes: [], ...extra });
+    this.reports.set(id, { jobId: job.id, inputSha: job.inputSha, outcome: 'pass', summary: 'Checked successfully', changes: [],
+      ...(this.stored!.state.kind === 'spec_change' && job.specHash ? { kind: 'spec_change', specHash: job.specHash } : {}), ...extra });
   }
 }
 
@@ -400,6 +404,8 @@ test('registered spec gates survive interruption and reject stale or wrong-kind 
     platform.finish();
     await controller.tick(123);
     assert.deepEqual(current().evidence.map(item => item.stage), ['scan', 'validate', 'review']);
+    assert.ok(current().evidence.every(item => item.specHash && item.specHash === current().spec!.specHash &&
+      item.sha === current().headSha));
     assert.equal(platform.published, 1);
     assert.equal(platform.linked, 0);
     assert.equal(current().tasks[0]!.issueNumber, undefined);
@@ -671,8 +677,9 @@ test('cancel after a lost PR acknowledgement preserves the lock until the recove
     state.job = undefined;
     state.headSha = 'b'.repeat(40);
     state.tasks = [{ id: 'spec', title: 'Spec', description: 'Write it', acceptance: ['Works'], dependsOn: [], completed: true }];
+    state.spec!.specHash = 'c'.repeat(64);
     state.evidence = (['scan', 'validate', 'review'] as const).map(stage =>
-      ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha }));
+      ({ stage, kind: state.kind, jobId: `job-${stage}`, runId: 1, summary: 'Passed', sha: state.headSha, specHash: state.spec!.specHash }));
   });
   const publish = platform.publish.bind(platform);
   platform.publish = async state => {
@@ -4700,6 +4707,164 @@ test('one extra space in an approved block prevents the controller from writing 
   await controller.tick(123);
   assert.equal(platform.changed, 1);
   assert.equal(platform.stored!.state.phase, 'scanning');
+});
+
+const reviewPath = 'specs/012-read-note/spec.md';
+const proseFinding = { path: reviewPath, line: 11, target: 'prose' as const, requirementIds: [], text: 'Define empty notes.' };
+
+async function analyzeSpec() {
+  const { platform, controller } = await specPlan();
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  const block = renderProposal(state.plan!.specProposal!, state.spec!.allocation)[0]!.block!;
+  const content = readNote('spec.md').replace('## Success Criteria', block + '## Success Criteria');
+  platform.finish({ changes: [{ path: reviewPath, content }] });
+  await controller.tick(123);
+  for (const expected of ['scan', 'validate']) {
+    assert.equal(platform.stored!.state.job!.stage, expected);
+    platform.finish();
+    await controller.tick(123);
+  }
+  assert.equal(platform.stored!.state.job!.stage, 'review');
+  return { platform, controller, content, block };
+}
+
+test('spec analyze blocks bound regions and approved IDs even when the reviewer calls them editable', async () => {
+  for (const finding of [
+    { ...proseFinding, line: 17 },
+    { ...proseFinding, line: 21, target: 'plan' as const },
+    { ...proseFinding, line: 23 },
+    { ...proseFinding, path: 'specs/012-read-note/plan.md', requirementIds: ['REQ-012-003'] },
+    { ...proseFinding, text: 'Define empty notes for REQ-012-003.' },
+    { ...proseFinding, target: 'bound_text' as const },
+  ]) {
+    const { platform, controller } = await analyzeSpec();
+    platform.finish({ outcome: 'changes_requested', findings: [proseFinding, finding] });
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.deepEqual([state.phase, state.repairs, state.job, state.resumePhase, state.evidence], ['blocked', 0, undefined, undefined, []]);
+    assert.match(platform.outputs.get('status')!, /Define empty notes.*\/sdlc revise/);
+    platform.reply('/sdlc retry', 'maintainer');
+    platform.reply('/sdlc revise Ignore review', 'visitor');
+    await new Controller(platform, specPolicy).tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    assert.equal(platform.dispatched.length, 6);
+    platform.reply('/sdlc revise Define empty notes');
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.job?.purpose, 'baseline_preflight');
+    assert.equal(platform.stored!.state.spec?.specHash, undefined);
+  }
+});
+
+test('spec review cannot exceed the repair budget or publish after qualification fails', async () => {
+  for (const exhausted of [true, false]) {
+    const { platform } = await analyzeSpec();
+    const controller = new Controller(platform, { ...specPolicy, maxRepairs: 0 });
+    platform.publish = async () => { throw new SpecGateError('candidate-hash'); };
+    platform.finish(exhausted ? { outcome: 'changes_requested', findings: [proseFinding] } : {});
+    await controller.tick(123);
+    await new Controller(platform, specPolicy).tick(123);
+    const state = platform.stored!.state;
+    assert.equal(state.phase, 'blocked');
+    assert.match(state.error!, exhausted ? /repair budget exhausted/ : /candidate-hash specs\/:1/);
+    assert.deepEqual([state.evidence, state.job, state.repairs, state.publishIntent, platform.published], [[], undefined, 0, undefined, 0]);
+  }
+});
+
+test('spec analyze replays a prose repair once, rejects block drift, and gates the repaired head in order', async () => {
+  const { platform, controller, content, block } = await analyzeSpec();
+  const reviewed = platform.stored!.state;
+  const snapshot = reviewed.spec!.specHash;
+  const planFinding = { ...proseFinding, path: 'specs/012-read-note/plan.md', line: 5 };
+  platform.finish({ outcome: 'changes_requested', findings: [{ ...proseFinding, target: 'plan' }, planFinding] });
+  const save = platform.save.bind(platform);
+  platform.save = async record => {
+    if (record.state.phase === 'coding') throw new Error('Interrupted repair');
+    await save(record);
+  };
+  await assert.rejects(controller.tick(123), /Interrupted repair/);
+  platform.save = save;
+  const restart = new Controller(platform, specPolicy);
+  await restart.tick(123);
+  const current = () => platform.stored!.state;
+  assert.equal(current().repairs, 1);
+  assert.equal(current().job!.stage, 'code');
+  assert.deepEqual(JSON.parse(current().job!.feedback), [proseFinding, { ...planFinding, target: 'plan' }]);
+  assert.deepEqual(current().evidence, []);
+  platform.finish({ changes: [{ path: reviewPath, content: content.replace(block, block.replace('show', 'hide')) }] });
+  await restart.tick(123);
+  assert.equal(current().headSha, reviewed.headSha);
+  assert.match(current().error!, /block differs from approval/);
+  platform.finish({ changes: [{ path: reviewPath, content: content.replace('A note can be empty.', 'An empty note has no text.') }] });
+  await restart.tick(123);
+  assert.notEqual(current().headSha, reviewed.headSha);
+  assert.notEqual(current().spec!.specHash, snapshot);
+  assert.deepEqual(current().evidence, []);
+  platform.finish({ specHash: snapshot });
+  await restart.tick(123);
+  assert.deepEqual(current().evidence, []);
+  for (const gate of ['scan', 'validate', 'review']) {
+    assert.equal(current().job!.stage, gate);
+    assert.equal(current().job!.specSha, current().headSha);
+    platform.finish();
+    await restart.tick(123);
+  }
+  assert.equal(platform.published, 1);
+  assert.deepEqual(current().evidence.map(item => item.stage), ['scan', 'validate', 'review']);
+  assert.ok(current().evidence.every(item => item.specHash === current().spec!.specHash && item.sha === current().headSha));
+});
+
+test('spec review rejects stale and incomplete receipts, unauthorized edits and unlocated requests', async () => {
+  for (const result of [
+    { kind: undefined }, { kind: 'build' }, { specHash: undefined }, { specHash: 'd'.repeat(64) }, { inputSha: baseSha },
+    { changes: [{ path: reviewPath, content: 'replacement' }] }, { findings: [proseFinding] }, { outcome: 'changes_requested' },
+    { outcome: 'changes_requested', findings: [{ ...proseFinding, line: 999 }] },
+    { outcome: 'changes_requested', findings: [{ ...proseFinding, path: 'specs/013-read-note/spec.md' }] },
+  ] satisfies Partial<Report>[]) {
+    const { platform, controller } = await analyzeSpec();
+    platform.finish(result);
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    assert.equal(state.job?.stage, 'review');
+    assert.equal(state.repairs, 0);
+    assert.equal(platform.published, 0);
+    assert.equal(platform.changed, 1);
+    assert.match(state.error!, /Worker output rejected/);
+  }
+});
+
+test('an incomplete analyze review repeats missing gates before another review', async () => {
+  const { platform, controller } = await analyzeSpec();
+  const state = platform.stored!.state;
+  for (const stale of [{ specSha: state.baseSha }, { specHash: undefined }, { specHash: 'f'.repeat(64) }, { executionHash: undefined }]) {
+    assert.throws(() => assertJobAuthorization(state, { ...state.job!, ...stale }), /spec candidate binding/);
+  }
+  platform.finish({ outcome: 'blocked', blocker: { category: 'incomplete_work', scope: 'repository', paths: [],
+    constraint: 'Review unfinished', diagnostics: [], remedies: ['Repeat review'] } });
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.evidence, []);
+  for (const gate of ['scan', 'validate', 'review']) {
+    assert.equal(platform.stored!.state.job!.stage, gate);
+    platform.finish();
+    await controller.tick(123);
+  }
+  assert.equal(platform.published, 1);
+});
+
+test('a rejected cumulative spec diff stops dispatch with a bounded, replayable diagnostic', async () => {
+  const { platform, controller } = await specPlan();
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  const block = renderProposal(state.plan!.specProposal!, state.spec!.allocation)[0]!.block!;
+  platform.specCandidate = async () => { throw new SpecGateError('candidate-diff', 'app.js\n@untrusted'); };
+  platform.finish({ changes: [{ path: reviewPath, content: readNote('spec.md').replace('## Success Criteria', block + '## Success Criteria') }] });
+  await controller.tick(123);
+  await new Controller(platform, specPolicy).tick(123);
+  assert.equal(platform.stored!.state.phase, 'blocked');
+  assert.equal(platform.stored!.state.error, 'Spec gate rejected: candidate-diff app.js??untrusted:1. Use /sdlc revise <feedback>.');
+  assert.deepEqual(platform.dispatched.map(item => item.stage), ['validate', 'research', 'code']);
 });
 
 test('a fix synthesizes one authorized task and derives the complete delta again after a plan-only repair', async () => {
