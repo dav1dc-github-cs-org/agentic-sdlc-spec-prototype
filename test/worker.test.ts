@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
@@ -205,7 +205,7 @@ globalThis.fetch = async (input, init) => {
   try {
     const valid = execute('valid', state);
     assert.equal(valid.result.status, 0, valid.result.stderr);
-    const capabilities = describeCapabilities('code', policy, ['test/existing.test.ts']);
+    const capabilities = describeCapabilities('code', policy, 'delivery', { baselineTests: ['test/existing.test.ts'] });
     assert.deepEqual(JSON.parse(readFileSync(join(valid.workspace, '.sdlc-context.json'), 'utf8')),
       { state, policy, capabilities, decisions });
     assert.equal(readFileSync(valid.output, 'utf8'), `base_sha=${state.baseSha}\nscan_sha=${state.headSha}\nmeasure_baseline=false\n`);
@@ -399,6 +399,41 @@ test('collect entry point derives authority and changes from registered state', 
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+test('worker check and collection apply registered spec features and reject executable artifacts', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-kind-'));
+  try {
+    const source = join(directory, 'source');
+    const path = 'specs/012-notes/spec.md';
+    mkdirSync(join(source, 'specs/012-notes'), { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+    git('init', '--quiet');
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+      'commit', '--quiet', '--allow-empty', '-m', 'fixture');
+    const sha = git('rev-parse', 'HEAD');
+    const enabled = policySchema.parse({ ...policy, spec: {} });
+    const context = { features: ['012'] };
+    writeFileSync(join(source, path), 'text');
+    assert.deepEqual(collectChanges(source, sha, 'code', enabled, 'spec_change', context), [{ path, content: 'text' }]);
+    assert.throws(() => collectChanges(source, sha, 'code', enabled, 'build', context), /Build cannot/);
+    chmodSync(join(source, path), 0o755);
+    assert.throws(() => collectChanges(source, sha, 'code', enabled, 'spec_change', context), /mode/);
+    const plan = makePlan('Approved spec', 0, undefined, [{ feature: '012', op: 'modify', id: 'REQ-012-001',
+      text: 'Read a note', scenarios: [{ given: 'a note', when: 'opened', then: 'show the note' }],
+      baseHash: digest('original'), contentHash: digest('changed') }]);
+    for (const [kind, file, allowed] of [['spec_change', path, true], ['spec_change', 'specs/013-notes/spec.md', false],
+      ['build', path, false], ['build', 'apps/service.js', true]] as const) {
+      const state = { kind, spec: { features: ['012', '013'] }, job: { stage: 'code' }, plan, approval: { planHash: plan.hash } };
+      writeFileSync(join(directory, '.sdlc-context.json'), JSON.stringify({ state, policy: enabled,
+        capabilities: describeCapabilities('code', enabled, kind, context) }));
+      const result = spawnSync(process.execPath, [resolve('src/worker.ts'), 'check', file], {
+        cwd: directory, env: { GITHUB_WORKSPACE: directory }, encoding: 'utf8',
+      });
+      assert.equal(result.status, allowed ? 0 : 1, result.stderr);
+      assert.equal(JSON.parse(result.stdout).allowed, allowed);
+    }
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test('collector includes edits, additions, and deletions without following symlinks', () => {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-collector-'));
   try {
@@ -415,14 +450,14 @@ test('collector includes edits, additions, and deletions without following symli
     writeFileSync(join(directory, 'existing.txt'), 'after');
     writeFileSync(join(directory, 'added.txt'), 'added');
     rmSync(join(directory, 'removed.txt'));
-    assert.deepEqual(collectChanges(directory, sha, 'code', policy), [
+    assert.deepEqual(collectChanges(directory, sha, 'code', policy, 'delivery', {}), [
       { path: 'added.txt', content: 'added' }, { path: 'existing.txt', content: 'after' },
       { path: 'removed.txt', content: null },
     ]);
-    assert.throws(() => collectChanges(directory, sha, 'code', { ...policy, maxChangeBytes: 1 }),
+    assert.throws(() => collectChanges(directory, sha, 'code', { ...policy, maxChangeBytes: 1 }, 'delivery', {}),
       /regular text files/);
     symlinkSync('/etc/hosts', join(directory, 'linked.txt'));
-    assert.throws(() => collectChanges(directory, sha, 'code', policy), /regular text files/);
+    assert.throws(() => collectChanges(directory, sha, 'code', policy, 'delivery', {}), /regular text files/);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

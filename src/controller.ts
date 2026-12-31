@@ -1,6 +1,6 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
 import { assertReportFor, reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Recovery, type Report } from './contracts.ts';
-import { validateChanges } from './changes.ts';
+import { changeAuthority, validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackRefusal, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
   validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
@@ -691,7 +691,8 @@ export class Controller {
       report = reportSchema.parse(await this.platform.report(run, job));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
       assertReportFor(state.kind, job.stage, report, this.policy.spec);
-      validateChanges(report.changes, job.stage, this.policy);
+      if (state.kind === 'build' && report.changes.length) baselineTests = await this.platform.baselineTests(state);
+      validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state, baselineTests));
       if (report.advisories && (job.stage !== 'scan' || report.outcome !== 'pass')) {
         throw new Error('Only a passing scan can report CodeQL advisories');
       }
@@ -715,7 +716,7 @@ export class Controller {
         validateRequirementCoverage(tasks, state);
       }
       if (report.planPolicy && job.stage !== 'research') throw new Error('Only research may propose plan permissions');
-      validatePlanPolicy(report.planPolicy, this.policy);
+      validatePlanPolicy(report.planPolicy, this.policy, ...changeAuthority(state));
       if (report.planPolicy?.integrationResolutions?.length && job.purpose !== 'amendment') {
         throw new Error('Conflict resolutions require an amendment proposal');
       }
@@ -729,7 +730,7 @@ export class Controller {
       if (job.stage === 'research' && report.outcome === 'pass') makePlan(report.plan ?? '',
         job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
       if (report.blocker) {
-        baselineTests = await this.platform.baselineTests(state);
+        baselineTests ??= await this.platform.baselineTests(state);
         routeRecovery(structuredClone(state), job, report, this.policy, baselineTests, this.clock().toISOString());
       }
     } catch (error) {
@@ -988,7 +989,7 @@ export class Controller {
         const report = reportSchema.parse(await this.platform.report(run, job));
         assertCurrentResult(state, report.jobId, report.inputSha, run.id);
         assertReportFor(state.kind, job.stage, report, this.policy.spec);
-        validateChanges(report.changes, job.stage, this.policy);
+        validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state));
         checkpoint = `\n\nLast Security checkpoint/result (untrusted diagnostic only, not accepted evidence):\n\n${report.summary.slice(0, 6000)}`;
       } catch {
         checkpoint = '\n\nNo valid current-job Security checkpoint was available. Review completeness is unknown.';
@@ -1018,7 +1019,7 @@ export class Controller {
       assertCurrentResult(record.state, report.jobId, report.inputSha, run.id);
       assertReportFor(record.state.kind, job.stage, report, this.policy.spec);
       baseline = await this.platform.baselineTests(record.state);
-      validateChanges(report.changes, job.stage, this.policy, baseline);
+      validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(record.state, baseline));
       validateDependencyChanges(record.state, job, report.changes);
       report.split = undefined;
       routeRecovery(structuredClone(record.state), job, report, this.policy, baseline, this.clock().toISOString());

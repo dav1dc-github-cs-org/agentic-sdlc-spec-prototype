@@ -9,7 +9,7 @@ The scope is one control repository, Node.js/TypeScript, and sequential coding
 tasks. The control repository can also serve registered target repositories: it
 authenticates their intake receipts, runs workers against their source, and
 publishes their PRs (see [Cross-Repository Intake](#cross-repository-intake)).
-The diagrams describe implementation behavior, not proof of a successful
+The diagrams show delivery under the committed policy. They do not prove a successful
 live deployment. See [operations.md](operations.md) for activation, credentials,
 branch protection, and the first live pilot.
 
@@ -497,6 +497,22 @@ issue for new scope.
 Both agent and deterministic workers use the same durable job protocol. A
 completion event is only a reconciliation hint, not sufficient proof that the
 result belongs to the lifecycle.
+
+The registered kind and stage select the [write permissions](spec-driven.md#path-matrix).
+An absent kind means delivery, even if the policy now enables specs.
+`changeAuthority` takes the feature numbers and baseline test permissions
+from lifecycle state, not from the report. The worker lists `writablePaths`,
+`specPaths`, `derivedPaths`, `mutableBaselineTests` and `immutableTests` in
+`.sdlc-context.json`. The controller checks proposals again, including drafts,
+feedback fixes, dependency files and integration resolutions.
+
+For `spec_change`, the GitHub adapter compares the complete source trees at
+`baseSha` and `headSha` before dispatch of `scan`, `validate` or `review` and
+again before PR publication. It checks both sides of each change, including
+deletions and mode changes. The reduced gates require only approved feature
+artifacts and permitted controller records in the diff. The separate
+`validateControllerChanges` entry point does not give agents write access
+to these records or the build manifest.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -1601,14 +1617,21 @@ before PR publication. During feedback, it stops without changing the published 
 Anything the comparison cannot judge cleanly, such as a revert, a force push, or
 a diff at the API's file cap, is treated as a protected-path change.
 
-Intake-only control files are the exception: the target registry
+Intake-only control files are one exception: the target registry
 (`.github/sdlc/targets.json`), the receipt workflow
 (`.github/workflows/sdlc-intake-receipt.yml`), and the caller templates under
 `.github/sdlc/templates/` govern how new requests are received, not how a running
 lifecycle executes. A change limited to them does not stop running lifecycles,
 except that a registry change which alters a foreign target's own ID, repository,
-or enabled flag stops that target's lifecycles. Any other protected path in the
-same comparison still stops them.
+or enabled flag stops that target's lifecycles.
+
+The control repository protects `.specify` by case-insensitive prefix, even
+for hidden files. With spec policy enabled, `specs/` changes and the exact
+`.sdlc/build-manifest.json` entry in `policy.spec.derivedPaths` do not change
+the trusted workflow. All other `.sdlc/` changes still stop active lifecycles.
+Both names of a renamed file count. This exception does not permit agent edits.
+For a registered target, `assertSourceConstitution` compares the target's frozen
+and current base trees separately. A changed constitution requires a new plan.
 
 For a foreign target, `baseSha`, `headSha`, the base branch, and an amendment's
 `targetSha` describe the target repository, while `controlSha` is always a
@@ -1623,8 +1646,9 @@ be replayed into another job or target.
 Trusted-revision detection uses `isProtectedPath`: the protected patterns in
 [policy.json](../.github/sdlc/policy.json) plus the hardcoded automation and
 agent-instruction exclusions in [changes.ts](../src/changes.ts). This is not the
-complete set of agent edit restrictions. Tests present at `baseSha` are separately
-immutable to all feature workers, even when their paths are not protected. A
+complete set of agent edit restrictions. Delivery workers cannot change tests
+present at `baseSha`, even when their paths are not protected. A build can
+exempt only exact baseline test files in `mutableBaselineTests`. A
 default-branch change confined to such a test is not itself protected-path drift;
 adopting its workflow revision does not update `baseSha` or incorporate that edit
 into the feature. A full revision or approved amendment is needed to change the
@@ -2102,7 +2126,7 @@ CI can run controller-published branches with the target's own credentials; see
 File policy is enforced outside the model: only coding, testing, and documentation
 may return feature edits in `report.changes`. Testing is limited to
 `policy.testPaths`; documentation is limited to `policy.docsPaths`. Protected automation paths,
-baseline tests, unsafe paths, case-colliding path segments, symlinks, binary
+immutable baseline tests, unsafe paths, case-colliding path segments, symlinks, binary
 data, oversized changes, and conflicting branch history are rejected. Protected
 paths include every `package.json`, `package-lock.json`, `npm-shrinkwrap.json`,
 and `.npmrc`, because install steps outside the agent sandbox and the test

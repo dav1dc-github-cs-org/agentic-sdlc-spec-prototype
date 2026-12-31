@@ -223,9 +223,13 @@ trusted harness. A secret-scan finding is also a `capability_gap`, unless every
 finding of the scan is only in staged dependency files. No agent receives it as
 a repair.
 
-Workers use the same path checker as publication. Their context names the actual
-immutable baseline tests, and `node control/src/worker.ts check <path>...` checks
-proposed paths. Approved task splitting preserves every original acceptance
+Workers use the same path checker as publication. Run
+`node control/src/worker.ts check <path>...` in the worker workspace to check
+paths for the registered stage and lifecycle kind. The
+[path matrix](docs/spec-driven.md#path-matrix) limits `spec_change` writes to
+approved feature artifacts. A `build` cannot edit specs. Only the controller
+can write derived files for these two kinds. Existing delivery jobs keep their
+delivery permissions. Approved task splitting preserves every original acceptance
 criterion; it cannot add scope or evade total job limits.
 
 Newly declared public npm vendor files are hash-verified and scanned before
@@ -488,11 +492,12 @@ issue when the PR merges.
  coverage counts, so review the tests.
  Agents receive these gate rules, and the baseline percentages when
  a baseline preflight measured them, as context only; `validate` measures again.
-- Existing baseline test files and automation policy are immutable to agents.
+- Delivery agents cannot edit baseline test files or automation policy.
  In this repository, the policy also protects top-level controller source files
  and the [Spec Kit snapshot](.specify/NOTICE.md), including the
  [project constitution](.specify/memory/constitution.md). These are reference
- files. The pipeline does not run the `specify` CLI.
+ files. The case-insensitive `.specify/` restriction includes hidden files.
+ The pipeline does not run the `specify` CLI.
  To adapt the pipeline to an application, review the source/test paths and
  protections in the trusted policy through a human-controlled change.
 - Text changes only, with bounded file count and bytes. No binaries, symlinks,
@@ -500,7 +505,7 @@ issue when the PR merges.
  use deterministic three-way tree integration. Overlapping application changes
  need exact maintainer-approved resolutions; protected paths and baseline tests
  cannot be resolved through that mechanism.
-- Default-branch movement that touches a protected path requires replanning
+- Default-branch movement that touches a trusted path requires replanning
   or a maintainer-approved scoped amendment against the new revision. Movement
  elsewhere is adopted between jobs. Recovery never grants itself new authority.
 - Security scans are full candidate scans. Existing blocking vulnerabilities

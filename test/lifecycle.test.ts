@@ -4,7 +4,7 @@ import test from 'node:test';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { lifecycleSchema, policySchema, type Cost, type PlanPolicy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
-import { beginAmendment, describeAmendment, recordRevision, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask,
+import { beginAmendment, describeAmendment, recordRevision, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask, validateMaintenance,
   validateRequirementCoverage } from '../src/recovery.ts';
 import {
   acceptDelegatedDecision, activeDecisions, assertCurrentResult, assertPublishable, createLifecycle, deferCost, executionHash, forgetCost, formatObservedModels, nextTask, observeCost, recordChange, recordSpend,
@@ -73,15 +73,38 @@ test('feedback binds both the reviewed findings and the accepted fixes to the re
   assert.throws(() => beginFeedback(state, enabled, 2, 'auto', at), /not authorized/);
 });
 
+test('build recovery respects approved whole-file grants and refuses maintenance on reserved paths', () => {
+  const state = approvedState();
+  const path = 'test/existing.test.ts';
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  state.kind = 'build';
+  state.build = { specSha: baseSha, specHash: digest('spec'), constitutionHash: digest('constitution'),
+    manifestHash: null, scope: { added: [], modified: ['REQ-012-001'], retired: [], rework: [] }, requestedBy: 'writer', grants: [path] };
+  const blocker = { category: 'baseline_defect' as const, scope: 'repository' as const, paths: [path],
+    constraint: 'Baseline test', diagnostics: [], remedies: ['Repair'] };
+  assert.equal(resolveBlocker(blocker, enabled, state, [path]).category, 'candidate_defect');
+  const stale = structuredClone(state);
+  stale.approval = undefined;
+  assert.equal(resolveBlocker(blocker, enabled, stale, [path]).category, 'baseline_defect');
+  state.phase = 'coding';
+  const job = startJob(state, 'code', at);
+  const restricted = 'specs/012-notes/spec.md';
+  const recovery = routeRecovery(state, job, { jobId: job.id, inputSha: baseSha, outcome: 'blocked',
+    summary: 'Damaged spec', changes: [], blocker: { ...blocker, paths: [restricted] } }, enabled, [], at);
+  state.maintenanceRecovery = recovery.id;
+  state.job = { ...job, stage: 'maintain' };
+  assert.throws(() => validateMaintenance(state, [{ path: restricted, content: 'replace' }], enabled), /exact diagnosed/);
+});
+
 test('structured recovery verifies baseline ownership and stops identical deterministic repairs', () => {
   const state = approvedState();
   state.phase = 'coding';
   const blocker = { category: 'baseline_defect' as const, scope: 'task' as const, paths: ['test/feature/new.test.ts'],
     constraint: 'Agent incorrectly considers every existing file immutable', diagnostics: [], remedies: ['Repair the assertion'] };
-  assert.equal(resolveBlocker(blocker, policy, ['test/existing.test.ts']).category, 'candidate_defect');
-  assert.equal(resolveBlocker({ ...blocker, paths: ['test/existing.test.ts'] }, policy,
+  assert.equal(resolveBlocker(blocker, policy, state, ['test/existing.test.ts']).category, 'candidate_defect');
+  assert.equal(resolveBlocker({ ...blocker, paths: ['test/existing.test.ts'] }, policy, state,
     ['test/existing.test.ts']).scope, 'repository');
-  assert.equal(resolveBlocker({ ...blocker, paths: ['../escape'] }, policy, []).category, 'unsafe_output');
+  assert.equal(resolveBlocker({ ...blocker, paths: ['../escape'] }, policy, state, []).category, 'unsafe_output');
   const job = startJob(state, 'code', at);
   const report = { jobId: job.id, inputSha: baseSha, outcome: 'blocked' as const, summary: 'Repair needed', changes: [], blocker };
   const recovery = routeRecovery(state, job, report, policy, [], at);
@@ -134,7 +157,7 @@ test('capability gaps remain prerequisite blockers even when they mention immuta
   const job = startJob(state, 'code', at);
   const blocker = { category: 'capability_gap' as const, scope: 'task' as const, paths: ['src/controller.ts'],
     constraint: 'The required tool is unavailable', diagnostics: [], remedies: ['Install the approved tool'] };
-  const resolved = resolveBlocker(blocker, policy, ['test/existing.test.ts']);
+  const resolved = resolveBlocker(blocker, policy, state, ['test/existing.test.ts']);
   assert.equal(resolved.category, 'capability_gap');
   assert.equal(resolved.scope, 'task');
 

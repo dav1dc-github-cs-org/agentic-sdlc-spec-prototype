@@ -382,48 +382,48 @@ test('publisher rejects traversal, protected configuration, and case collisions'
     '.npmrc', 'nested/.npmrc', 'package.json', 'nested/package.json', 'package-lock.json',
     'npm-shrinkwrap.json', 'nested/npm-shrinkwrap.json',
     'AGENTS.md', 'src/AGENTS.md', 'file\\name', 'file\nname']) {
-    assert.throws(() => validateChanges([{ path, content: 'unsafe' }], 'code', policy), Error, path);
+    assert.throws(() => validateChanges([{ path, content: 'unsafe' }], 'code', policy, 'delivery', {}), Error, path);
   }
   assert.throws(() => validateChanges([{ path: 'README.md', content: '' },
-    { path: 'readme.md', content: '' }], 'code', policy), /colliding/);
+    { path: 'readme.md', content: '' }], 'code', policy, 'delivery', {}), /colliding/);
   assert.throws(() => validateChanges([{ path: 'Dir/first.txt', content: '' },
-    { path: 'dir/second.txt', content: '' }], 'code', policy), /colliding/);
+    { path: 'dir/second.txt', content: '' }], 'code', policy, 'delivery', {}), /colliding/);
   for (const changes of [
     [{ path: 'Foo', content: '' }, { path: 'foo/bar.ts', content: '' }],
     [{ path: 'foo/bar.ts', content: '' }, { path: 'Foo', content: '' }],
-  ]) assert.throws(() => validateChanges(changes, 'code', policy), /Conflicting/);
+  ]) assert.throws(() => validateChanges(changes, 'code', policy, 'delivery', {}), /Conflicting/);
 });
 
 test('stage permissions and output budgets are enforced by code', () => {
-  assert.doesNotThrow(() => validateChanges([{ path: 'test/new.test.ts', content: 'test' }], 'test', policy));
-  assert.throws(() => validateChanges([{ path: 'README.md', content: 'text' }], 'test', policy), /only change tests/);
+  assert.doesNotThrow(() => validateChanges([{ path: 'test/new.test.ts', content: 'test' }], 'test', policy, 'delivery', {}));
+  assert.throws(() => validateChanges([{ path: 'README.md', content: 'text' }], 'test', policy, 'delivery', {}), /only change tests/);
   assert.doesNotThrow(() => validateChanges([{ path: 'README.md', content: 'text' },
     { path: 'docs/architecture.md', content: 'text' }, { path: 'docs/adr/0001-choice.md', content: 'text' }],
-    'document', policy));
+    'document', policy, 'delivery', {}));
   for (const path of ['src/feature/clock.ts', 'test/new.test.ts', 'notes.md'])
-    assert.throws(() => validateChanges([{ path, content: 'text' }], 'document', policy), /only change documentation/);
-  assert.throws(() => validateChanges([{ path: 'README.md', content: 'text' }], 'security', policy), /Read-only/);
-  assert.throws(() => validateChanges([{ path: 'README.md', content: '\0' }], 'code', policy), /Binary/);
+    assert.throws(() => validateChanges([{ path, content: 'text' }], 'document', policy, 'delivery', {}), /only change documentation/);
+  assert.throws(() => validateChanges([{ path: 'README.md', content: 'text' }], 'security', policy, 'delivery', {}), /Read-only/);
+  assert.throws(() => validateChanges([{ path: 'README.md', content: '\0' }], 'code', policy, 'delivery', {}), /Binary/);
   assert.throws(() => validateChanges([{ path: 'README.md', content: 'too much' }], 'code',
-    { ...policy, maxChangeBytes: 1 }), /size/);
+    { ...policy, maxChangeBytes: 1 }, 'delivery', {}), /size/);
   assert.throws(() => validateChanges([{ path: 'README.md', content: '' }], 'code',
-    { ...policy, maxFiles: 0 }), /file budget/);
+    { ...policy, maxFiles: 0 }, 'delivery', {}), /file budget/);
 });
 
 test('shared capabilities distinguish baseline tests from editable feature tests', () => {
   const baseline = ['test/existing.test.ts'];
-  const capabilities = describeCapabilities('code', policy, [...baseline, ...baseline]);
+  const capabilities = describeCapabilities('code', policy, 'delivery', { baselineTests: [...baseline, ...baseline] });
   assert.deepEqual(capabilities.immutableTests, baseline);
   assert.equal(capabilities.canProposeChanges, true);
-  assert.equal(describeCapabilities('security', policy, baseline).canProposeChanges, false);
+  assert.equal(describeCapabilities('security', policy, 'delivery', { baselineTests: baseline }).canProposeChanges, false);
   const added = [{ path: 'test/feature/new.test.ts', content: 'new coverage' }];
-  assert.deepEqual(assessChanges(added, 'code', policy, baseline), { allowed: true, reason: 'permitted' });
-  assert.deepEqual(assessChanges([{ path: baseline[0]!, content: 'changed' }], 'code', policy, baseline),
+  assert.deepEqual(assessChanges(added, 'code', policy, 'delivery', { baselineTests: baseline }), { allowed: true, reason: 'permitted' });
+  assert.deepEqual(assessChanges([{ path: baseline[0]!, content: 'changed' }], 'code', policy, 'delivery', { baselineTests: baseline }),
     { allowed: false, reason: 'Existing baseline tests are immutable' });
-  assert.equal(assessChanges([{ path: baseline[0]!, content: 'changed' }], 'test', policy, baseline).allowed, false);
-  assert.equal(assessChanges([{ path: 'src/controller.ts', content: 'changed' }], 'code', policy, baseline).allowed, false);
-  assert.equal(assessChanges([{ path: '../escape', content: 'changed' }], 'code', policy, baseline).allowed, false);
-  assert.equal(assessChanges(added, 'security', policy, baseline).allowed, false);
+  assert.equal(assessChanges([{ path: baseline[0]!, content: 'changed' }], 'test', policy, 'delivery', { baselineTests: baseline }).allowed, false);
+  assert.equal(assessChanges([{ path: 'src/controller.ts', content: 'changed' }], 'code', policy, 'delivery', { baselineTests: baseline }).allowed, false);
+  assert.equal(assessChanges([{ path: '../escape', content: 'changed' }], 'code', policy, 'delivery', { baselineTests: baseline }).allowed, false);
+  assert.equal(assessChanges(added, 'security', policy, 'delivery', { baselineTests: baseline }).allowed, false);
 });
 
 test('integration snapshots preserve disjoint work and refuse overlapping changes', () => {
@@ -453,7 +453,7 @@ test('integration resolutions bind exact conflicting blob identities and cannot 
   assert.throws(() => mergeSnapshots(base, source, target, [resolution, resolution]), /distinct current conflicts/);
   assert.throws(() => mergeSnapshots(base, source, target, [resolution, { ...resolution, path: 'unrelated.ts' }]), /current conflicts/);
   assert.throws(() => validatePlanPolicy({ allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [],
-    integrationResolutions: [{ ...resolution, path: 'src/controller.ts' }] }, policy), /Protected file/);
+    integrationResolutions: [{ ...resolution, path: 'src/controller.ts' }] }, policy, 'delivery', {}), /Protected file/);
 });
 
 test('dependency preflight verifies pinned bytes and limits alternatives and security patch authority', () => {
@@ -473,7 +473,8 @@ test('dependency preflight verifies pinned bytes and limits alternatives and sec
   assert.equal(advanceDependency(state, ['unrelated.ts']), false);
   assert.equal(advanceDependency(state, [files[0]!.path]), true);
   assert.equal(advanceDependency(state, [files[0]!.path]), false);
-  assert.throws(() => validatePlanPolicy({ ...policyForPlan, vendorSecurityPatches: [files[1]!.path] }, policy), /non-license/);
+  assert.throws(() => validatePlanPolicy(policyForPlan, policy, 'spec_change', {}), /cannot install dependencies/);
+  assert.throws(() => validatePlanPolicy({ ...policyForPlan, vendorSecurityPatches: [files[1]!.path] }, policy, 'delivery', {}), /non-license/);
   const job = { id: '123-2', stage: 'code' as const, inputSha: state.headSha, controlSha: state.controlSha,
     planHash: state.plan.hash, taskId: null, feedback: 'Repair', attempt: 1, createdAt: '2026-09-17T12:00:00Z' };
   assert.throws(() => validateDependencyChanges(state, job, [{ path: files[0]!.path, content: 'patched' }]), /authority/);
@@ -489,14 +490,14 @@ test('dependency preflight verifies pinned bytes and limits alternatives and sec
   assert.throws(() => validateDependencyChanges(state, { ...job, purpose: 'dependency_repair' },
     [{ path: 'apps/unrelated.js', content: 'unapproved work' }]), /only change approved dependency/);
   assert.deepEqual(validateDependencyChanges(state, job, [{ path: files[0]!.path, content: 'upstream' }]), []);
-  assert.throws(() => validatePlanPolicy({ ...policyForPlan, dependencies: [policyForPlan.dependencies[0]!, policyForPlan.dependencies[0]!] }, policy), /Duplicate/);
+  assert.throws(() => validatePlanPolicy({ ...policyForPlan, dependencies: [policyForPlan.dependencies[0]!, policyForPlan.dependencies[0]!] }, policy, 'delivery', {}), /Duplicate/);
   const variant = policyForPlan.dependencies[0]!.variants[0]!;
   assert.throws(() => validatePlanPolicy({ ...policyForPlan, dependencies: [{ ...policyForPlan.dependencies[0]!,
-    variants: [{ ...variant, files: [files[0]!] }] }] }, policy), /license file/);
+    variants: [{ ...variant, files: [files[0]!] }] }] }, policy, 'delivery', {}), /license file/);
   assert.throws(() => validatePlanPolicy({ ...policyForPlan, dependencies: [{ ...policyForPlan.dependencies[0]!,
-    variants: [variant, { ...variant, files: [files[0]!] }] }] }, policy), /preserve installed paths/);
+    variants: [variant, { ...variant, files: [files[0]!] }] }] }, policy, 'delivery', {}), /preserve installed paths/);
   assert.throws(() => validatePlanPolicy({ ...policyForPlan, dependencies: [{ ...policyForPlan.dependencies[0]!,
-    variants: [{ ...variant, files: [{ ...files[0]!, archivePath: 'package/../escape' }, files[1]!] }] }] }, policy), /Unsafe archive/);
+    variants: [{ ...variant, files: [{ ...files[0]!, archivePath: 'package/../escape' }, files[1]!] }] }] }, policy, 'delivery', {}), /Unsafe archive/);
   state.dependencyChoices = { unknown: 0 };
   assert.throws(() => selectedDependencies(state), /Unapproved dependency selection/);
   state.dependencyChoices = { library: 2 };

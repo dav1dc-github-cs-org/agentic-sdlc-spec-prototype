@@ -1365,6 +1365,62 @@ test('only controller-owned comments are updated and edited commands are ignored
   assert.equal((await github.comments(123))[0]!.human, false);
 });
 
+test('only the exact configured build manifest is exempt from trusted .sdlc movement', async () => {
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  const manifest = '.sdlc/build-manifest.json';
+  const compare = (filename: string, configured = enabled, previous_filename?: string) =>
+    new GitHub('owner/repo', configured, 'sdlc[bot]', api(() => ({ status: 'ahead', files: [{ filename, previous_filename }] })))
+      .trustedPathsChanged(baseSha, newSha);
+  assert.equal(await compare(manifest), false);
+  assert.equal(await compare('specs/012-notes/spec.md'), false);
+  assert.equal(await compare('specs/012-notes/plan.md', { ...enabled, protectedPaths: ['specs/**'] }), false);
+  assert.equal(await compare(manifest, policy), true);
+  assert.equal(await compare(manifest, policySchema.parse({ ...policy, spec: { derivedPaths: ['.sdlc/**'] } })), true);
+  for (const path of ['.sdlc/other.json', '.sdlc/.hidden', '.sdlc/BUILD-manifest.json', `${manifest}.bak`, '.Specify/.hidden']) {
+    assert.equal(await compare(path), true);
+    assert.equal(await compare(manifest, enabled, path), true);
+  }
+});
+
+test('spec gate dispatch and publication reject a cumulative change outside the approved feature', async () => {
+  const state = publishable();
+  state.kind = 'spec_change';
+  state.spec = { changeType: 'feature', features: ['012', '013'], allocation: {} };
+  state.plan = makePlan('Approved spec', 0, undefined, [{ feature: '012', op: 'modify', id: 'REQ-012-001',
+    text: 'Read a note', scenarios: [{ given: 'a note', when: 'opened', then: 'show the note' }],
+    baseHash: digest('original'), contentHash: digest('changed') }]);
+  state.approval!.planHash = state.plan.hash;
+  state.branch = branchFor(state.kind, 123, 1);
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  let dispatches = 0;
+  let extra = true;
+  const github = new GitHub('owner/repo', enabled, 'sdlc[bot]', api((method, path) => {
+    if (path.includes('/git/ref/')) return { object: { sha: newSha } };
+    if (path.includes('/git/commits/')) return { tree: { sha: path.endsWith(baseSha) ? baseSha : newSha } };
+    if (path.includes('/git/trees/')) return { truncated: false, tree: path.endsWith(baseSha) ? [] :
+      ['specs/012-notes/spec.md', ...(extra ? ['apps/earlier.js'] : [])].map(path => ({ path, type: 'blob', mode: '100644', sha: newSha })) };
+    if (method === 'POST' && path.endsWith('/dispatches')) {
+      dispatches++;
+      return {};
+    }
+    throw new Error(`Unexpected request: ${method} ${path}`);
+  }));
+  const job = { ...active().job, inputSha: newSha, stage: 'scan' as const };
+  for (const stage of ['scan', 'validate', 'review'] as const) {
+    await assert.rejects(github.dispatch({ ...job, stage }, state), /earlier\.js/);
+  }
+  assert.equal(dispatches, 0);
+  extra = false;
+  await github.dispatch(job, state);
+  assert.equal(dispatches, 1);
+  const stale = structuredClone(state);
+  stale.plan!.specProposal![0]!.text = 'Not approved';
+  await assert.rejects(github.dispatch(job, stale), /approved spec change/);
+  assert.equal(dispatches, 1);
+  extra = true;
+  await assert.rejects(github.publish(state), /earlier\.js/);
+});
+
 test('trusted path comparison fails closed on anything it cannot judge', async () => {
   const compare = (data: Record<string, unknown>) =>
     new GitHub('owner/repo', policy, 'sdlc[bot]', api(() => data)).trustedPathsChanged(baseSha, newSha);

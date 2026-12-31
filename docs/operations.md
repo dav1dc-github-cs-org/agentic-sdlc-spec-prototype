@@ -951,6 +951,28 @@ or unregistered target fails with
 `Target <id> is not an enabled registered target`; scheduled runs and manual
 runs without inputs skip disabled targets.
 
+## Worker path checks
+
+Read `capabilities` in `.sdlc-context.json` for the registered job. Use
+`node control/src/worker.ts check <path>...` in its workspace before editing.
+The command checks all supplied paths together. It prints a JSON verdict
+and reason. A refusal returns exit code 1. A path check does not verify file
+content, Git modes or the final tree.
+
+`writablePaths` lists candidate patterns. Apply the exclusions in
+`protectedPaths`, `derivedPaths` and `immutableTests`. The controller enforces
+the [path matrix](spec-driven.md#path-matrix) independently of worker output:
+
+- **Delivery:** An absent kind keeps delivery permissions, even after a policy
+  change. The `.specify` prefix protects hidden files and case variants.
+- **Spec change:** Only `code` can edit approved features under `specs/`.
+  Use the [artifact list](spec-driven.md#layout-and-names) and mode `100644`.
+  Do not edit `requirements.json` or change records. An unrelated edit in
+  any earlier commit can disqualify the cumulative diff from the reduced gates.
+- **Build:** Application and vendor paths need not be under `src/`.
+  `specPaths`, `.specify/` and `.sdlc/` are off limits. A baseline test
+  exception names a whole file in `mutableBaselineTests`, not a glob.
+
 ## Coding and Repair Evidence
 
 The [Coding profile](../.github/agents/code.agent.md) maps each assigned criterion
@@ -1006,8 +1028,8 @@ the summary: that outcome does not publish proposed test changes. The subsequent
 attempt must re-establish the tests at its registered commit, not assume an
 unaccepted test patch was preserved on the branch.
 
-Only permitted test paths may change, and tests present at `state.baseSha` remain
-immutable. The agent runs new or changed tests and relevant regressions, reports
+Only permitted test paths may change. Delivery tests present at `state.baseSha`
+remain immutable. The agent runs new or changed tests and relevant regressions, reports
 actual exit codes and counts, and distinguishes its results from the controller's
 later full-suite and coverage checks. Browser rendering, touch behavior, and
 visual accessibility remain unverified by Node or DOM-mock tests. Later human
@@ -1048,8 +1070,8 @@ preflight that measures them again.
 The shared worker instructions and the [Documentation profile](../.github/agents/document.agent.md)
 permit the `document` stage to propose changes only within `policy.docsPaths`.
 The `test` stage remains limited to `policy.testPaths`, and only `code`, `test`,
-and `document` may propose file changes. Protected paths and existing baseline
-tests remain immutable regardless of these path allowances. Other agent stages
+and `document` may propose file changes. Protected paths and immutable baseline
+tests remain off limits regardless of these path allowances. Other agent stages
 must leave the source checkout unchanged.
 
 Documentation proposals use the existing report and collect contract. The
@@ -1328,7 +1350,9 @@ be run manually from the Actions tab, optionally for one issue, one
   it does not automatically rebase the candidate branch. Earlier branches remain
   available for inspection. Changes limited to the target registry, the receipt
   workflow, or intake templates do not stop running lifecycles unless they change
-  that lifecycle's own target binding.
+  that lifecycle's own target binding. Under spec policy, a change to the exact
+  configured `.sdlc/build-manifest.json` is not a trusted workflow change.
+  A change to another `.sdlc/` path or to `.specify/` still requires a new plan.
 - Cancellation saves any unsettled accounting identity while invalidating
   in-flight results, before requesting cancellation of the worker run. A late
   receipt can update costs; a late result cannot restart the lifecycle.
@@ -1387,7 +1411,7 @@ the same validator as publication. This is a path-policy check, not authorizatio
 for a new feature or a guarantee the complete patch is publishable.
 
 Baseline-test immutability is separate from protected-path drift. Tests present at
-`state.baseSha` cannot be edited by feature workers, whether or not they match
+`state.baseSha` cannot be edited by delivery workers, whether or not they match
 `isProtectedPath`. An upstream change to an unprotected baseline test does not
 alone trigger trusted-revision blocking. Adopting that workflow revision between
 jobs does not incorporate the change into the feature or replace its baseline.
