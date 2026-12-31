@@ -89,6 +89,7 @@ interface Fixture {
   comment?: Record<string, unknown> | 404;
   permission?: string;
   editedAt?: string;
+  failArtifacts?: number[];
 }
 
 function fixture(options: Fixture) {
@@ -142,6 +143,7 @@ function fixture(options: Fixture) {
     const listing = /^\/repos\/octo\/app\/actions\/runs\/(\d+)\/artifacts$/.exec(path);
     if (method === 'GET' && listing) {
       const id = Number(listing[1]);
+      if (options.failArtifacts?.includes(id)) throw new Error('transient artifact listing failure');
       const artifacts = options.artifacts?.[id] ?? [artifact(id)];
       return { total_count: artifacts.length, artifacts };
     }
@@ -314,6 +316,29 @@ test('a refused comment stays refused after a permission change, with one cursor
   assert.deepEqual(outcome.map(item => [item.outcome, item.reason]), [['rejected', 'a command from this author at or after this comment was refused']]);
   assert.deepEqual(granted.ticks, []);
   assert.equal(granted.requests.some(request => request.includes('/permission')), false);
+});
+
+test('a refusal is saved before the pass continues, so a failed pass and a later permission grant cannot revive it', async () => {
+  const selected = target({ spec: true });
+  const runs = [run(601, { event: 'issue_comment' }), run(602)];
+  const failed = fixture({ runs, caller: commentCaller, policy: specPolicy, archives: { 601: archive(commentReceipt()) },
+    permission: 'read', failArtifacts: [602] });
+  await assert.rejects(pollReceipts(failed.github, failed.controller, selected, template, now), /transient artifact listing failure/);
+  assert.equal(failed.saved.length, 1);
+  assert.deepEqual(failed.saved[0]!.content.refused, [{ author: 'maintainer', before: commentAt }]);
+  assert.equal(failed.saved[0]!.content.since, '2026-09-09T12:00:00.000Z');
+  // The refused run record can expire with the window; the author watermark must still refuse the command.
+  const { commentRuns: _, ...watermark } = failed.saved[0]!.content;
+  const granted = fixture({ runs, caller: commentCaller, policy: specPolicy, archives: { 601: archive(commentReceipt()) },
+    permission: 'write', cursor: watermark });
+  const outcomes = await pollReceipts(granted.github, granted.controller, selected, template, now);
+  assert.deepEqual(outcomes.map(item => [item.runId, item.outcome]), [[601, 'rejected'], [602, 'accepted']]);
+  assert.deepEqual(granted.ticks.map(tick => tick.comment === undefined), [true]);
+  assert.equal(granted.saved.at(-1)!.sha, 'v1');
+  const chained = fixture({ runs: [...runs, run(603)], caller: commentCaller, policy: specPolicy,
+    archives: { 601: archive(commentReceipt()) }, permission: 'read' });
+  await pollReceipts(chained.github, chained.controller, selected, template, now);
+  assert.deepEqual(chained.saved.map(entry => entry.sha), [undefined, 'v2']);
 });
 
 test('comment receipts from one author are decided in order and the refused-author record fails closed', async () => {

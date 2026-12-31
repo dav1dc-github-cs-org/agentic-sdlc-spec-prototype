@@ -128,13 +128,14 @@ async function loadCursor(github: GitHub, target: Target): Promise<{ cursor: Cur
   } catch (error) { if (missing(error)) return undefined; throw error; }
 }
 
-async function saveCursor(github: GitHub, target: Target, cursor: Cursor, version?: string): Promise<void> {
+async function saveCursor(github: GitHub, target: Target, cursor: Cursor, version?: string): Promise<string | undefined> {
   const content = JSON.stringify(cursorSchema.parse(cursor), null, 2) + '\n';
   await github.ensureStateBranch();
   // The stored version makes this a compare-and-swap; a concurrent writer fails here instead of losing receipts.
-  await github.controlApi.repos.createOrUpdateFileContents({ ...github.control, branch: github.policy.stateBranch,
+  const { data } = await github.controlApi.repos.createOrUpdateFileContents({ ...github.control, branch: github.policy.stateBranch,
     path: cursorPath(target), message: `SDLC ${target.id}: intake cursor`, content: Buffer.from(content).toString('base64'),
     ...(version ? { sha: version } : {}) });
+  return data.content?.sha;
 }
 
 // A fork-network or unmerged commit can be addressed through the control repository, so the pin must be on its default branch.
@@ -290,6 +291,23 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
   const inspected = { comment: 0, label: 0 };
   let pinned = false;
   let decided = false;
+  let version = stored?.version;
+  let written = stored?.cursor;
+  const snapshot = (next: number): Cursor => {
+    // Runs before the next window start are never listed again, so only receipts still inside it need remembering.
+    const retained = [...processed].filter(id => (created.get(id) ?? -Infinity) >= next).sort((first, second) => first - second);
+    const kept = [...commentRuns.values()].filter(entry => Date.parse(entry.createdAt) >= next)
+      .sort((first, second) => first.id - second.id);
+    const authors = [...refused].map(([author, before]) => ({ author, before }))
+      .sort((first, second) => first.author.localeCompare(second.author));
+    return { schemaVersion: 1, targetId: target.id, since: new Date(next).toISOString(), processed: retained,
+      ...(kept.length ? { commentRuns: kept } : {}), ...(authors.length ? { refused: authors } : {}) };
+  };
+  const write = async (next: Cursor) => {
+    version = await saveCursor(github, target, next, version);
+    written = next;
+    decided = false;
+  };
   for (const run of [...runs].sort((first, second) => first.id - second.id)) {
     const at = Date.parse(run.created_at);
     if (!Number.isFinite(at) || at < since || at > clock) continue;
@@ -330,6 +348,7 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
     }
     // The tick runs before the cursor records the receipt, so an interruption repeats an idempotent tick instead of losing intake.
     const issue = verdict.kind === 'comment' ? verdict.receipt.issue.number : verdict.intake.issueNumber;
+    let refusal = false;
     try {
       let outcome: ReceiptOutcome['outcome'] = 'accepted';
       let reason = 'authenticated intake receipt';
@@ -358,6 +377,7 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
             outcome = 'rejected';
             reason = 'the live comment does not match an authorized build command';
             refused.set(commentAuthor, comment.createdAt);
+            refusal = true;
           } else {
             await controller.tick(issue, undefined, live);
             if (live.command.kind === 'invalid') {
@@ -378,23 +398,18 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
     } catch (error) {
       defer('failed', error instanceof Error ? error.message : 'controller failure', issue);
     }
+    // A final refusal is saved before the pass continues, so a later failure cannot lose it and let a permission
+    // grant revive the command. The window does not move here. If this write fails, the pass fails.
+    if (refusal) await write(snapshot(since));
   }
   const next = Math.max(since, hold);
-  // Runs before the next window start are never listed again, so only receipts still inside it need remembering.
-  const retained = [...processed].filter(id => (created.get(id) ?? -Infinity) >= next)
-    .sort((first, second) => first - second);
-  const keptComments = [...commentRuns.values()].filter(run => Date.parse(run.createdAt) >= next)
-    .sort((first, second) => first.id - second.id);
-  const keptRefused = [...refused].map(([author, before]) => ({ author, before }))
-    .sort((first, second) => first.author.localeCompare(second.author));
-  const updated: Cursor = { schemaVersion: 1, targetId: target.id, since: new Date(next).toISOString(), processed: retained,
-    ...(keptComments.length ? { commentRuns: keptComments } : {}), ...(keptRefused.length ? { refused: keptRefused } : {}) };
+  const updated = snapshot(next);
   // A decided receipt is always recorded, even when the window moves past it, so it is not inspected again.
   // An idle target only slides its window, so it is written at most once per margin rather than every reconciliation.
   const same = (first: unknown, second: unknown) => JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
-  if (!stored || decided || retained.join() !== stored.cursor.processed.join() || !same(keptComments, stored.cursor.commentRuns)
-    || !same(keptRefused, stored.cursor.refused) || next - Date.parse(stored.cursor.since) >= listingMarginMs) {
-    await saveCursor(github, target, updated, stored?.version);
+  if (!written || decided || !same(updated.processed, written.processed) || !same(updated.commentRuns, written.commentRuns)
+    || !same(updated.refused, written.refused) || next - Date.parse(written.since) >= listingMarginMs) {
+    await write(updated);
   }
   return outcomes;
 }

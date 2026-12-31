@@ -2386,6 +2386,9 @@ sequenceDiagram
       opt Comment receipt
         CriControl->>CriTarget: Get the comment and check its ID, issue, author, edit status, and digest
         CriControl->>CriControl: Parse the live command and check for a replay
+        opt Live check refuses the command
+          CriControl->>CriState: Save the author watermark by compare-and-swap before the next run
+        end
       end
         alt Authorized request with both intake labels present
         CriControl->>CriTarget: Post one refusal comment and create no lifecycle
@@ -2410,7 +2413,10 @@ comment refusal also sets a watermark for its author: the creation time of the
 refused comment, kept for the lookback. A comment from that author created at
 or before the watermark is refused without a new permission check, so a later
 permission change cannot revive it. The cursor keeps one watermark per author,
-not one entry per refused comment. Comment receipts from one author are decided
+not one entry per refused comment. The controller saves a refusal before it
+inspects the next run, without moving the window. If that save fails, the pass
+fails, so a refusal is never lost by a later failure in the same pass.
+Comment receipts from one author are decided
 in run order: when one is deferred, later ones from that author wait. If the
 comment capacity or the watermark capacity is full, only new comment receipts
 wait; label receipts continue. A lifecycle is created
