@@ -66,6 +66,13 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
     for (const number of await github.activeIssues()) {
       if (!ticked?.has(number)) ok = await tick(controller, number, target) && ok;
     }
+    if (controller.specMode && typeof options.event.schedule === 'string') {
+      try { await github.reportBuildDebt(); }
+      catch (failure) {
+        error(`${target?.repository ?? repository} build debt: ${message(failure)}`);
+        ok = false;
+      }
+    }
     return ok;
   };
 

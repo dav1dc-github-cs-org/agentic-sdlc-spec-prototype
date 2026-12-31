@@ -151,8 +151,9 @@ write different files.
   separated by commas. Trim spaces around each number. For example, `12, 15`
   selects `012` and `015`. Empty elements, ranges, and slugs are invalid.
   Omit the list to consider all features.
-- An optional release tag is `build/<name>`. The entire name must match
-  `^[A-Za-z0-9._-]{1,40}$`. The same name rule applies to `/sdlc build [name]`.
+- An optional release tag is `build/<name>`. The name after `build/` must
+  match `^[A-Za-z0-9._-]{1,40}$` and be valid in a Git ref. The same
+  character limit applies to `/sdlc build [name]`.
 
 ### Spec and plan sections
 
@@ -452,7 +453,6 @@ not change:
   "specHash": "95761c90f1464345bbdc7cdad2b8dcf7caadee0ba25283f8363b85d1c3f4a847",
   "specSha": "0123456789abcdef0123456789abcdef01234567",
   "toolVersions": {
-    "node": "24.8.0",
     "typescript": "7.0.2"
   },
   "trace": {
@@ -768,8 +768,8 @@ even if `policy.preflight` is off. That switch controls only the code scan,
 coverage measurement and dependency preflight. Only a writer can approve,
 revise or cancel. A successful approval hands off to decomposition. The
 controller then runs the execution stages, as the paragraphs below describe.
-Build validation and convergence review are implemented. The diagram also
-shows planned comment intake and manifest publication.
+Build validation, convergence review, and manifest publication are
+implemented. Comment intake is planned.
 
 ```mermaid
 flowchart TD
@@ -792,7 +792,7 @@ flowchart TD
   Code -->|Frozen input changed| Stale
   Code -->|Over a job, file or byte limit| Budget
   Code -->|Spec defect| Defect["Block and suggest text for a spec change issue"]
-  Code --> Commit["Commit changes with the current manifest"]
+  Code --> Commit["Commit the current manifest with edits, or alone for rework"]
   Commit --> Gates["Scan, security, tests, coverage and traceability"]
   Gates -->|Pass| Docs["Update documentation"]
   Docs -->|New changes| Commit
@@ -930,8 +930,6 @@ path exists in the candidate commit and that each gap names an in-scope ID.
 Each active ID must have both code and test paths. A retired ID still needs
 a trace entry, but its path lists can be empty if the removal leaves no paths.
 Gaps use the existing `maxRepairs` bound. Traceability does not replace coverage.
-Until the build manifest publisher is available, a passing review does not
-permit the delivery publisher to open a build PR.
 
 **Publication.** Regenerate the manifest in `applyChanges` for each accepted
 change set, including repairs. Include its bytes in the replay digest and
@@ -939,7 +937,10 @@ expected tree. A rework-only build can require a manifest-only commit even
 when the agent proposes no changes. Run the gates on that commit. Publish
 `agentic/build-<N>-v<K>` with the snapshot link, scope, trace summary, change
 records, evidence, and cost. Record `Built from spec <specSha>` only after
-verification. Close the task issues and reconcile pending effects.
+verification. Close the task issues and reconcile pending effects. The
+worker compares a candidate's manifest with the hash recorded for that head.
+Baseline validation still compares against the frozen manifest, so the new
+manifest cannot hide unbuilt work or change baseline test authority.
 
 **Debt and tags.** Scheduled reconciliation computes debt from the default
 branch with the same per-requirement and per-feature comparisons. After a
@@ -947,15 +948,16 @@ partial build the global hash can match while other work remains. Update
 one comment on `policy.spec.build.statusIssue` if configured. Otherwise
 post nothing. Never start a build. For an explicitly approved, enabled
 release tag, save the intent first. Create an annotated tag at the verified
-merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
+merge commit. Reuse the same tag on retry. Stop if it points elsewhere. An
+unnamed build uses `issue-<N>-v<K>` as its tag name.
 
 ### Pipeline profiles
 
 [Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
 preflight, synthesized work and publication gates. Intake starts `delivery`,
 and it starts `spec_change` in spec mode. The `build` column describes the
-stages. The controller runs each stage from `decompose` through `review`.
-Build manifest generation and publication are planned.
+stages. The controller runs each stage from `decompose` through `review`
+before it publishes an eligible build.
 
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |

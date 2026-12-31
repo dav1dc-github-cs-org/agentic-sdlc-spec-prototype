@@ -1440,6 +1440,22 @@ and coverage measurement still depend on `policy.preflight`.
    freeze again. Use `/sdlc cancel` to abandon an unpublished build.
 5. For a stop after approval (a budget, a stale snapshot or a spec defect),
    see [Blocked Build](#blocked-build).
+6. Review the build PR on `agentic/build-<N>-v<K>`. Review the frozen spec
+   link, scope, trace and `SDLC / Complete` on the same head. Merge the PR
+   only after human review. Do not push commits to the build branch.
+   The controller gives no build credit for a different head or manifest.
+
+To show build debt, create a standing issue and set `policy.spec.build.statusIssue`
+to its number. The scheduled controller updates one comment on that issue.
+It lists requirements and features that still need a build. It does not start
+a build, and it posts nothing when the field is absent.
+
+`policy.spec.build.tag` defaults to `false`. Enable it only with explicit
+approval. When enabled, the controller creates an annotated `build/<name>`
+tag at the verified merge commit. An unnamed build uses `issue-<N>-v<K>`.
+Use letters, digits, dots, underscores or hyphens, at most 40 characters,
+and follow Git ref naming rules. If the tag conflicts, the controller says
+so on the build issue. It does not move or replace a tag.
 
 Neither new kind accepts amendment decisions,
 requests for amendments, or `/sdlc propose-maintenance`.

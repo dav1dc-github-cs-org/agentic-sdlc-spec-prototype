@@ -156,7 +156,8 @@ export function validateTraceReceipt(receipt: Traceability | undefined, build: F
   }
 }
 
-export function validateConvergence(report: Report, build: FrozenBuild, files: ReadonlyMap<string, SnapshotEntry>, policy: Policy) {
+export function validateConvergence(report: Pick<Report, 'outcome' | 'convergence' | 'trace'>, build: FrozenBuild,
+  files: ReadonlyMap<string, SnapshotEntry>, policy: Policy) {
   const { active, retired } = buildTraceIds(build);
   const inScope = new Set([...active, ...retired]);
   for (const [id, { code, tests }] of Object.entries(report.trace ?? {})) {

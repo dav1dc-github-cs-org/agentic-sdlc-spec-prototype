@@ -161,7 +161,7 @@ export function assessChanges(changes: ProposedChange[], stage: Stage, policy: P
   }
 }
 
-export interface SnapshotEntry { sha?: string; mode?: string; type?: string }
+export interface SnapshotEntry { sha?: string; mode?: string; type?: string; size?: number }
 type Snapshot = ReadonlyMap<string, SnapshotEntry>;
 
 export function baselineTestPaths(files: Snapshot, policy: Policy): string[] {

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { Controller, RetryablePlatformError, type Baseline, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
-import { frozenBuild, staleBuild, type BuildBaseline } from '../src/build.ts';
+import { buildManifest, frozenBuild, staleBuild, type BuildBaseline } from '../src/build.ts';
 import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type FeedbackThread, type Intake,
   type Policy, type Report, type Verdict } from '../src/contracts.ts';
 import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
@@ -203,6 +203,11 @@ class FakePlatform implements Platform {
     }
     this.changed += 1;
     const sha = this.changed.toString(16).padStart(40, '0');
+    if (state.kind === 'build') {
+      const base = await this.buildBaseline({ branch: state.baseBranch, sha: state.baseSha });
+      const candidate = await this.buildBaseline({ branch: state.baseBranch, sha: state.headSha });
+      this.builds.set(sha, { ...candidate, sha, files: new Map(candidate.files).set(buildManifestPath, buildManifest(state, base, candidate, changes)) });
+    }
     if (state.prFeedback) {
       assert.ok(this.draft);
       await beforePush!(sha);
@@ -213,6 +218,10 @@ class FakePlatform implements Platform {
     return sha;
   }
   async publish(state: Lifecycle) {
+    if (state.kind === 'build') {
+      assert.deepEqual(this.stored!.state.publishIntent, { branch: state.branch, headSha: state.headSha });
+      assert.equal(state.buildOutput?.headSha, state.headSha);
+    }
     this.published += 1;
     if (state.prFeedback) {
       assert.ok(this.draft);
@@ -222,9 +231,10 @@ class FakePlatform implements Platform {
     return 126;
   }
   async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
+  buildManifestMatches = true;
   async feedbackPull(state: Lifecycle) {
     return { disposition: await this.pullRequest(), headSha: this.head ?? state.headSha, mergeSha: this.mergeSha,
-      id: 'PR_126', draft: this.draft, reviewPending: this.reviewPending, owned: this.owned };
+      id: 'PR_126', draft: this.draft, reviewPending: this.reviewPending, owned: this.owned, buildManifestMatches: this.buildManifestMatches };
   }
   async copilotReview(_state: Lifecycle, request: boolean) {
     this.polls += 1;
@@ -260,6 +270,7 @@ class FakePlatform implements Platform {
     return { replied: true, resolved: resolve };
   }
   async closeTasks() { this.closedTasks += 1; }
+  async releaseBuildTag(_name: string, _mergeSha: string): Promise<'complete' | 'conflict'> { return 'complete'; }
   async retireTasks(numbers: number[]) { this.retired.push(...numbers); }
   reply(body: string, actor = 'requester') {
     this.messages.push({ id: this.messages.length + 1, body, actor, human: true, createdAt: '2026-09-08T12:00:00Z' });
@@ -5423,6 +5434,7 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
         state.job = undefined;
         state.phase = 'reviewing';
         state.headSha = 'b'.repeat(40);
+        state.buildOutput = { headSha: state.headSha, manifestHash: 'b'.repeat(64) };
         for (const task of state.tasks) task.completed = true;
         const build = frozenBuild(state);
         state.evidence = [{ stage: 'validate', kind: 'build', sha: state.headSha, jobId: 'validation', runId: 7,
@@ -5442,7 +5454,8 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
       platform.finish({ convergence: 'converged', trace: complete });
       await controller.tick(123);
       assert.deepEqual(platform.stored!.state.evidence.find(item => item.stage === 'review')?.trace, complete);
-      assert.match(platform.stored!.state.error!, /requires the build manifest publisher/);
+      assert.equal(platform.stored!.state.phase, 'pr_open');
+      assert.equal(platform.published, 1);
       assert.equal(platform.stored!.state.publishIntent, undefined);
     } else if (variant !== 'repair') {
       if (variant === 'outside scope') platform.finish({ outcome: 'changes_requested', convergence: [{ id: 'REQ-013-001', gap: 'Add a test' }] });
@@ -5465,7 +5478,74 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
       assert.match(platform.stored!.state.error!, /Repair budget exhausted/);
     }
     assert.equal(platform.stored!.state.evidence.some(item => item.stage === 'review'), variant === 'converged');
-    assert.equal(platform.published, 0);
+    assert.equal(platform.published, variant === 'converged' ? 1 : 0);
+  }
+});
+
+test('manifest-only rework passes current-head gates and reconciles verified release effects', async () => {
+  for (const mode of ['off', 'tag', 'wrong head', 'wrong manifest', 'disabled'] as const) {
+    const policy = policySchema.parse({ ...specPolicy, spec: { build: { tag: mode === 'tag' } } });
+    const setup: BuildSetup = baseline => baseline.files.set(buildManifestPath, JSON.stringify({
+      ...manifest, features: { '012': { ...manifest.features['012'], bodyHash: 'e'.repeat(64) } },
+    }));
+    const { platform, controller } = await buildCoding(setup, undefined, policy);
+    platform.finish({});
+    await controller.tick(123);
+    const state = platform.stored!.state;
+    const id = 'REQ-012-001';
+    const gate = state.headSha;
+    assert.notEqual(gate, state.baseSha);
+    assert.equal(state.buildOutput?.headSha, gate);
+    assert.equal(platform.changed, 1);
+    const code = 'apps/reader.js';
+    const path = 'test/reader.test.ts';
+    platform.trees.set(gate, new Map([code, path].map(name => [name, { type: 'blob', mode: '100644' }])));
+    for (const stage of ['scan', 'security', 'test', 'validate', 'document', 'review'] as const) {
+      assert.equal(platform.stored!.state.job?.stage, stage);
+      platform.finish(stage === 'scan' ? { kind: 'build' } : stage === 'validate' ? { kind: 'build', traceability: { buildHash: buildHash(frozenBuild(state)),
+        planHash: state.plan!.hash, tests: { [id]: [{ path, name: [id] }] } } } :
+        stage === 'review' ? { convergence: 'converged', trace: { [id]: { code: [code], tests: [path] } } } : {});
+      await controller.tick(123);
+    }
+    assert.equal(platform.stored!.state.phase, 'pr_open');
+    let tagCalls = 0;
+    platform.releaseBuildTag = async (name, sha) => {
+      assert.deepEqual(platform.stored!.state.buildRelease, { tag: name, mergeSha: sha, tasksClosed: true });
+      assert.equal(name, 'issue-123-v1');
+      if (++tagCalls === 1) throw new Error('Tag acknowledgement lost');
+      return tagCalls === 2 ? 'conflict' : 'complete';
+    };
+    platform.disposition = 'merged';
+    if (mode === 'wrong head') platform.head = 'e'.repeat(40);
+    if (mode === 'wrong manifest') platform.buildManifestMatches = false;
+    if (mode === 'disabled') {
+      const before = platform.raw;
+      await new Controller(platform, policy, undefined, false).tick(123);
+      assert.equal(platform.raw, before);
+      assert.equal(platform.closedTasks, 0);
+      assert.equal(tagCalls, 0);
+      continue;
+    }
+    if (mode === 'tag') {
+      await assert.rejects(controller.tick(123), /Tag acknowledgement lost/);
+      assert.equal(platform.stored!.state.phase, 'merged');
+      assert.equal(platform.stored!.state.quiescent, undefined);
+      await controller.tick(123);
+      assert.match(platform.outputs.get('status')!, /conflicts with the verified merge/);
+      assert.equal(platform.stored!.state.quiescent, undefined);
+    }
+    await controller.tick(123);
+    const finished = platform.stored!.state;
+    const verified = mode === 'off' || mode === 'tag';
+    assert.equal(finished.phase, verified ? 'merged' : 'cancelled');
+    assert.equal(platform.closedTasks, verified ? 1 : 0);
+    assert.equal(platform.locks.size, 0);
+    assert.equal(finished.quiescent, true);
+    assert.equal(finished.buildRelease?.mergeSha, verified ? platform.mergeSha : undefined);
+    assert.match(platform.outputs.get('status')!, verified ? /Built from spec/ : /Build merge not credited/);
+    await controller.tick(123);
+    assert.equal(tagCalls, mode === 'tag' ? 3 : 0);
+    assert.equal(platform.closedTasks, verified ? 1 : 0);
   }
 });
 

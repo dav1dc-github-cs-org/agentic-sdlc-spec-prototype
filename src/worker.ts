@@ -5,7 +5,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { checkedBuildSnapshot, checkedSpecInputs, frozenBuild } from './build.ts';
+import { checkedBuildSnapshot, checkedCandidateSpecInputs, frozenBuild } from './build.ts';
 import { assessChanges, changeAuthority, changeLimits, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges,
   type Capabilities, type ChangeContext } from './changes.ts';
 import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, lifecycleSchema, policySchema, reportSchema, resolvePolicy, shaSchema, specPolicySchema,
@@ -215,7 +215,7 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   // matches the freeze fails before any agent runs, and no part of it is cut to fit.
   const specInputs = record.state.kind === 'build' && !isCheck(job.stage) ? (() => {
     if (!policy.spec) throw new Error('Spec policy is required for build jobs');
-    return checkedSpecInputs(requireFrozenBuild(record.state), readSpecFiles(join(workspace, 'source'), policy.spec), policy.spec);
+    return checkedCandidateSpecInputs(record.state, readSpecFiles(join(workspace, 'source'), policy.spec), policy.spec);
   })() : undefined;
   if (!isCheck(job.stage)) {
     writeFileSync(join(workspace, '.sdlc-persona.md'), readPersona(join(root, '.github/agents'), job.stage, profile.kind));

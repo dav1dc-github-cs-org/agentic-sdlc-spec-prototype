@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { policySchema, specPolicySchema } from '../src/contracts.ts';
-import { checkedSpecInputs } from '../src/build.ts';
+import { buildManifest, checkedSpecInputs, manifestHash } from '../src/build.ts';
 import { BudgetExceeded, createLifecycle, executionHash, specBinding, startJob } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { changeAuthority, describeCapabilities } from '../src/changes.ts';
@@ -823,6 +823,21 @@ globalThis.fetch = async (input, init) => {
       [['test/modified.test.ts', 'test/retired.test.ts'], ['test/retired.test.ts'], ['test/regression.test.ts']]);
     assert.equal(readFileSync(join(valid.workspace, '.sdlc-persona.md'), 'utf8'), readFileSync('.github/agents/code.build.agent.md', 'utf8'));
     assert.match(readFileSync(valid.output, 'utf8'), /kind=build\nscanners=\["audit","secrets"\]\ncodeql=true\nvalidation=tests\n/);
+
+    const bytes = buildManifest(state, baseline, baseline, []);
+    const candidate = structuredClone(state);
+    candidate.job = undefined;
+    candidate.headSha = 'b'.repeat(40);
+    candidate.buildOutput = { headSha: candidate.headSha, manifestHash: manifestHash(bytes)! };
+    const candidateJob = startJob(candidate, 'code', '2026-09-08T12:01:00Z');
+    const generated = new Map(checkout).set(buildManifestPath, bytes);
+    const prepared = execute('candidate', candidate, 'code', candidateJob.id, generated);
+    assert.equal(prepared.result.status, 0, prepared.result.stderr);
+    assert.deepEqual(JSON.parse(readFileSync(join(prepared.workspace, '.sdlc-context.json'), 'utf8')).specInputs, context.specInputs);
+    const forged = execute('forged-candidate-manifest', candidate, 'code', candidateJob.id,
+      new Map(generated).set(buildManifestPath, `${bytes}\n`));
+    assert.notEqual(forged.result.status, 0);
+    assert.match(forged.result.stderr, /the spec changed since the freeze/);
 
     // A check stage reads no spec checkout and gets no spec inputs.
     const scanning = execute('scan', scanState, 'scan', scan.id);

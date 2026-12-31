@@ -5,9 +5,11 @@ import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { policySchema } from '../src/contracts.ts';
 import { createLifecycle } from '../src/lifecycle.ts';
+import { digest } from '../src/domain.ts';
 import { reconcile, type ReconcileOptions } from '../src/reconcile.ts';
 import { receiptArtifact, renderIntakeWorkflow } from '../src/receipts.ts';
 import { intakeTemplate, intakeWorkflow, receiptWorkflow, runTitle, type Target } from '../src/targets.ts';
+import { fixtureBaseline } from './fixtures/build.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const controlSha = 'c'.repeat(40);
@@ -54,6 +56,7 @@ interface Fixture {
   receiptLabel?: string;
   liveLabel?: string;
   targetPermission?: string;
+  buildDebt?: boolean;
 }
 
 function fixture(options: Fixture = {}) {
@@ -63,6 +66,28 @@ function fixture(options: Fixture = {}) {
   const minted: number[] = [];
   const states: Record<string, unknown>[] = [];
   const comments: string[] = [];
+  const debtComments = new Map<string, { id: number; body: string; user: { login: string } }>();
+  const blobs = options.buildDebt ? [...fixtureBaseline().files].map(([path, text]) => ({
+    path, text, sha: digest(path).slice(0, 40), mode: '100644', type: 'blob', size: Buffer.byteLength(text),
+  })) : [];
+  const debt = (repo: string, method: string, path: string, body: Record<string, unknown>) => {
+    if (!options.buildDebt) return undefined;
+    if (path === `/repos/${repo}/issues/205`) return issue(205);
+    if (path === `/repos/${repo}/issues/205/comments` && method === 'GET') {
+      return debtComments.has(repo) ? [debtComments.get(repo)] : [];
+    }
+    if (path === `/repos/${repo}/issues/205/comments` && method === 'POST' ||
+        path === `/repos/${repo}/issues/comments/206` && method === 'PATCH') {
+      const comment = { id: 206, body: String(body.body), user: { login: 'sdlc[bot]' } };
+      debtComments.set(repo, comment);
+      return comment;
+    }
+    if (path.startsWith(`/repos/${repo}/git/blobs/`)) {
+      const blob = blobs.find(entry => entry.sha === path.split('/').at(-1))!;
+      return { sha: blob.sha, encoding: 'base64', content: Buffer.from(blob.text).toString('base64') };
+    }
+    return undefined;
+  };
   const listing = (numbers: number[]) => numbers.length ? numbers.map(number => ({ name: `${number}.json`, type: 'file' })) : status(404);
   const control = api('control', requests, (method, path, _query, body) => {
     if (path === '/repos/owner/control') {
@@ -70,7 +95,7 @@ function fixture(options: Fixture = {}) {
     }
     if (path === '/repos/owner/control/git/ref/heads/main') return { object: { sha: controlSha } };
     if (path === `/repos/owner/control/git/commits/${controlSha}`) return { tree: { sha: controlSha } };
-    if (path === `/repos/owner/control/git/trees/${controlSha}`) return { tree: [], truncated: false };
+    if (path === `/repos/owner/control/git/trees/${controlSha}`) return { tree: blobs, truncated: false };
     if (path === `/repos/owner/control/git/ref/heads/${policy.stateBranch}`) return { object: { sha: 'state' } };
     if (path === `/repos/owner/control/compare/${receiptRef}...${controlSha}`) return { status: 'ahead' };
     if (path === '/repos/owner/control/contents/issues') return listing(options.selfActive ?? []);
@@ -94,6 +119,8 @@ function fixture(options: Fixture = {}) {
       return method === 'PUT' ? { content: { sha: 'cursor' } } : status(404);
     }
     if (/^\/repos\/owner\/control\/collaborators\/[^/]+\/permission$/.test(path)) return { permission: 'write' };
+    const report = debt('owner/control', method, path, body);
+    if (report !== undefined) return report;
     const self = /^\/repos\/owner\/control\/issues\/(\d+)$/.exec(path);
     if (self) return issue(Number(self[1]));
     return undefined;
@@ -106,6 +133,8 @@ function fixture(options: Fixture = {}) {
       if (path === `/repos/${repository}`) {
         return { id: target.id, full_name: repository, default_branch: 'main', visibility: 'private', ...options.targetIdentity?.[target.id] };
       }
+      const report = debt(repository, method, path, body);
+      if (report !== undefined) return report;
       const found = new RegExp(`^/repos/${repository}/issues/(\\d+)$`).exec(path);
       if (found) {
         if (options.issueFailures?.includes(`${repository}#${found[1]}`)) return status(502);
@@ -121,7 +150,7 @@ function fixture(options: Fixture = {}) {
       }
       if (path === `/repos/${repository}/git/ref/heads/main`) return { object: { sha: 'a'.repeat(40) } };
       if (path === `/repos/${repository}/git/commits/${'a'.repeat(40)}`) return { tree: { sha: 'source' } };
-      if (path === `/repos/${repository}/git/trees/source`) return { tree: [], truncated: false };
+      if (path === `/repos/${repository}/git/trees/source`) return { tree: blobs, truncated: false };
       if (path === `/repos/${repository}/actions/workflows/sdlc-intake.yml/runs`) {
         const runs = options.runs?.[target.id] ?? [];
         return runs instanceof Response ? runs : { total_count: runs.length, workflow_runs: runs };
@@ -148,7 +177,7 @@ function fixture(options: Fixture = {}) {
     event: {}, targetApi, template: () => template, clock: () => now,
     log: line => logs.push(line), error: line => errors.push(line), ...options,
   });
-  return { run, requests, logs, errors, minted, states, comments };
+  return { run, requests, logs, errors, minted, states, comments, debtComments };
 }
 
 const receiptRun = (id: number, overrides: Record<string, unknown> = {}) => ({
@@ -300,6 +329,35 @@ test('a control-repository event reconciles only the selected control issue', as
   assert.equal(await context.run({ event: { issue: { number: 3 } } }), true);
   assert.deepEqual(context.logs, ['Reconciled issue #3']);
   assert.deepEqual(context.minted, []);
+});
+
+test('scheduled debt updates only the configured standing issues and never starts a build', async () => {
+  const context = fixture({ buildDebt: true });
+  const event = { schedule: '*/10 * * * *' };
+  const configured = policySchema.parse({ ...policy, spec: { build: { statusIssue: 205 } } });
+  const targets = { schemaVersion: 1 as const, targets: registry.targets.map(target =>
+    target.id === 42 || target.id === 43 ? { ...target, spec: true } : target) };
+  for (const settings of [policy, policySchema.parse({ ...policy, spec: {} })]) {
+    assert.equal(await context.run({ event, policy: settings, registry: targets }), true);
+  }
+  assert.equal(await context.run({ event: {}, policy: configured, registry: targets }), true);
+  assert.equal(context.debtComments.size, 0);
+  assert.equal(await context.run({ event, policy: configured, registry: targets }), true);
+  assert.deepEqual([...context.debtComments.keys()], ['owner/control', 'octo/app']);
+  const comment = context.debtComments.get('owner/control')!;
+  assert.match(comment.body, /Unbuilt requirements: REQ-012-001/);
+  assert.match(comment.body, /Unbuilt or changed features: 012/);
+  assert.doesNotMatch(comment.body, /REQ-012-002/);
+  context.debtComments.set('owner/control', { ...comment, body: '<!-- sdlc:build-debt -->\nOld report' });
+  assert.equal(await context.run({ event, policy: configured, registry: targets }), true);
+  assert.equal(await context.run({ event, policy: configured, registry: targets }), true);
+  assert.equal(context.debtComments.get('owner/control')!.body, comment.body);
+  assert.deepEqual(context.requests.filter(request => / (POST|PATCH|PUT) /.test(request) && !request.endsWith('/intake.json')), [
+    'control POST /repos/owner/control/issues/205/comments',
+    'octo/app POST /repos/octo/app/issues/205/comments',
+    'control PATCH /repos/owner/control/issues/comments/206',
+  ]);
+  assert.deepEqual(context.states, []);
 });
 
 test('intake starts the kind that the policy and the target entry select', async () => {
