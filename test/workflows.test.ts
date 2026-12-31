@@ -416,7 +416,7 @@ test('agent dependency install stays out of the collected worker result', () => 
       { cwd: workspace, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
     assert.equal(result.status, 0, result.stderr);
     writeFileSync(join(source, 'feature.ts'), 'export const feature = 1;\n');
-    assert.deepEqual(collectChanges(source, sha, 'code', policy), [{ path: 'feature.ts', content: 'export const feature = 1;\n' }]);
+    assert.deepEqual(collectChanges(source, sha, 'code', policy, 'delivery', {}), [{ path: 'feature.ts', content: 'export const feature = 1;\n' }]);
   } finally { rmSync(workspace, { recursive: true, force: true }); }
 });
 

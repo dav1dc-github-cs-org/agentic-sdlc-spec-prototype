@@ -1,4 +1,5 @@
-import { isProtectedPath, isSafePath, isTestPath, validateChanges } from './changes.ts';
+import { changeAuthority, isImmutableTest, isProtectedPath, isReservedForSpec, isSafePath, maintenanceForbidden,
+  validateChanges } from './changes.ts';
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
 import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
 import { assertApproved, branchFor, nextTask, previousPlanVersion, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
@@ -32,8 +33,8 @@ export function validateMaintenance(state: Lifecycle, changes: Change[], policy:
   }
   const paths = new Set<string>();
   for (const change of changes) {
-    if (!recovery.blocker.paths.includes(change.path) || !/^[a-zA-Z0-9_./-]+$/.test(change.path) || change.path.startsWith('/') ||
-        change.path.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git') ||
+    if (!recovery.blocker.paths.includes(change.path) || !isSafePath(change.path) ||
+        maintenanceForbidden(change.path, policy, state.kind) ||
         paths.has(change.path.toLowerCase()) || change.content === null || change.content.includes('\0')) {
       throw new Error('Maintenance proposals may only replace the exact diagnosed baseline files');
     }
@@ -267,21 +268,23 @@ export function validateRequirementCoverage(tasks: Task[], state: Lifecycle): vo
   }
 }
 
-export function resolveBlocker(blocker: Blocker, policy: Policy, baselineTests: readonly string[]): Blocker {
+export function resolveBlocker(blocker: Blocker, policy: Policy, state: Lifecycle, baselineTests: readonly string[]): Blocker {
   const paths = [...new Set([...blocker.paths, ...blocker.diagnostics.flatMap(item => item.path ? [item.path] : [])])].sort();
   if (paths.some(path => !isSafePath(path))) {
     return { ...blocker, paths, category: 'unsafe_output', scope: 'repository' };
   }
   if (blocker.category === 'unsafe_output') return { ...blocker, paths, scope: 'repository' };
   if (blocker.category === 'capability_gap') return { ...blocker, paths };
+  const [kind, context] = changeAuthority(state, baselineTests);
   const immutable = paths.some(path => isProtectedPath(path, policy) ||
-    isTestPath(path, policy) && baselineTests.includes(path));
+    kind === 'build' && isReservedForSpec(path, policy) ||
+    isImmutableTest(path, policy, kind, context));
   if (immutable && blocker.category === 'candidate_defect') {
     return { ...blocker, paths, category: 'baseline_defect', scope: 'repository' };
   }
   if (blocker.category === 'baseline_defect' && paths.length) {
     if (immutable) return { ...blocker, paths, scope: 'repository' };
-    validateChanges(paths.map(path => ({ path, content: '' })), 'code', policy, baselineTests);
+    validateChanges(paths.map(path => ({ path, content: '' })), 'code', policy, kind, context);
     return { ...blocker, paths, category: 'candidate_defect' };
   }
   return { ...blocker, paths };
@@ -297,7 +300,7 @@ export function recoveryFingerprint(blocker: Blocker, taskId: string | null): st
 export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy: Policy,
   baselineTests: readonly string[], at: string): Recovery {
   if (!report.blocker) throw new Error('Structured recovery requires a blocker');
-  const blocker = resolveBlocker(report.blocker, policy, baselineTests);
+  const blocker = resolveBlocker(report.blocker, policy, state, baselineTests);
   if (job.purpose === 'baseline_preflight' && !blocker.category.startsWith('spec_') &&
       !['unsafe_output', 'transient', 'incomplete_work', 'capability_gap'].includes(blocker.category)) {
     blocker.category = 'baseline_defect';
@@ -344,7 +347,7 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
   } else recovery.status = recovery.action === 'reject' ? 'rejected' :
     recovery.action === 'maintain' || recovery.action === 'prerequisite' ? 'waiting_maintainer' : 'waiting_approval';
   if (recovery.action === 'continue' && report.changes.length && recovery.status === 'active') {
-    validateChanges(report.changes, job.stage, policy, baselineTests);
+    validateChanges(report.changes, job.stage, policy, ...changeAuthority(state, baselineTests));
     const { id, stage, inputSha, controlSha, planHash, createdAt, runId, taskId, attempt, stepId, executionHash } = job;
     for (const previous of state.recoveries) previous.checkpoint = undefined;
     if (Buffer.byteLength(JSON.stringify(report.changes)) > 300_000) throw new Error('Checkpoint storage budget exceeded');

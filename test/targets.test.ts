@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { GitHub } from '../src/github.ts';
+import { assertSourceConstitution, constitutionHash } from '../src/changes.ts';
 import { lifecycleSchema, migrateLifecycle, policySchema } from '../src/contracts.ts';
 import { createLifecycle, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, makePlan } from '../src/domain.ts';
@@ -248,6 +249,23 @@ test('the foreign baseline pins the target branch and the control revision and d
     else await assert.rejects(github.baseline(), /control repository cannot process|visibility is unavailable/);
   }
   await assert.rejects(new GitHub(control.repository, policy, 'sdlc[bot]', api(() => ({}))).verifyTarget(), /No foreign target/);
+});
+
+test('a registered target must replan after its own frozen constitution moves, independent of control drift', async () => {
+  const path = '.specify/memory/constitution.md';
+  const entry = { type: 'blob', mode: '100644', sha: baseSha };
+  const frozen = new Map([[path, entry]]);
+  const current = new Map([['app.js', entry], [path, entry]]);
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  assert.equal(constitutionHash(frozen, enabled), constitutionHash(current, enabled));
+  assertSourceConstitution(frozen, current, enabled);
+  current.set(path, { ...entry, sha: newSha });
+  assert.throws(() => assertSourceConstitution(frozen, current, enabled), /sdlc revise/);
+  current.set(path, entry);
+  current.set('.specify/.hidden', entry);
+  assert.throws(() => assertSourceConstitution(frozen, current, enabled), /sdlc revise/);
+  const github = foreign(() => ({ status: 'ahead', files: [{ filename: path }] }));
+  assert.equal(await github.trustedPathsChanged(baseSha, controlSha), true);
 });
 
 test('intake-only control changes do not invalidate running lifecycles unless this binding changes', async () => {

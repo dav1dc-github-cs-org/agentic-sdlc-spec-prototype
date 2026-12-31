@@ -2,7 +2,8 @@ import { Octokit } from '@octokit/rest';
 import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
-import { isProtectedPath, isTestPath, mergeSnapshots, validateChanges } from './changes.ts';
+import { changeAuthority, isBuildManifest, isProtectedPath, isTestPath, maintenanceForbidden, mergeSnapshots,
+  validateChanges, validateSpecCandidate } from './changes.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
 import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
@@ -231,7 +232,7 @@ export class GitHub implements Platform {
     const target = await this.tree(amendment.targetSha);
     const resolutions = amendment.plan?.policy?.integrationResolutions ?? [];
     validateChanges(resolutions.map(item => ({ path: item.path, content: item.content })), 'code', this.policy,
-      [...new Set([...base.files.keys(), ...target.files.keys()])].filter(path => isTestPath(path, this.policy)));
+      ...changeAuthority(state, [...new Set([...base.files.keys(), ...target.files.keys()])].filter(path => isTestPath(path, this.policy))));
     return mergeSnapshots(base.files, source.files, target.files, resolutions);
   }
 
@@ -253,7 +254,8 @@ export class GitHub implements Platform {
     const parent = await this.tree(baseline.sha);
     for (const change of recovery.maintenance.changes) {
       const existing = parent.files.get(change.path);
-      if (!existing || existing.type !== 'blob' || !['100644', '100755'].includes(existing.mode ?? '') ||
+      if (maintenanceForbidden(change.path, this.policy, state.kind) ||
+          !existing || existing.type !== 'blob' || !['100644', '100755'].includes(existing.mode ?? '') ||
           !recovery.blocker.paths.includes(change.path) || change.content === null) throw new Error('Maintenance path is not a diagnosed regular baseline file');
     }
     const { data: tree } = await this.api.git.createTree({ ...this.scope, base_tree: parent.sha,
@@ -327,7 +329,8 @@ export class GitHub implements Platform {
     // diffs at or past the comparison file cap are indistinguishable from a swapped harness.
     if (data.status !== 'ahead' || files === undefined || files.length >= 300) return true;
     const changed = files.flatMap(file => file.previous_filename === undefined ? [file.filename] : [file.filename, file.previous_filename])
-      .filter(path => isProtectedPath(path, this.policy));
+      .filter(path => isProtectedPath(path, this.policy) && !isBuildManifest(path, this.policy) &&
+        !(this.policy.spec && path.startsWith('specs/')));
     // Intake-only files govern new receipts, not running lifecycles; the receipt callee is pinned by the registry.
     const intakeOnly = (path: string) => path === registryPath || path === receiptWorkflow || path.startsWith('.github/sdlc/templates/');
     if (changed.some(path => !intakeOnly(path))) return true;
@@ -456,6 +459,10 @@ export class GitHub implements Platform {
 
   async dispatch(job: Job, state: Lifecycle): Promise<void> {
     if (!this.ownsState(state)) throw new Error('State identity mismatch');
+    if (state.kind === 'spec_change' && ['scan', 'validate', 'review'].includes(job.stage)) {
+      if (job.inputSha !== state.headSha) throw new Error('Spec gate source changed');
+      await this.checkSpecCandidate(state);
+    }
     // Workers always run in the control repository, so a foreign target dispatches against the control default branch.
     await this.controlApi.actions.createWorkflowDispatch({ ...this.control, workflow_id: workerFile(job),
       ref: this.target ? (await this.controlRevision()).branch : state.baseBranch,
@@ -532,8 +539,14 @@ export class GitHub implements Platform {
     return { sha: commit.tree.sha, files: new Map(data.tree.map(item => [item.path!, item])) };
   }
 
+  private async checkSpecCandidate(state: Lifecycle): Promise<void> {
+    const [base, head] = await Promise.all([this.tree(state.baseSha), this.tree(state.headSha)]);
+    const [, context] = changeAuthority(state);
+    validateSpecCandidate(base.files, head.files, this.policy, context);
+  }
+
   async applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string> {
-    validateChanges(changes, job.stage, this.policy);
+    validateChanges(changes, job.stage, this.policy, ...changeAuthority(state));
     validateDependencyChanges(state, job, changes);
     if (state.headSha !== job.inputSha) throw new Error('Source commit changed during publication');
     const message = `SDLC ${job.id} ${digest(changes)}`;
@@ -555,7 +568,8 @@ export class GitHub implements Platform {
     const source = await this.tree(job.inputSha);
     const sourceTree = source.files;
     const baselineTree = state.baseSha === job.inputSha ? sourceTree : (await this.tree(state.baseSha)).files;
-    validateChanges(changes, job.stage, this.policy, [...baselineTree.keys()].filter(path => isTestPath(path, this.policy)));
+    validateChanges(changes, job.stage, this.policy,
+      ...changeAuthority(state, [...baselineTree.keys()].filter(path => isTestPath(path, this.policy))));
     const caseFolded = new Map<string, string[]>();
     for (const path of sourceTree.keys()) {
       const folded = path.toLowerCase();
@@ -563,6 +577,9 @@ export class GitHub implements Platform {
     }
     for (const change of changes) {
       const existing = sourceTree.get(change.path);
+      if (state.kind === 'spec_change' && existing && existing.mode !== '100644') {
+        throw new Error(`Invalid spec file mode: ${change.path}`);
+      }
       if (existing && (existing.type !== 'blob' || !['100644', '100755'].includes(existing.mode ?? ''))) {
         throw new Error('Only regular text files may be modified');
       }
@@ -622,6 +639,7 @@ export class GitHub implements Platform {
   async publish(state: Lifecycle): Promise<number> {
     assertPublishable(state);
     if (await this.head(state.branch) !== state.headSha) throw new Error('Final branch differs from reviewed commit');
+    if (state.kind === 'spec_change') await this.checkSpecCandidate(state);
     const marker = featureMarker(state);
     const existing = await this.api.paginate(this.api.pulls.list, { ...this.scope, state: 'all',
       head: `${this.scope.owner}:${state.branch}`, base: state.baseBranch, per_page: 100 });

@@ -3,13 +3,15 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, mkdtempSync, openSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { validateChanges } from './changes.ts';
+import { changeAuthority, validateChanges, type ChangeContext } from './changes.ts';
 import type { Change, PlanPolicy, Policy } from './contracts.ts';
-import type { Job, Lifecycle } from './lifecycle.ts';
+import type { Job, Lifecycle, LifecycleKind } from './lifecycle.ts';
 
-export function validatePlanPolicy(plan: PlanPolicy | undefined, policy: Policy): void {
+export function validatePlanPolicy(plan: PlanPolicy | undefined, policy: Policy, kind: LifecycleKind, context: ChangeContext): void {
   if (!plan) return;
-  validateChanges(plan.integrationResolutions?.map(item => ({ path: item.path, content: item.content })) ?? [], 'code', policy);
+  if (kind === 'spec_change' && plan.dependencies.length) throw new Error('Spec changes cannot install dependencies');
+  validateChanges(plan.integrationResolutions?.map(item => ({ path: item.path, content: item.content })) ?? [],
+    'code', policy, kind, context);
   const identifiers = new Set<string>();
   const ownedPaths = new Set<string>();
   const patchable = new Set<string>();
@@ -22,7 +24,7 @@ export function validatePlanPolicy(plan: PlanPolicy | undefined, policy: Policy)
         throw new Error('Dependency alternatives must preserve installed paths and license roles');
       }
       if (!variant.files.some(file => file.role === 'license')) throw new Error('Pinned dependencies require a license file');
-      validateChanges(variant.files.map(file => ({ path: file.path, content: '' })), 'code', policy);
+      validateChanges(variant.files.map(file => ({ path: file.path, content: '' })), 'code', policy, kind, context);
       for (const file of variant.files) {
         if (!/^package\/[a-zA-Z0-9_./-]+$/.test(file.archivePath) ||
             file.archivePath.split('/').some(part => !part || part === '.' || part === '..')) throw new Error('Unsafe archive member');
@@ -90,7 +92,7 @@ export function fetchPackageFiles(name: string, version: string, paths: string[]
 
 export function dependencyChanges(state: Lifecycle, policy: Policy,
   fetcher: typeof fetchPackageFiles = fetchPackageFiles): Change[] {
-  validatePlanPolicy(dependencyPlan(state), policy);
+  validatePlanPolicy(dependencyPlan(state), policy, ...changeAuthority(state));
   const changes = selectedDependencies(state).flatMap(({ dependency, variant }) => {
     const files = fetcher(dependency.package, variant.version, variant.files.map(file => file.archivePath));
     return variant.files.map(file => {
@@ -99,7 +101,7 @@ export function dependencyChanges(state: Lifecycle, policy: Policy,
       return { path: file.path, content: new TextDecoder('utf-8', { fatal: true }).decode(bytes) };
     });
   });
-  validateChanges(changes, 'code', policy);
+  validateChanges(changes, 'code', policy, ...changeAuthority(state));
   return changes;
 }
 

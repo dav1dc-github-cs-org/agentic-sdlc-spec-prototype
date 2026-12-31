@@ -195,11 +195,20 @@ export function parseSpec(markdown: string) {
   return { title, stories, requirements, successCriteria, clarifications, bodyHash: documentHash(body), issues };
 }
 
+const specDocuments = ['spec.md', 'plan.md', 'research.md', 'data-model.md', 'quickstart.md'];
+const contractExtensions = ['md', 'json', 'yaml', 'yml'];
+const contractFile = new RegExp(`^contracts/[\\w./-]+\\.(?:${contractExtensions.join('|')})$`);
+export const specArtifactPatterns = [...specDocuments, ...contractExtensions.map(ext => `contracts/**/*.${ext}`)];
+
+export function specFeature(path: string): string | undefined {
+  return featurePath.exec(path)?.[2];
+}
+
 export function isSpecArtifact(path: string): boolean {
   const file = featurePath.exec(path)?.[3];
   if (!file) return false;
-  if (['spec.md', 'plan.md', 'research.md', 'data-model.md', 'quickstart.md'].includes(file)) return true;
-  return /^contracts\/[\w./-]+\.(?:md|json|yaml|yml)$/.test(file) &&
+  if (specDocuments.includes(file)) return true;
+  return contractFile.test(file) &&
     !file.split('/').some(part => !part || part === '.' || part === '..' || part.toLowerCase() === '.git');
 }
 

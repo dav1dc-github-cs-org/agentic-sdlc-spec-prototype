@@ -1,4 +1,4 @@
-import { validateChanges } from './changes.ts';
+import { changeAuthority, validateChanges } from './changes.ts';
 import { findingSchema, maxFindingChars, maxFindings, type FeedbackThread, type Finding, type Policy,
   type PrFeedback, type Report, type Verdict } from './contracts.ts';
 import { digest } from './domain.ts';
@@ -128,7 +128,8 @@ export function validateTriage(state: Lifecycle, job: Job, report: Report, polic
       const target = byId.get(item.duplicateOf!);
       if (!target || target.verdict === 'duplicate') throw new Error('A duplicate must refer to another non-duplicate finding');
     }
-    if (item.verdict === 'fix') validateChanges([{ path: finding.path, content: '' }], 'code', policy, baselineTests);
+    if (item.verdict === 'fix') validateChanges([{ path: finding.path, content: '' }], 'code', policy,
+      ...changeAuthority(state, baselineTests));
   }
 }
 
