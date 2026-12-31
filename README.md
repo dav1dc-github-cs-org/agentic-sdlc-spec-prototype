@@ -474,7 +474,10 @@ issue when the PR merges.
  Agents receive these gate rules, and the baseline percentages when
  a baseline preflight measured them, as context only; `validate` measures again.
 - Existing baseline test files and automation policy are immutable to agents.
- In this repository, top-level controller source files are also protected.
+ In this repository, the policy also protects top-level controller source files
+ and the [Spec Kit snapshot](.specify/NOTICE.md), including the
+ [project constitution](.specify/memory/constitution.md). These are reference
+ files. The pipeline does not run the `specify` CLI.
  To adapt the pipeline to an application, review the source/test paths and
  protections in the trusted policy through a human-controlled change.
 - Text changes only, with bounded file count and bytes. No binaries, symlinks,

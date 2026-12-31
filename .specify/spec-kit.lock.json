@@ -1,0 +1,68 @@
+{
+  "repository": "https://github.com/github/spec-kit",
+  "tag": "v1.5.1",
+  "commit": "76b80b5f439b7413978c2b28c752a09f92918b3e",
+  "license": "MIT",
+  "files": {
+    "LICENSE": {
+      "source": "LICENSE",
+      "upstreamSha256": "2510b446bc1f0cf9702453075d20cd88631e20e5642658edb7325d9c1eb534f7",
+      "adaptations": "None. Preserve the upstream license and copyright notice.",
+      "adaptedSha256": "2510b446bc1f0cf9702453075d20cd88631e20e5642658edb7325d9c1eb534f7"
+    },
+    "templates/spec-template.md": {
+      "source": "templates/spec-template.md",
+      "upstreamSha256": "3945437fc35cd30a5b2bf7beea680337c3516826d3efa5a6b92c4a7eca1ba28e",
+      "adaptations": "Remove branch and CLI metadata, heading suffixes and unresolved examples. Use controller-rendered REQ-<feature>-<NNN> blocks with one text line and nested Given, When, Then scenarios instead of story-level scenarios. Condense examples.",
+      "adaptedSha256": "2382946feecfef9031d7d312dfc9822a56a54836d9037a6df08d29bb2008fbf4"
+    },
+    "templates/plan-template.md": {
+      "source": "templates/plan-template.md",
+      "upstreamSha256": "3c789335d2d3ff83fd91ac8aaa69100029f6ba1f308d42ffa79b74bfe154a5c5",
+      "adaptations": "Replace branch, command and stack examples with the closed feature layout and controller-derived requirements. Derive tasks at build time. Require one ID per new test file, adjacent @req leaf annotations and matching test names. Report constitution conflicts without waivers.",
+      "adaptedSha256": "1efda9793ea04ee6b0249366b9a82fbdb7421101df91ca329f434deee1ec9462"
+    },
+    "templates/constitution-template.md": {
+      "source": "templates/constitution-template.md",
+      "upstreamSha256": "ce7549540fa45543cca797a150201d868e64495fdff39dc38246fb17bd4024b3",
+      "adaptations": "Replace generic sample policies and version placeholders with six project principles, source references and human review guidance.",
+      "adaptedSha256": "dc1a8e794d2e40f5a5a35577555128e31be17401070e3c605d81017545a341f9"
+    },
+    "templates/requirements-checklist.md": {
+      "source": "templates/commands/specify.md",
+      "upstreamSha256": "e3e7595ef13e1f05fd8dd72f794f1f46fe6074beb6abb0602c6ab036312c5a02",
+      "adaptations": "Extract the Specification Quality Checklist from lines 153-186 for read-only review. Replace file creation and command handoffs with nested scenarios, fix regression, plan consistency, constitution and @req checks.",
+      "adaptedSha256": "d4565ceba0bbc6e5af8f237ac2e4b9cb7363c9a639087d76db09ceefe8272d01"
+    },
+    "prompts/specify.md": {
+      "source": "templates/commands/specify.md",
+      "upstreamSha256": "e3e7595ef13e1f05fd8dd72f794f1f46fe6074beb6abb0602c6ab036312c5a02",
+      "adaptations": "Condense to research guidance. Replace command setup, hooks, scripts, numbering, branch and file operations with controller-owned allocation, NEW placeholders, human-confirmed fix classification and nested scenarios. Link the extracted checklist.",
+      "adaptedSha256": "1b2461e01233dceb0a9e21d98a664b18bf1b241416165830da2b48b1c1b6dcde"
+    },
+    "prompts/clarify.md": {
+      "source": "templates/commands/clarify.md",
+      "upstreamSha256": "5260d798c5671deb9ac7e59d6ffdb69b30c26fb28878d3cc25e30fb71cacc734",
+      "adaptations": "Retain the ambiguity scan. Replace setup, hooks, scripts, interactive questioning and direct edits with plan questions and human /sdlc revise feedback.",
+      "adaptedSha256": "8ebcaa2a825e92ab8fb95586a822c446756ab761cc81a86d69b28bc3758429d3"
+    },
+    "prompts/plan.md": {
+      "source": "templates/commands/plan.md",
+      "upstreamSha256": "206a0386d20b3eed4c087a4d9de247a3e7b2b59348bf3c801fc74f63ca2726a5",
+      "adaptations": "Remove command setup, hooks, scripts and agent dispatch. Retain research and design phases with optional text artifacts, requirement references, @req guidance and build-time tasks.",
+      "adaptedSha256": "4630a2b2dff91bbb7acf432a287159f3a4df1321a5138caf362227e02a643ad0"
+    },
+    "prompts/analyze.md": {
+      "source": "templates/commands/analyze.md",
+      "upstreamSha256": "bfd5a822d517f53d155e037535475bf94a6c6a7eeef801503b010832674ca686",
+      "adaptations": "Remove setup, hooks, scripts, task-file checks and interactive remediation. Apply the detection passes to spec and plan only. Check nested scenarios, directive text and approved-text boundaries in a read-only report.",
+      "adaptedSha256": "9d81af2c207bd841432a5be5f97f450a2a47c60238af23db4988fb54ca6af2f8"
+    },
+    "prompts/converge.md": {
+      "source": "templates/commands/converge.md",
+      "upstreamSha256": "4fb017b2869ad02d58aafe272a90077187ce4231f08effee6f340b0f3a07fc16",
+      "adaptations": "Remove setup, hooks, scripts and task-file writes. Use frozen inputs, controller-supplied tasks and @req test evidence. Return gap classifications, a trace and an advisory verdict instead of appending repair tasks.",
+      "adaptedSha256": "6f4ca41c2a765906c9a778919f37c4f7456d4174ed52fc10332adf3d3465d217"
+    }
+  }
+}

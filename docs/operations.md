@@ -395,8 +395,12 @@ JSON
 
 Code-owner review only takes effect once the repository has a `CODEOWNERS` file.
 The included [.github/CODEOWNERS](../.github/CODEOWNERS) covers `.github/`,
-top-level controller modules, tests, and the root dependency manifests and
-TypeScript configuration. It covers only part of the protected paths in
+`.specify/`, `specs/`, top-level controller modules, tests, setup scripts,
+and the root dependency manifests and TypeScript configuration. The policy
+protects the [Spec Kit snapshot](../.specify/NOTICE.md) and constitution
+with `.specify/**`. Ownership of `specs/` requires review under the ruleset
+above, not a blanket prohibition on agent edits. CODEOWNERS covers only part
+of the protected paths in
 [policy.json](../.github/sdlc/policy.json): `.agents/**`, `.vscode/**`, nested
 manifests, instruction files outside `.github/`, and several other protected
 configuration patterns have no matching ownership entry. Those paths remain

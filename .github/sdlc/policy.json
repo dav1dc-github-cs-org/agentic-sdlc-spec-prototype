@@ -12,7 +12,7 @@
   "maxJobCredits": 250,
   "preflight": true,
   "protectedPaths": [
-    ".github/**", ".agents/**", ".vscode/**", "AGENTS.md", "**/AGENTS.md",
+    ".github/**", ".specify/**", ".agents/**", ".vscode/**", "AGENTS.md", "**/AGENTS.md",
     ".npmrc", "**/.npmrc", ".gitmodules", ".gitattributes", "**/.gitattributes",
     "package.json", "**/package.json", "package-lock.json", "**/package-lock.json",
     "npm-shrinkwrap.json", "**/npm-shrinkwrap.json",
