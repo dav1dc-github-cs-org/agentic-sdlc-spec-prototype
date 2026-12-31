@@ -1,0 +1,10 @@
+{
+  "active": {
+    "REQ-012-001": "4263ed6e3f5dc90d1ec7dd163d01ac31984b36dc768f54f484afd5c1b7897644"
+  },
+  "bodyHash": "127e8d815088abdf6fd729c74d506e58f0a228ec27ff6463b89d587fcc08eb56",
+  "planHash": "7fbcf6ac84bad08e97b2e7df2fbad374fe69a7151731a1759569607b0f9f2a01",
+  "retired": {
+    "REQ-012-002": "c84cbfaec7d717995ef810d0723265ccddbd7704fc5a60e28749ec0cb2d27c53"
+  }
+}
