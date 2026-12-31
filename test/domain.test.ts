@@ -60,6 +60,16 @@ test('address uses one exact positive round number', () => {
   }
 });
 
+test('build takes at most one bounded name and never parses as a control', () => {
+  assert.deepEqual(parseCommand('/sdlc build'), { kind: 'build' });
+  for (const name of ['Release-1.2_a', 'x'.repeat(40)]) {
+    assert.deepEqual(parseCommand(`/sdlc build ${name}`), { kind: 'build', name });
+  }
+  for (const name of ['a b', 'x'.repeat(41), 'a/b', 'a\n/sdlc resume', 'a!']) {
+    assert.equal(parseCommand(`/sdlc build ${name}`)?.kind, 'invalid');
+  }
+});
+
 test('a comment that starts with /sdlc but matches no command form returns a fixed usage reason', () => {
   const reason = (text: string) => {
     const command = parseCommand(text);

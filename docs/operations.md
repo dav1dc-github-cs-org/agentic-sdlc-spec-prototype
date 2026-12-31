@@ -1310,6 +1310,19 @@ restoring old state can lose accepted work and cost receipts.
 
 ## Recovery
 
+The [command table](../src/commands.ts) uses the registered kind, command,
+current role and phase. A missing rule denies access. The same rules and
+state checks generate the controls. A plan version, feedback round, amendment
+identity or patch hash must still match at execution. See the
+[command matrix](spec-driven.md#command-and-authority-matrix).
+
+For a build, only a current repository writer can act, including the
+writer in `build.requestedBy`. The issue author has no special access.
+The controller ignores `/sdlc build` from non-writers. On an existing
+record it rejects a writer's `/sdlc build [name]`, even when paused.
+Build intake is separate. Neither new kind accepts amendment decisions,
+requests for amendments, or `/sdlc propose-maintenance`.
+
 Controller runs are serialized. Actions may coalesce pending events; every
 10 minutes the schedule rereads durable state and issue commands. It can also
 be run manually from the Actions tab, optionally for one issue, one
@@ -1340,7 +1353,8 @@ be run manually from the Actions tab, optionally for one issue, one
 - Structured failures are classified using path policy and diagnostic evidence.
   Legacy repair feedback retains its bounded coding path; missing or malformed
   results consume infrastructure attempts.
-- Use `/sdlc retry` only for eligible infrastructure or legacy blocks, or the
+- Use `/sdlc retry` only for eligible infrastructure or legacy blocks, a
+  [spec baseline recheck](#recovery-matrix), or the
   [feedback gate repair](#feedback-troubleshooting) described above.
   Structured approval, maintenance, unsafe-output and other exhausted
   recoveries reject unchanged retries. Do not use GitHub's rerun button on
@@ -1352,13 +1366,13 @@ be run manually from the Actions tab, optionally for one issue, one
   or paused lifecycle, and the reply lists the commands that the state accepts.
   Thus a pause and a resume cannot restart a stage that `/sdlc retry` rejects.
   A pause still works while a task-local recovery waits and other ready work runs.
-- A comment from the requester or a writer that starts with `/sdlc` but matches
+- A comment from an eligible requester or a writer that starts with `/sdlc` but matches
   no command form gets one `Command rejected:` reply with the correct form. The
   controller records the comment and does not read edited comments, so post the
   corrected command as a new comment. The same comment from any other account
   stays an ordinary comment, with no reply and no state write.
 - Before PR publication, if the default branch name changes, use full `/sdlc revise ...`. For scope or
-  protected-path changes, choose a scoped amendment or full revision and approve
+  protected-path changes, choose a scoped amendment (delivery only) or full revision and approve
   the new plan. A trusted-baseline amendment requires a maintainer. Movement outside
   protected paths is adopted as the trusted workflow revision between jobs;
   it does not automatically rebase the candidate branch. Earlier branches remain
@@ -1382,7 +1396,7 @@ your audit needs through a reviewed workflow change.
 
 ### Structured Recovery
 
-The amendment and baseline maintenance routes below apply before publication.
+The amendment and baseline maintenance routes apply only to delivery before publication.
 During PR feedback, these requirements block the round instead. See
 [Feedback Troubleshooting](#feedback-troubleshooting).
 
@@ -1392,16 +1406,46 @@ does not treat these claims as authorization. It checks baseline ownership and
 protected paths, binds records to the original job and commits, and persists
 attempt fingerprints before another job is dispatched.
 
-| Category | Recovery |
-| --- | --- |
-| `transient` | Bounded retry with an earliest retry time of 30 seconds, then exponential backoff |
-| `candidate_defect` | Targeted coding repair within both repair and attempt budgets; a failed test check reports one only for a proven candidate cause, see [Blocked Validation Repairs](#blocked-validation-repairs) |
-| `incomplete_work` | Continue the original registered stage, or execute an explicitly permitted acceptance-preserving coding split; a deterministic check stage reruns an identical input only once |
-| `approval_conflict` | Prepare an amendment only for an already approved plan when no ready work or pending amendment prevents it and the trusted head is current; otherwise wait for a decision |
-| `decision_required` | Use an exact unused option only when the approved plan contains a matching grant; otherwise use the human amendment path |
-| `capability_gap` | Wait for a maintainer prerequisite; do not treat protected paths or missing tools as baseline defects or dispatch maintenance; a secret-scan finding uses this route unless every finding names only staged dependency files |
-| `baseline_defect` | Prepare a separate maintainer patch for the exact diagnosed files; a failed dependency audit uses this route because the policy protects lockfiles |
-| `unsafe_output` | Reject without applying changes or bypassing a gate |
+### Recovery matrix
+
+The numbers are automatic recovery attempts per fingerprint. **J** means
+`maxJobAttempts` (2 here). **R** also requires a remaining repair from
+`maxRepairs` (2 per lifecycle). **Revise** means `/sdlc revise <feedback>`
+by the requester or a writer for delivery and spec changes, or a writer
+only for builds. A revision requires new approval. **Retry** means
+`/sdlc retry` by a writer. **Repair** means a human changes the default
+branch through review. These routes apply after path and scope checks.
+
+| Category | Delivery | Spec change | Build |
+| --- | --- | --- | --- |
+| `transient` | J, backoff; then revise | J, backoff; then revise | J, backoff; then revise |
+| `candidate_defect` | J and R, coding repair; then revise | J and R, approved prose or plan only; then revise | J and R, coding repair; then revise |
+| `incomplete_work` | J, continue or approved split; then revise | J, continue or approved split; then revise | J, continue or approved split; then revise |
+| `approval_conflict` | 0 retries; one eligible amendment proposal for human decision, or revise | 0, block and revise | 0, block and revise |
+| `decision_required` | One use per approved grant; otherwise as for `approval_conflict` | One use per approved grant; otherwise 0, block and revise | One use per approved grant; otherwise 0, block and revise |
+| `capability_gap` | 0, maintainer supplies prerequisite; amend or revise | 0, maintainer supplies prerequisite; revise | 0, maintainer supplies prerequisite; revise |
+| `baseline_defect` | 0 retries; one eligible maintenance proposal, writer publishes by hash; repair, then amend or revise | 0, repair then revise | 0, repair then revise |
+| `unsafe_output` | 0, inspect rejection and revise | 0, inspect rejection and revise | 0, inspect rejection and revise |
+| `spec_defect` | Invalid report, no recovery | 0, revise the proposal | 0, propose a separate spec change issue; revise after merge |
+| `spec_conflict` | Invalid report, no recovery | 0, resolve the feature overlap and revise | 0, revise against the new snapshot |
+| `spec_baseline_defect` | Invalid report, no recovery | 0, block; repair then retry preflight | 0, block; repair then retry preflight |
+
+A baseline retry repeats the registered baseline check. It does not
+authorize a worker to restart a different stage. Before approval, the
+controller reads the current default branch again. If an approved base
+changed, revise instead. A report outside baseline preflight cannot grant
+the retry exception. Only humans repair the constitution. The controller
+generates derived files in a lifecycle. For a human repair, regenerate
+requirements with [`npm run spec:derive`](spec-driven.md#human-spec-edits).
+Do not edit hashes or use maintenance to repair the spec set.
+
+For delivery, only an approved plan with no pending amendment, a current
+trusted head and no ready work qualifies for an automatic amendment.
+An authorized person must decide. The normal job and failure budgets
+apply to proposal jobs and invalid reports. During PR feedback, use only
+the [feedback recovery rules](#feedback-troubleshooting). A writer may
+retry an eligible exhausted feedback gate repair. No retry resets budgets.
+Transient recovery starts at 30 seconds and doubles the delay per attempt.
 
 The scheduled reconciler runs every ten minutes, so backoff is an earliest
 retry time, not a promise of a 30-second restart. Artifact and cost retrieval
@@ -1450,7 +1494,7 @@ plan does not inherit old decisions.
 
 This route is for small, reversible ambiguity, not contradictory hard
 requirements or missing authorization. An ungranted, invalid, or already-used
-choice follows the normal amendment path; before the first plan approval, use
+choice follows the delivery amendment path. For spec changes, builds or before the first plan approval, use
 `/sdlc revise`. A `capability_gap` is different: the controller waits for a
 maintainer to supply the required tooling, permission, or protected-path access.
 It is never reclassified as a baseline defect based on its paths and never

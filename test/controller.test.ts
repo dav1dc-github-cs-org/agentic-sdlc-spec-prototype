@@ -382,6 +382,137 @@ async function specPlan() {
   return { platform, controller: new Controller(platform, policySchema.parse({ ...policy, spec: {} })) };
 }
 
+async function registeredPlan(kind: 'spec_change' | 'build') {
+  const context = await specPlan();
+  if (kind === 'build') context.platform.patch(state => {
+    state.kind = kind;
+    state.spec = undefined;
+    state.branch = branchFor(kind, state.issueNumber, 1);
+    state.build = { requestedBy: 'maintainer', specSha: baseSha, specHash: 'b'.repeat(64), constitutionHash: 'c'.repeat(64),
+      manifestHash: null, grants: [], scope: { added: [], modified: [], retired: [], rework: [] } };
+  });
+  return context;
+}
+
+test('a build requires current write access, not issue authorship or a previous writer identity', async () => {
+  const { platform, controller } = await registeredPlan('build');
+  const current = () => platform.stored!.state;
+  for (const body of ['approve v1', 'revise Change it', 'pause', 'cancel', 'approve']) platform.reply(`/sdlc ${body}`);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  assert.equal(current().approval, undefined);
+  assert.equal(platform.outputs.has('comment:5'), false);
+  assert.match(platform.outputs.get('status')!, /Controls \(build\): `\/sdlc approve v1` \(maintainer\)/);
+  assert.match(platform.outputs.get(`plan:${platform.stored!.state.plan!.hash}`)!, /requested by @maintainer/);
+  platform.canWrite = async () => false;
+  platform.reply('/sdlc approve v1', 'maintainer');
+  await controller.tick(123);
+  assert.equal(current().approval, undefined);
+  platform.canWrite = async actor => actor === 'maintainer';
+  platform.reply('/sdlc approve v1', 'maintainer');
+  await controller.tick(123);
+  assert.equal(current().approval?.commentId, 7);
+  assert.equal(platform.stored!.state.job?.stage, 'decompose');
+});
+
+test('build commands never resume existing paused lifecycles; non-writer build requests are silent', async () => {
+  for (const kind of ['delivery', 'spec_change', 'build'] as const) {
+    const { platform, controller } = kind === 'delivery' ? await planned() : await registeredPlan(kind);
+    platform.reply('/sdlc pause', 'maintainer');
+    await controller.tick(123);
+    const before = platform.raw;
+    platform.reply('/sdlc build');
+    platform.reply('/sdlc build bad name');
+    await controller.tick(123);
+    assert.equal(platform.raw, before);
+    assert.equal(platform.outputs.has('comment:2'), false);
+    assert.equal(platform.outputs.has('comment:3'), false);
+    platform.reply('/sdlc build release-1', 'maintainer');
+    await controller.tick(123);
+    assert.equal(platform.outputs.get('comment:4'), 'Command rejected: Command not valid in this phase.');
+    assert.equal(platform.stored!.state.phase, 'paused');
+    assert.equal(platform.stored!.state.job, undefined);
+  }
+});
+
+test('new kinds stop even task-local conflicts without offering an amendment or running maintenance', async () => {
+  for (const kind of ['spec_change', 'build'] as const) {
+    for (const category of ['approval_conflict', 'decision_required', 'baseline_defect', 'spec_defect', 'spec_conflict'] as const) {
+      const { platform, controller } = await registeredPlan(kind);
+      platform.patch(state => {
+        state.approval = approvePlan({ phase: state.phase, plan: state.plan, version: 1, authorized: true,
+          actor: 'maintainer', commentId: 99, at: '2026-09-08T12:00:00Z' });
+        state.phase = 'coding';
+        state.tasks = ['first', 'second'].map(id => ({ id, title: id, description: id, dependsOn: [], acceptance: ['Pass'], completed: false }));
+      });
+      await controller.tick(123);
+      const job = platform.stored!.state.job!;
+      const paths = [category === 'baseline_defect' ? '.specify/memory/constitution.md' : 'specs/012-notes/spec.md'];
+      platform.finish({ outcome: 'blocked', blocker: { category, scope: 'task', paths,
+        constraint: 'Conflicting requirements', diagnostics: [], remedies: ['Review'] } });
+      await controller.tick(123);
+      const count = platform.dispatched.length;
+      assert.equal(platform.stored!.state.phase, 'blocked');
+      assert.equal(platform.stored!.state.amendment, undefined);
+      assert.equal(platform.stored!.state.maintenanceRecovery, undefined);
+      const comment = platform.outputs.get(`recovery:${job.id}`)!;
+      assert.match(comment, /\/sdlc revise/);
+      if (kind === 'build' && category === 'spec_defect') assert.match(comment, /Proposed spec change issue: Conflicting requirements/);
+      if (category === 'spec_conflict') assert.match(comment, /012-notes/);
+      for (const command of ['amend', 'amend Replace scope', 'approve-amendment v2', 'reject-amendment v2',
+        `propose-maintenance ${job.id} ${'a'.repeat(64)}`, 'retry']) platform.reply(`/sdlc ${command}`, 'maintainer');
+      await controller.tick(123);
+      for (let id = 1; id <= 4; id++) assert.match(platform.outputs.get(`comment:${id}`)!, /\/sdlc revise/);
+      assert.match(platform.outputs.get('comment:5')!, /Maintenance is not supported/);
+      assert.equal(platform.maintenancePublished, 0);
+      assert.equal(platform.dispatched.length, count);
+      assert.equal(platform.stored!.state.phase, 'blocked');
+      assert.doesNotMatch(platform.outputs.get('status')!, /\/sdlc (amend|propose-maintenance|retry)/);
+    }
+  }
+});
+
+test('only a writer can repeat failed spec baseline preflight on the repaired default branch', async () => {
+  for (const kind of ['spec_change', 'build'] as const) {
+    const { platform, controller } = await registeredPlan(kind);
+    platform.patch(state => {
+      state.plan = undefined;
+      state.phase = 'preflighting';
+      state.preflight = { kind: 'baseline', sourceSha: baseSha, resumePhase: 'researching' };
+    });
+    await controller.tick(123);
+    const first = platform.stored!.state.job!;
+    platform.finish({ kind, outcome: 'blocked', summary: 'Missing constitution: .specify/memory/constitution.md',
+      blocker: { category: 'spec_baseline_defect', scope: 'repository', paths: ['.specify/memory/constitution.md'],
+        constraint: 'Missing constitution', diagnostics: [], remedies: ['Restore'] } });
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    assert.match(platform.outputs.get('status')!, /human must repair the default branch[\s\S]+\/sdlc retry/);
+    assert.equal(platform.stored!.state.recoveries![0]!.attempts, 0);
+    platform.reply('/sdlc retry');
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    platform.baselineSha = 'e'.repeat(40);
+    platform.reply('/sdlc retry', 'maintainer');
+    platform.saveFailure = new Error('Lost state write');
+    await assert.rejects(controller.tick(123), /Lost state write/);
+    platform.saveFailure = undefined;
+    await controller.tick(123);
+    const next = platform.stored!.state.job!;
+    assert.notEqual(next.id, first.id);
+    assert.equal(next.purpose, 'baseline_preflight');
+    assert.equal(next.probeSha, platform.baselineSha);
+    assert.equal(next.inputSha, platform.baselineSha);
+    platform.finish({ kind, jobId: first.id, inputSha: baseSha });
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.phase, 'preflighting');
+    platform.finish({ kind });
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.recoveries![0]!.status, 'resolved');
+    assert.equal(platform.stored!.state.phase, 'researching');
+  }
+});
+
 test('stale and unauthorized approvals cannot take locks, and a rejected revision check releases them', async () => {
   const { platform, controller } = await specPlan();
   platform.reply('/sdlc approve v1', 'outsider');
