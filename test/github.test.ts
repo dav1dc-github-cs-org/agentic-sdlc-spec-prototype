@@ -12,6 +12,7 @@ import { branchFor, createLifecycle, recordChange, startJob, type Lifecycle } fr
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { reconcileLocks, releaseLock, withFeatureLocks } from '../src/locks.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
+import { registerFrozenBuild } from './fixtures/build.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const baseSha = 'a'.repeat(40);
@@ -456,8 +457,7 @@ test('version transitions keep the correct branch identity for each lifecycle, i
     if (kind === 'spec_change') assert.equal(state.branch, 'agentic/spec-123-v1');
     if (kind === 'build') assert.equal(state.branch, 'agentic/build-123-v1');
     if (kind === 'spec_change') state.spec = { changeType: 'feature', features: ['123'], allocation: {} };
-    if (kind === 'build') state.build = { specSha: baseSha, specHash: digest('spec'), constitutionHash: digest('constitution'),
-      manifestHash: null, scope: { added: ['REQ-123-001'], modified: [], retired: [], rework: [] }, requestedBy: 'writer', grants: [] };
+    if (kind === 'build') registerFrozenBuild(state);
     const { github } = stateStorage(state);
     const record = (await github.load(123))!;
     const roundTrip = async (expectedVersion: number) => {
@@ -717,6 +717,7 @@ test('only positive check jobs for the registered kind can authenticate a pass l
       state.target = target;
       state.phase = stage === 'scan' ? 'scanning' : 'validating';
       state.evidence = [];
+      if (kind === 'build') registerFrozenBuild(state);
       const job = startJob(state, stage, '2026-09-08T12:00:00Z');
       const names = ['SDLC Check Result', 'prepare', ...target ? ['source / source'] : [], ...checks];
       let jobs = names.map(name => ({ name, conclusion: 'success' }));

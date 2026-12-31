@@ -4,6 +4,7 @@ import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
 import { assertSourceConstitution, baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath,
   maintenanceForbidden, mergeSnapshots, validateChanges, validateSpecCandidate } from './changes.ts';
+import { BuildRefusal, SpecBaselineDefect, type BuildBaseline } from './build.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
 import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
@@ -15,7 +16,7 @@ import { RetryablePlatformError, type Baseline, type Comment, type Issue, type P
 import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 import { checkJobs, isCheck, profileFor } from './profiles.ts';
-import { requirementsSchema, specFeature } from './spec.ts';
+import { buildManifestPath, constitutionPath, maxSpecFiles, requirementsSchema, specFeature } from './spec.ts';
 import { ProposalError, type ProposalBase } from './spec-proposal.ts';
 
 export function workerFile(job: Pick<Job, 'stage'>): string {
@@ -313,6 +314,53 @@ export class GitHub implements Platform {
       base.specs[feature] = await read(`${directory}/spec.md`);
     }
     return base;
+  }
+
+  async buildBaseline(base: Baseline): Promise<BuildBaseline> {
+    const policy = this.policy;
+    if (!policy.spec) throw new BuildRefusal('Build refused: spec mode is not enabled.');
+    const source = await this.sourceFiles(base.sha);
+    const control = this.target ? (await this.tree(base.controlSha!, this.controlApi, this.control)).files : source;
+    const files = new Map<string, string>();
+    const tests = new Map<string, string>();
+    let remaining = policy.spec.maxSpecBytes;
+    let count = 0;
+    for (const [path, entry] of source) {
+      const spec = path === 'specs' || path.startsWith('specs/');
+      const snapshot = spec || path === constitutionPath || path === buildManifestPath;
+      if (entry.type === 'tree' && path !== constitutionPath && path !== buildManifestPath) continue;
+      if (!snapshot && !isTestPath(path, policy)) continue;
+      if (entry.type !== 'blob' || !entry.sha || entry.mode !== '100644' && (snapshot || entry.mode !== '100755') ||
+          entry.size === undefined || entry.size > maxStateBytes) {
+        if (snapshot) throw new SpecBaselineDefect('file-mode-or-size');
+        throw new BuildRefusal('Build refused: cannot inspect a baseline test file.');
+      }
+      if (spec && (++count > maxSpecFiles || (remaining -= entry.size) < 0)) throw new SpecBaselineDefect('spec-size');
+      const { data } = await this.api.git.getBlob({ ...this.scope, file_sha: entry.sha });
+      const bytes = Buffer.from(data.content, 'base64');
+      if (data.encoding !== 'base64' || bytes.length !== entry.size || data.sha !== entry.sha) {
+        throw new Error('Incomplete build input blob');
+      }
+      try {
+        const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+        if (snapshot) files.set(path, text);
+        if (isTestPath(path, policy)) tests.set(path, text);
+      } catch (error) {
+        if (!(error instanceof TypeError)) throw error;
+        if (snapshot) throw new SpecBaselineDefect('invalid-utf8');
+        throw new BuildRefusal('Build refused: cannot decode a baseline test file.');
+      }
+    }
+    return { sha: base.sha, policy, source, control, files, tests, isAncestor: async sha => {
+      if (sha === base.sha) return true;
+      try {
+        const { data } = await this.api.repos.compareCommitsWithBasehead({ ...this.scope, basehead: `${sha}...${base.sha}` });
+        return data.status === 'ahead' && data.merge_base_commit.sha === sha;
+      } catch (error) {
+        if (missing(error)) return false;
+        throw error;
+      }
+    } };
   }
 
   private async integrationTree(state: Lifecycle) {
@@ -672,9 +720,9 @@ export class GitHub implements Platform {
     return { runnerMs, ...decodeCostArchive(new Uint8Array(response.data as ArrayBuffer)) };
   }
 
-  private async tree(sha: string) {
-    const { data: commit } = await this.api.git.getCommit({ ...this.scope, commit_sha: sha });
-    const { data } = await this.api.git.getTree({ ...this.scope, tree_sha: commit.tree.sha, recursive: '1' });
+  private async tree(sha: string, api = this.api, scope = this.scope) {
+    const { data: commit } = await api.git.getCommit({ ...scope, commit_sha: sha });
+    const { data } = await api.git.getTree({ ...scope, tree_sha: commit.tree.sha, recursive: '1' });
     if (data.truncated) throw new Error('Repository tree is too large for this prototype');
     return { sha: commit.tree.sha, files: new Map(data.tree.map(item => [item.path!, item])) };
   }

@@ -67,7 +67,10 @@ export function commandRefusal(state: Lifecycle, command: Operation, role: Role,
   if (command === 'build') return 'Command not valid in this phase.';
   if (profile.writerOnly && role !== 'maintainer') return 'Only repository maintainers can control a build.';
   if (role === 'other') return 'only the requester or a repository maintainer can control this lifecycle.';
-  if (state.build && !('scope' in state.build) && command !== 'cancel') return 'Build not yet supported.';
+  if (state.build && !('scope' in state.build) && command !== 'cancel' && command !== 'revise') {
+    if (command === 'retry' && state.build.failure === 'spec_baseline_defect') return;
+    return 'No frozen build. Use `/sdlc revise <feedback>`.';
+  }
   const unavailable = !profile.amendments && unsupported(command);
   if (unavailable) return unavailable;
   if (state.publishIntent && command !== 'cancel') return 'Publication is incomplete. Wait for the controller to finish the pull request.';

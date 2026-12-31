@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { PlanPolicy, SpecProposal, SpecState } from './contracts.ts';
+import type { FrozenBuild, PlanPolicy, SpecProposal, SpecState } from './contracts.ts';
 
 export type Phase =
   | 'researching' | 'awaiting_approval' | 'decomposing' | 'coding'
@@ -15,6 +15,7 @@ export interface Plan {
   specProposal?: SpecProposal;
   changeType?: SpecState['changeType'];
   fix?: SpecState['fix'];
+  buildHash?: string;
 }
 
 export interface Approval {
@@ -65,8 +66,19 @@ function ordered(value: unknown): unknown {
 
 export function planHash(plan: Omit<Plan, 'hash'>): string {
   return digest({ version: plan.version, body: plan.body, ...(plan.policy ? { policy: ordered(plan.policy) } : {}),
+    ...(plan.buildHash ? { buildHash: plan.buildHash } : {}),
     ...(plan.specProposal ? { specProposal: ordered(plan.specProposal) } : {}),
     ...(plan.changeType ? { changeType: plan.changeType } : {}), ...(plan.fix ? { fix: ordered(plan.fix) } : {}) });
+}
+
+// Grants become effective only after approval. The proposed paths are already part of the hashed plan policy.
+export function buildHash({ grants: _grants, ...inputs }: FrozenBuild): string {
+  return digest(ordered(inputs));
+}
+
+export function matchesBuildPlan(build: FrozenBuild, plan: Plan): boolean {
+  return !!build.controlConstitutionHash && !!build.requirements && plan.buildHash === buildHash(build) &&
+    digest(ordered(plan.policy?.requirements ?? [])) === digest(ordered(build.requirements));
 }
 
 export function makePlan(body: string, previousVersion: number, policy?: PlanPolicy, specProposal?: SpecProposal,

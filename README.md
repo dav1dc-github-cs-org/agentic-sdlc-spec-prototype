@@ -20,7 +20,7 @@ intake starts only the `delivery` profile shown below. In spec mode, the same
 label starts a `spec_change` lifecycle. It always runs a baseline preflight with
 the spec check, even when `policy.preflight` is off or omitted. That preflight
 runs no code scan and no coverage measurement. The separate build label
-registers a blocked `build` request in spec mode. An issue with both
+starts a [build freeze](docs/spec-driven.md#build) in spec mode. An issue with both
 configured labels gets one refusal comment and no lifecycle.
 
 ```mermaid
@@ -181,10 +181,12 @@ See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 
 In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)
 uses `agentic-SDLC-build` by default. A writer must apply the configured
-label. The controller records the request and takes the build lock. It
-then stops in `blocked` with **Build not yet supported.** No build job
-runs. A writer can use `/sdlc cancel` to release the lock. The committed
-policy does not enable spec mode.
+label. The controller locks the build and checks the full spec, manifest,
+constitutions and baseline tests before any job. A partial build leaves
+other features in debt. Review the snapshot, scope, test grants and plan
+hash before `/sdlc approve vN`. Use `/sdlc revise <feedback>` for a new
+freeze or `/sdlc cancel` to release the lock. Build execution and release
+publication are not complete. The committed policy does not enable spec mode.
 
 For a [spec change](docs/spec-driven.md#spec-change), check the request type,
 fix classification, requirement text, scenarios, and controller hashes before

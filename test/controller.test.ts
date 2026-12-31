@@ -5,16 +5,17 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
-import { Controller, RetryablePlatformError, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
+import { Controller, RetryablePlatformError, type Baseline, type Comment, type Platform, type RecordState, type Run } from '../src/controller.ts';
+import { frozenBuild, staleBuild, type BuildBaseline } from '../src/build.ts';
 import { costSchema, lifecycleSchema, migrateLifecycle, policySchema, type Change, type Cost, type FeedbackThread, type Intake,
   type Policy, type Report, type Verdict } from '../src/contracts.ts';
 import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
-import { acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, branchFor, createLifecycle,
+import { acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertJobAuthorization, branchFor, createLifecycle,
   currentBaselineCoverage, resolvedRequirements, startJob, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import type { LockOwner } from '../src/locks.ts';
 import { approvePlan, makePlan, planHash } from '../src/domain.ts';
 import { fileDigest } from '../src/dependencies.ts';
-import { requirementHash, requirementsSchema } from '../src/spec.ts';
+import { buildManifestPath, checkSpecSnapshot, constitutionPath, requirementHash, requirementsSchema, type BuildManifest } from '../src/spec.ts';
 import type { ProposalBase } from '../src/spec-proposal.ts';
 import { validateRequirementCoverage } from '../src/recovery.ts';
 import { SourceConstitutionChanged } from '../src/changes.ts';
@@ -72,6 +73,19 @@ class FakePlatform implements Platform {
   async comments() { this.calls.comments += 1; return this.messages; }
   async canWrite(actor: string) { this.calls.canWrite += 1; return actor === 'maintainer'; }
   async baseline() { return { branch: 'main', sha: this.baselineSha }; }
+  builds = new Map<string, BuildBaseline>();
+  async buildBaseline(base: Baseline): Promise<BuildBaseline> {
+    if (!this.builds.has(base.sha)) {
+      const files = new Map([[constitutionPath, 'Constitution']]);
+      for (const name of ['spec.md', 'plan.md', 'requirements.json']) {
+        files.set(`specs/012-read-note/${name}`, readNote(name));
+      }
+      const source = new Map([[constitutionPath, { mode: '100644', type: 'blob', sha: baseSha }]]);
+      this.builds.set(base.sha, { sha: base.sha, files, source, control: new Map(source), tests: new Map(),
+        policy: specPolicy, isAncestor: async () => true });
+    }
+    return this.builds.get(base.sha)!;
+  }
   async baselineTests() { return this.immutableTests; }
   async proposalBase(_sha: string, _features: string[], _frozenSha?: string): Promise<ProposalBase> {
     return { featureCount: 2, requirements: { '012': requirementsSchema.parse(JSON.parse(readNote('requirements.json'))),
@@ -393,20 +407,27 @@ async function specPlan() {
 }
 
 async function registeredPlan(kind: 'spec_change' | 'build') {
-  const { platform } = await planned();
-  platform.patch(state => {
-    state.kind = kind;
-    state.branch = branchFor(kind, state.issueNumber, 1);
-    if (kind === 'spec_change') state.spec = { changeType: 'feature', features: ['012'], allocation: {} };
-    else state.build = { requestedBy: 'maintainer', specSha: baseSha, specHash: 'b'.repeat(64), constitutionHash: 'c'.repeat(64),
-      manifestHash: null, grants: [], scope: { added: [], modified: [], retired: [], rework: [] } };
-  });
-  return { platform, controller: new Controller(platform, specPolicy) };
+  if (kind === 'spec_change') {
+    const { platform } = await planned();
+    platform.patch(state => {
+      state.kind = kind;
+      state.branch = branchFor(kind, state.issueNumber, 1);
+      state.spec = { changeType: 'feature', features: ['012'], allocation: {} };
+    });
+    return { platform, controller: new Controller(platform, specPolicy) };
+  }
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, specPolicy);
+  await controller.tick(123, buildEvent(platform));
+  platform.finish({ plan: 'Implement the frozen build.' });
+  await controller.tick(123);
+  return { platform, controller };
 }
 
 test('a stored comment build needs an open issue, not a label, even during publication recovery', async () => {
   const { platform, controller } = await registeredPlan('build');
   platform.input.labeled = false;
+  platform.locks.get('locks/build.json')!.owner.intake = 'comment';
   platform.patch(state => { state.intake = 'comment'; });
   await controller.tick(123);
   await controller.tick(123);
@@ -4089,6 +4110,200 @@ function buildEvent(platform: FakePlatform): Intake {
   return { ...intake(platform), label: specPolicy.spec!.build.label };
 }
 
+const buildPermissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+const readerRecord = requirementsSchema.parse(JSON.parse(readNote('requirements.json')));
+const manifest: BuildManifest = { built: readerRecord.active,
+  features: { '012': { bodyHash: readerRecord.bodyHash, planHash: readerRecord.planHash } },
+  planHash: 'b'.repeat(64), scope: { added: [], modified: [], retired: [], rework: [] },
+  specHash: 'c'.repeat(64), specSha: 'c'.repeat(40), toolVersions: {}, trace: {} };
+const mixedPath = 'test/reader.test.ts';
+const mixed = `// @req REQ-012-002
+test('REQ-012-002 old text', () => {});
+test('unrelated', () => {});`;
+const retirement = JSON.stringify({ ...manifest, built: { ...readerRecord.active, ...readerRecord.retired } });
+
+async function buildInput(platform: FakePlatform, sha = baseSha) {
+  const inputs = await platform.buildBaseline({ branch: 'main', sha });
+  const files = new Map(inputs.files);
+  const tests = new Map(inputs.tests);
+  const baseline = { ...inputs, files, tests };
+  platform.builds.set(sha, baseline);
+  return baseline;
+}
+
+test('every build validates the whole snapshot before any job; only a writer can retry a repaired baseline', async () => {
+  for (const [, enabled] of specSwitches) {
+    const platform = new FakePlatform();
+    const controller = new Controller(platform, enabled);
+    const input = await buildInput(platform);
+    input.files.set('specs/013-unselected/spec.md', 'Invalid');
+    platform.input.body = '### Feature list\n12';
+    await controller.tick(123, buildEvent(platform));
+    assert.match(platform.outputs.get('status')!, /spec_baseline_defect.*human must repair/);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+    platform.baselineSha = 'b'.repeat(40);
+    platform.reply('/sdlc retry');
+    await controller.tick(123);
+    assert.equal(platform.dispatched.length, 0);
+    platform.reply('/sdlc retry', 'maintainer');
+    await controller.tick(123);
+    assert.equal(frozenBuild(platform.stored!.state).specSha, platform.baselineSha);
+    assert.equal(platform.dispatched[0]!.stage, enabled.preflight ? 'scan' : 'research');
+    assert.equal(platform.locks.size, 1);
+    assert.equal(platform.maintenancePublished, 0);
+  }
+});
+
+test('invalid provenance, no debt, and impossible or oversized test grants stop before dispatch', async () => {
+  for (const [reason, message] of [
+    ['malformed', /manifest-schema/], ['unrelated', /manifest-ancestry/], ['empty', /scope is empty/],
+    ['protected', /split the protected test/], ['oversized', /restrict the scope by feature/],
+  ] as const) {
+    const platform = new FakePlatform();
+    const input = await buildInput(platform);
+    input.files.set(buildManifestPath, reason === 'malformed' ? '{}' : reason === 'protected' || reason === 'oversized' ?
+      retirement : JSON.stringify(manifest));
+    if (reason === 'unrelated') input.isAncestor = async () => false;
+    if (reason === 'protected') input.tests.set('test/../reader.test.ts', mixed);
+    if (reason === 'oversized') {
+      for (let n = 0; n < 60; n++) input.tests.set(`test/${'a'.repeat(220)}${n}.test.ts`, mixed);
+      const markdown = input.files.get('specs/012-read-note/spec.md')!;
+      const block = markdown.slice(markdown.indexOf('#### REQ'), markdown.indexOf('## Success'));
+      const extra = Array.from({ length: 25 }, (_, n) => block.replace('REQ-012-001', `REQ-012-${n + 100}`)).join('');
+      input.files.set('specs/012-read-note/spec.md', markdown.replace(block, block + extra));
+      const derived = checkSpecSnapshot(input.files, specPolicy.spec!, { base: input.files, derive: true });
+      assert.deepEqual(derived.issues, []);
+      for (const [path, value] of derived.derived) input.files.set(path, value);
+    }
+    const controller = new Controller(platform, specPolicy);
+    await controller.tick(123, buildEvent(platform));
+    await controller.tick(123);
+    assert.match(platform.outputs.get('status')!, message);
+    assert.equal(platform.dispatched.length, 0);
+    assert.equal(platform.stored!.state.phase, 'blocked');
+  }
+});
+
+test('mixed retirements require an exact writer-approved grant; a revision retires the first plan and its authority', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, specPolicy);
+  const input = await buildInput(platform);
+  input.files.set(buildManifestPath, retirement);
+  input.tests.set(mixedPath, mixed);
+  input.tests.set('test/clean.test.ts', mixed.split('\ntest(\'unrelated')[0]!);
+  await controller.tick(123, buildEvent(platform));
+  assert.deepEqual(frozenBuild(platform.stored!.state).conflicts, [mixedPath]);
+  platform.finish({ plan: 'Remove the old behavior.' });
+  await controller.tick(123);
+  assert.match(planComment(platform), /REQ-012-002 \| retired/);
+  assert.match(planComment(platform), /Test conflicts: test\/reader.test.ts/);
+  platform.reply('/sdlc approve v1', 'maintainer');
+  await controller.tick(123);
+  assert.match(platform.outputs.get('comment:1')!, /Grant each mixed test/);
+  assert.equal(platform.stored!.state.approval, undefined);
+  platform.reply('/sdlc revise Grant the mixed file', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.plan, undefined);
+  platform.finish({ plan: 'Remove the old behavior.', planPolicy: { ...buildPermissions, mutableTests: [mixedPath] } });
+  await controller.tick(123);
+  const proposed = platform.stored!.state;
+  assert.equal(proposed.plan!.version, 2);
+  assert.deepEqual(proposed.build!.grants, []);
+  assert.deepEqual(proposed.plan!.policy!.requirements, [{ id: 'REQ-012-002', hash: readerRecord.retired['REQ-012-002'] }]);
+  platform.reply('/sdlc approve v1', 'maintainer');
+  platform.reply('/sdlc approve v2');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.approval, undefined);
+  platform.reply('/sdlc approve v2', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.approval!.planHash, proposed.plan!.hash);
+  assert.deepEqual(platform.stored!.state.build!.grants, [mixedPath]);
+  assert.equal(platform.stored!.state.job!.stage, 'decompose');
+});
+
+test('a build rejects agent replacement references, unregistered grants, and changes after the plan was hashed', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, specPolicy);
+  await controller.tick(123, buildEvent(platform));
+  for (const proposal of [{ requirements: [] }, { mutableTests: ['test/missing.test.ts'] }]) {
+    platform.finish({ plan: 'Invalid', planPolicy: { ...buildPermissions, ...proposal } });
+    await controller.tick(123);
+    assert.equal(platform.stored!.state.plan, undefined);
+  }
+  assert.match(platform.stored!.state.error!, /editable baseline test/);
+  const planned = await registeredPlan('build');
+  planned.platform.patch(state => { state.plan!.policy!.mutableTests = [mixedPath]; });
+  planned.platform.reply('/sdlc approve v1', 'maintainer');
+  await planned.controller.tick(123);
+  assert.match(planned.platform.outputs.get('comment:1')!, /integrity/);
+  assert.equal(planned.platform.stored!.state.approval, undefined);
+});
+
+test('approval compares all frozen inputs before adopting the base, and a revision freezes again', async () => {
+  for (const change of ['spec', 'control', 'source', 'manifest', 'code'] as const) {
+    const { platform, controller } = await registeredPlan('build');
+    const before = platform.stored!.state;
+    assert.ok(planComment(platform).includes(baseSha));
+    assert.ok(planComment(platform).includes(before.plan!.hash));
+    assert.match(planComment(platform), /REQ-012-001 \| added \| The reader must show the saved note/);
+    platform.baselineSha = 'b'.repeat(40);
+    const inputs = await buildInput(platform, platform.baselineSha);
+    if (change === 'spec') {
+      const path = 'specs/012-read-note/plan.md';
+      inputs.files.set(path, inputs.files.get(path)! + '\nNew design.\n');
+      const result = checkSpecSnapshot(inputs.files, specPolicy.spec!, { base: inputs.files, derive: true });
+      assert.deepEqual(result.issues, []);
+      for (const [path, value] of result.derived) inputs.files.set(path, value);
+    } else if (change === 'manifest') inputs.files.set(buildManifestPath, retirement);
+    else if (change !== 'code') {
+      inputs[change] = new Map([[constitutionPath, { type: 'blob', sha: platform.baselineSha, mode: '100644' }]]);
+      platform.trustedChange = true;
+    }
+    platform.reply('/sdlc approve v1', 'maintainer');
+    await controller.tick(123);
+    const after = platform.stored!.state;
+    assert.equal(frozenBuild(after).specSha, baseSha);
+    if (change === 'code') {
+      assert.equal(after.approval!.planHash, before.plan!.hash);
+      assert.equal(after.baseSha, platform.baselineSha);
+      assert.equal(after.headSha, platform.baselineSha);
+      assert.equal(after.job!.specSha, baseSha);
+    } else {
+      assert.deepEqual([after.phase, after.error, after.approval, after.baseSha, after.headSha],
+        ['blocked', staleBuild, undefined, baseSha, baseSha]);
+      platform.reply('/sdlc revise Use the new snapshot', 'maintainer');
+      await controller.tick(123);
+      assert.equal(frozenBuild(platform.stored!.state).specSha, platform.baselineSha);
+      assert.equal(platform.stored!.state.job!.stage, 'research');
+    }
+  }
+});
+
+test('build preflight keeps coverage, rejects stale jobs, and stops if the snapshot changes before result acceptance', async () => {
+  const platform = new FakePlatform();
+  const controller = new Controller(platform, specPreflightPolicy);
+  await controller.tick(123, buildEvent(platform));
+  const state = platform.stored!.state;
+  assert.equal(state.job!.purpose, 'baseline_preflight');
+  assert.equal(state.job!.specHash, frozenBuild(state).specHash);
+  for (const stale of [{ specSha: 'e'.repeat(40) }, { specHash: 'f'.repeat(64) }, { specHash: undefined }]) {
+    const job = { ...state.job!, runId: 1, ...stale };
+    assert.throws(() => assertJobAuthorization(state, job), /Stale/);
+    assert.throws(() => assertCurrentResult({ ...state, job }, job.id, baseSha, 1), /Stale/);
+  }
+  platform.finish({ kind: 'build', baselineCoverage: { lines: 91, branches: 82 } });
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.baselineCoverage!.lines, 91);
+  assert.equal(platform.stored!.state.job!.stage, 'research');
+  platform.finish({ plan: 'Obsolete' });
+  platform.baselineSha = 'd'.repeat(40);
+  (await buildInput(platform, platform.baselineSha)).files.set(buildManifestPath, retirement);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.error, staleBuild);
+  assert.equal(platform.stored!.state.plan, undefined);
+  assert.equal(platform.stored!.state.resumePhase, undefined);
+});
+
 test('only a matching, authorized build event can acquire the lock in spec mode', async () => {
   for (const actor of ['requester', 'outsider', 'maintainer']) {
     const platform = new FakePlatform();
@@ -4110,13 +4325,13 @@ test('only a matching, authorized build event can acquire the lock in spec mode'
     await controller.tick(123, { ...buildEvent(platform), actor });
     assert.equal((await platform.load())?.state.kind, actor === 'maintainer' ? 'build' : undefined);
     assert.equal(platform.locks.size, actor === 'maintainer' ? 1 : 0);
-    assert.deepEqual(platform.dispatched, []);
+    assert.deepEqual(platform.dispatched.map(job => job.stage), actor === 'maintainer' ? ['research'] : []);
   }
 });
 
-test('a build uses the original snapshot, stops before preflight and permits only writer cancellation', async () => {
+test('a build uses the original issue snapshot and requires writer revision after an edit', async () => {
   const platform = new FakePlatform();
-  platform.input.body = '### Release name\n\nv1.0\n\n### Feature list\n\n12, 15';
+  platform.input.body = '### Release name\n\nv1.0\n\n### Feature list\n\n12';
   const event = buildEvent(platform);
   platform.input.body = 'Changed after labeling';
   const controller = new Controller(platform, specPreflightPolicy);
@@ -4126,13 +4341,12 @@ test('a build uses the original snapshot, stops before preflight and permits onl
   assert.equal(state.requester, 'maintainer');
   assert.equal(state.branch, 'agentic/build-123-v1');
   assert.equal(state.request, `${event.title}\n\n${event.body}`);
-  assert.deepEqual(state.build, { requestedBy: 'maintainer', name: 'v1.0', features: ['012', '015'], grants: [] });
+  assert.deepEqual(frozenBuild(state).features, ['012']);
+  assert.equal(state.build!.name, 'v1.0');
   assert.equal(state.phase, 'blocked');
-  assert.equal(state.preflight, undefined);
-  assert.match(platform.outputs.get('status')!, /Build not yet supported\./);
-  assert.match(platform.outputs.get('status')!, /Controls \(build\): `\/sdlc cancel` \(maintainer\)\.$/);
+  assert.match(platform.outputs.get('status')!, /Issue text changed/);
   platform.reply('/sdlc cancel', 'requester');
-  platform.reply('/sdlc revise New scope', 'maintainer');
+  platform.reply('/sdlc revise New scope', 'requester');
   platform.reply('/sdlc retry', 'maintainer');
   await controller.tick(123, event);
   assert.equal(platform.stored!.state.phase, 'blocked');
@@ -4151,7 +4365,7 @@ test('a label build survives later ticks until closure or removal of the build l
     const event = buildEvent(platform);
     await controller.tick(123, event);
     await controller.tick(123);
-    assert.equal(platform.stored!.state.phase, 'blocked');
+    assert.equal(platform.stored!.state.phase, 'researching');
     if (close) platform.input.open = false;
     else {
       platform.input.labeled = true;
@@ -4194,10 +4408,11 @@ test('an interrupted lock create reuses the recorded writer and request on a lat
   const restart = new Controller(platform, specPolicy);
   await restart.tick(123, { ...event, actor: 'other', body: '### Release name\nchanged' });
   await restart.tick(123);
-  assert.deepEqual(platform.stored!.state.build, { requestedBy: 'maintainer', grants: [] });
+  assert.equal(frozenBuild(platform.stored!.state).requestedBy, 'maintainer');
+  assert.equal(platform.stored!.state.build!.name, undefined);
   assert.deepEqual(platform.stored!.state.locks?.acquired, ['locks/build.json']);
   assert.deepEqual([...platform.outputs.keys()], ['status']);
-  assert.deepEqual(platform.dispatched, []);
+  assert.deepEqual(platform.dispatched.map(job => job.stage), ['research']);
 });
 
 for (const [setting, controllerPolicy] of specSwitches) {

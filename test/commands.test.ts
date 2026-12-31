@@ -7,6 +7,7 @@ import { makePlan, type Command, type Phase } from '../src/domain.ts';
 import { assertJobAuthorization, branchFor, createLifecycle, startJob, type LifecycleKind } from '../src/lifecycle.ts';
 import { lifecycleKinds } from '../src/profiles.ts';
 import { recoveryGuidance, routeRecovery } from '../src/recovery.ts';
+import { registerFrozenBuild } from './fixtures/build.ts';
 
 const policy = policySchema.parse({ ...JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')), spec: {},
   prFeedback: { autoRound: false, sources: ['copilot_review'], maxRounds: 2, resolveFixedBotThreads: false } });
@@ -20,7 +21,7 @@ function commandState(kind: LifecycleKind) {
   const state = createLifecycle(123, 'author', 'Request', sha, 'main', sha, undefined,
     kind === 'spec_change' ? kind : 'delivery');
   if (kind === 'build') {
-    state.kind = kind;
+    registerFrozenBuild(state);
     state.branch = branchFor(kind, 123, 1);
   }
   return state;

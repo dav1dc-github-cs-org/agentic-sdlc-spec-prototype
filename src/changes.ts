@@ -150,8 +150,8 @@ export function constitutionHash(files: Snapshot, policy: Policy): string {
 
 export class SourceConstitutionChanged extends Error {}
 
-export function assertSourceConstitution(frozen: Snapshot, base: Snapshot, policy: Policy): void {
-  if (constitutionHash(frozen, policy) !== constitutionHash(base, policy)) {
+export function assertSourceConstitution(frozen: Snapshot | string, base: Snapshot, policy: Policy): void {
+  if ((typeof frozen === 'string' ? frozen : constitutionHash(frozen, policy)) !== constitutionHash(base, policy)) {
     throw new SourceConstitutionChanged('The source constitution changed; use /sdlc revise');
   }
 }
