@@ -3,15 +3,170 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { costSchema, lifecycleSchema, migrateLifecycle, parseIntakeEvent, planPolicySchema, policySchema, reportSchema, resolvePolicy,
-  workerReportSchema } from '../src/contracts.ts';
+import { assertReportFor, costSchema, lifecycleSchema, migrateLifecycle, parseIntakeEvent, planPolicySchema, policySchema,
+  reportSchema, requirementIdSchema, resolvePolicy, withinSpecBudget, workerReportSchema, type SpecProposal } from '../src/contracts.ts';
 import { assessChanges, describeCapabilities, mergeSnapshots, validateChanges } from '../src/changes.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
-import { createLifecycle } from '../src/lifecycle.ts';
+import { branchFor, createLifecycle, createTaskIssues, startJob, type Lifecycle } from '../src/lifecycle.ts';
+import { enterPreflight, requirementChange, routeRecovery, validateRequirementCoverage } from '../src/recovery.ts';
 import { advanceDependency, dependencyChanges, fetchPackageFiles, fileDigest, selectedDependencies, validateDependencyChanges,
   validatePlanPolicy, verifyDependencyFiles } from '../src/dependencies.ts';
 
 export const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
+
+const hash = 'a'.repeat(64);
+const sha = 'b'.repeat(40);
+const permissions = { allowTaskSplits: false, vendorSecurityPatches: [], dependencies: [] };
+const spec: NonNullable<Lifecycle['spec']> = { changeType: 'feature', features: ['012'], allocation: { 'NEW-1': 'REQ-012-001' } };
+const build: NonNullable<Lifecycle['build']> = { specSha: sha, specHash: hash, manifestHash: null, constitutionHash: hash,
+  scope: { added: ['REQ-012-001'], modified: [], retired: [], rework: ['1000'] }, requestedBy: 'writer', grants: [] };
+const change = { feature: '012', op: 'add' as const, id: 'NEW-1', text: 'x'.repeat(1238),
+  scenarios: [{ given: 'an open issue', when: 'a writer starts a build', then: 'a build starts' }] };
+const contentHash = ({ scenarios, text }: Pick<typeof change, 'scenarios' | 'text'>) =>
+  digest({ scenarios: scenarios.map(({ given, when, then }) => ({ given, then, when })), text });
+const proposal: SpecProposal = [{ ...change, contentHash: contentHash(change), baseHash: null }];
+
+test('spec policy defaults are opt-in, and build limits use the global schema ceilings, not delivery settings', () => {
+  assert.equal(policy.spec, undefined);
+  const enabled = policySchema.parse({ ...policy, spec: {} }).spec!;
+  assert.deepEqual(enabled, {
+    specPaths: ['specs/**'], derivedPaths: ['specs/*/requirements.json', 'specs/changes/**', '.sdlc/build-manifest.json'],
+    constitutionPaths: ['.specify/**'], maxFeatures: 50, maxRequirements: 400, maxSpecBytes: 400000,
+    maxRequirementChars: 2000, maxProposalChars: 48000,
+    build: { label: 'agentic-SDLC-build', maxScopeRequirements: 100, maxTasks: 12, maxJobs: 80, maxFiles: 60,
+      maxChangeBytes: 1000000, tag: false, statusIssue: null },
+  });
+  for (const statusIssue of [null, 42]) {
+    assert.equal(policySchema.parse({ ...policy, spec: { build: { statusIssue } } }).spec!.build.statusIssue, statusIssue);
+  }
+  for (const invalid of [{ label: policy.label }, { label: policy.label.toLowerCase() }, { maxTasks: 13 }, { maxJobs: 101 },
+    { maxScopeRequirements: 101 }, { maxFiles: 61 }, { maxChangeBytes: 1000001 }, { statusIssue: 0 }, { bypass: true }]) {
+    assert.throws(() => policySchema.parse({ ...policy, spec: { build: invalid } }));
+  }
+});
+
+test('only version 2 accepts spec fields and only on a matching lifecycle', () => {
+  const state = createLifecycle(12, 'writer', 'Feature', sha);
+  const job = startJob(state, 'research', '2026-09-08T12:00:00Z');
+  const evidence = [{ stage: 'scan', sha, jobId: job.id, runId: 9, summary: 'Checked', specHash: hash }];
+  const changeState = { ...state, kind: 'spec_change', spec, branch: branchFor('spec_change', 12, 1) };
+  const buildState = { ...state, kind: 'build', build, intake: 'comment', branch: branchFor('build', 12, 1),
+    job: { ...job, specHash: hash, specSha: sha }, evidence };
+  for (const valid of [changeState, buildState]) assert.deepEqual(migrateLifecycle(valid), valid);
+  for (const invalid of [{ ...changeState, build }, { ...buildState, spec }, { ...buildState, build: undefined },
+    { ...state, spec }, { ...state, intake: 'comment' }, { ...changeState, spec: { ...spec, file: 'untrusted' } },
+    { ...buildState, job: { ...buildState.job, specSha: 'c'.repeat(40) } },
+    { ...buildState, evidence: [{ ...evidence[0], specHash: digest('stale') }] },
+    { ...buildState, build: { ...build, scope: { ...build.scope, retired: build.scope.added } } },
+    { ...changeState, spec: { ...spec, allocation: { ...spec.allocation, 'NEW-2': 'REQ-012-001' } } },
+    { ...changeState, spec: { ...spec, allocation: { 'NEW-1': 'REQ-001' } } }]) assert.throws(() => migrateLifecycle(invalid));
+  for (const fields of [{ kind: 'build' }, { intake: 'label' }, { spec }, { build }, { job: buildState.job }, { evidence },
+    { plan: makePlan('Change', 0, permissions, proposal) }, { locks: { desired: [], acquired: [] } },
+    { publishIntent: { branch: state.branch, headSha: sha } }]) {
+    assert.throws(() => migrateLifecycle({ ...state, schemaVersion: 1, spend: undefined, ...fields }));
+  }
+  assert.equal(createTaskIssues('spec_change'), false);
+  assert.equal(createTaskIssues('build'), true);
+  assert.equal(createTaskIssues(), true);
+});
+
+test('plans, grants, and tasks share the ID grammar and keep proposal text out of the permission budget', () => {
+  const state = createLifecycle(12, 'writer', 'Feature', sha);
+  const task = { id: 'work', title: 'Work', description: 'Work', acceptance: ['Works'], dependsOn: [], completed: false };
+  const grant = { id: 'DEC-001', question: 'Which adapter?', selectionCriteria: ['Prefer the existing adapter'],
+    options: [{ id: 'a', description: 'First' }, { id: 'b', description: 'Second' }] };
+  for (const [kind, requirements] of [
+    [undefined, [{ id: 'REQ-001', text: 'Work' }]],
+    ['spec_change', [{ id: 'NEW-1' }, { id: 'REQ-1000-001' }]],
+    ['build', Array.from({ length: 100 }, (_, i) => ({ id: `REQ-012-${String(i + 1).padStart(3, '0')}`, hash }))],
+  ] as const) {
+    const requirementIds = requirements.map(item => item.id);
+    const policy = planPolicySchema.parse({ ...permissions, requirements, decisionGrants: [{ ...grant, requirementIds: requirementIds.slice(0, 2) }] });
+    assert.ok(JSON.stringify(policy).length <= 16000);
+    const plan = makePlan('Plan', 0, policy, kind === 'spec_change' ? proposal : undefined);
+    const tasks = [{ ...task, requirementIds }];
+    for (const candidate of [undefined, 'spec_change', 'build'] as const) {
+      const record = { ...state, kind: candidate, branch: branchFor(candidate, 12, 1),
+        spec: candidate === 'spec_change' ? spec : undefined, build: candidate === 'build' ? build : undefined };
+      assert.equal(lifecycleSchema.safeParse({ ...record, plan }).success, kind === candidate);
+      const finalIdsOnly = kind === 'build' && candidate === 'spec_change';
+      assert.equal(lifecycleSchema.safeParse({ ...record, tasks }).success, kind === candidate || finalIdsOnly);
+      if (kind === candidate) validateRequirementCoverage(tasks, { ...record, plan });
+    }
+  }
+  for (const invalid of ['NEW-0', 'NEW-01', 'REQ-12-001', 'REQ-000-001', 'REQ-0012-001', 'REQ-012-000']) {
+    assert.equal(requirementIdSchema.spec_change.safeParse(invalid).success, false);
+  }
+  assert.throws(() => planPolicySchema.parse({ ...permissions, requirements: [{ id: 'REQ-001', text: change.text }] }));
+  assert.throws(() => planPolicySchema.parse({ ...permissions,
+    requirements: Array.from({ length: 20 }, () => ({ id: 'REQ-001', text: 'x'.repeat(1000) })) }), /permission budget/);
+});
+
+test('a scenario-only edit invalidates approval and completed work, including build references', () => {
+  const plan = makePlan('Plan', 0, permissions, proposal);
+  const changed = structuredClone(plan);
+  const entry = changed.specProposal![0]!;
+  entry.scenarios[0]!.then = 'a build is refused';
+  assert.throws(() => approvePlan({ phase: 'awaiting_approval', plan: changed, version: 1, authorized: true,
+    actor: 'writer', commentId: 3, at: '2026-09-08T12:00:00Z' }), /integrity/);
+  entry.contentHash = contentHash(entry);
+  const task = { id: 'work', title: 'Work', description: 'Work', acceptance: ['Works'], dependsOn: [], completed: true };
+  assert.equal(requirementChange(task, plan, changed), 'requirements changed: NEW-1');
+  const reference = (hash: string) => makePlan('Build', 0, { ...permissions, requirements: [{ id: 'REQ-012-001', hash }] });
+  assert.equal(requirementChange(task, reference(hash), reference(entry.contentHash)), 'requirements changed: REQ-012-001');
+});
+
+test('spec and build data have independent content, scope, and serialized size bounds', () => {
+  const plan = makePlan('Plan', 0, permissions, proposal);
+  const limits = policySchema.parse({ ...policy, spec: {} }).spec!;
+  assert.ok(withinSpecBudget({ spec, plan }));
+  assert.equal(withinSpecBudget({ spec, plan }, { ...limits, maxRequirementChars: 1237 }), false);
+  assert.equal(withinSpecBudget({ spec, plan }, { ...limits, maxProposalChars: JSON.stringify(proposal).length - 1 }), false);
+  assert.ok(withinSpecBudget({ spec }, { ...limits, maxSpecBytes: 10 }));
+  assert.equal(withinSpecBudget({ spec: { ...spec, features: ['x'.repeat(1_000_000)] } }), false);
+  assert.equal(withinSpecBudget({ spec: { ...spec, features: Array(51).fill('012') } }), false);
+  const modified = Array.from({ length: 100 }, (_, i) => `REQ-012-${String(i + 2).padStart(3, '0')}`);
+  assert.equal(withinSpecBudget({ build: { ...build, scope: { ...build.scope, modified } } }), false);
+  const state = { ...createLifecycle(12, 'writer', 'Feature', sha), kind: 'spec_change', spec, branch: branchFor('spec_change', 12, 1) };
+  const entries = Array.from({ length: 35 }, (_, i) => ({ ...proposal[0]!, id: `NEW-${i + 1}` }));
+  assert.throws(() => lifecycleSchema.parse({ ...state, plan: { ...plan, specProposal: entries } }), /proposal budget/);
+  const retired = { ...change, op: 'retire', id: 'REQ-012-001', baseHash: hash, contentHash: null };
+  assert.doesNotThrow(() => lifecycleSchema.parse({ ...state, plan: { ...plan, specProposal: [retired] } }));
+  assert.throws(() => lifecycleSchema.parse({ ...state, plan: { ...plan, specProposal: [{ ...retired, baseHash: null }] } }));
+});
+
+test('worker proposals cannot supply hashes, and report extensions require the registered kind and stage', () => {
+  const base = { jobId: '12-1', inputSha: sha, outcome: 'pass', summary: 'Done' };
+  const research = { changeType: 'fix', fix: { classification: 'spec_gap', symptom: 'Missing result', requirementIds: ['NEW-1'] },
+    specDelta: [change] };
+  for (const fields of [{ contentHash: hash }, { baseHash: null }, { text: 'x'.repeat(2001) }]) {
+    assert.throws(() => workerReportSchema.parse({ outcome: 'pass', summary: 'Done', ...research, specDelta: [{ ...change, ...fields }] }));
+  }
+  for (const [kind, stage, fields] of [
+    ['spec_change', 'research', research],
+    ['spec_change', 'review', { findings: [{ requirementIds: ['REQ-012-001'], target: 'bound_text', text: 'Ambiguous' }] }],
+    ['build', 'review', { trace: { 'REQ-012-001': { code: ['a.ts'], tests: ['a.test.ts'] } }, convergence: 'converged' }],
+    ['build', 'review', { convergence: [{ id: 'REQ-012-001', gap: 'Missing test' }] }],
+  ] as const) {
+    const report = reportSchema.parse({ ...base, ...fields });
+    assertReportFor(kind, stage, report);
+    assert.throws(() => assertReportFor(undefined, stage, report));
+    assert.throws(() => assertReportFor(kind, 'code', report));
+    assert.throws(() => assertReportFor(kind === 'build' ? 'spec_change' : 'build', stage, report));
+  }
+  for (const category of ['spec_defect', 'spec_conflict', 'spec_baseline_defect']) {
+    const report = reportSchema.parse({ ...base, outcome: 'blocked', blocker: { category, scope: 'repository', paths: [],
+      constraint: 'Cannot proceed', diagnostics: [], remedies: ['Revise'] } });
+    assert.throws(() => assertReportFor('delivery', 'research', report));
+    const state: Lifecycle = { ...createLifecycle(12, 'writer', 'Feature', sha), kind: 'spec_change', spec,
+      branch: branchFor('spec_change', 12, 1) };
+    enterPreflight(state, 'baseline', 'researching');
+    const at = '2026-09-08T12:00:00Z';
+    const job = startJob(state, 'scan', at);
+    assert.equal(routeRecovery(state, job, report, policy, [], at).action, 'reject');
+    assert.equal(state.phase, 'blocked');
+  }
+});
 
 test('runtime credit limit defaults to 250 and overrides only the policy credit budget', () => {
   assert.equal(policy.maxJobCredits, 250);

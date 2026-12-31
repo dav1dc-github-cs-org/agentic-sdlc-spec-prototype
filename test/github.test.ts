@@ -6,9 +6,9 @@ import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { GitHub, decodeCostArchive, decodeReportArchive, neutralizeClosingKeywords } from '../src/github.ts';
 import { Controller, RetryablePlatformError } from '../src/controller.ts';
-import { policySchema, type Policy } from '../src/contracts.ts';
+import { phaseSchema, policySchema, type Policy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
-import { createLifecycle, recordChange, startJob, type Lifecycle } from '../src/lifecycle.ts';
+import { branchFor, createLifecycle, recordChange, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
 
@@ -236,6 +236,84 @@ test('state writes carry the prior content SHA for compare-and-swap', async () =
   assert.equal(written?.sha, baseSha);
   assert.equal(written?.branch, 'sdlc-state');
   assert.equal(record.version, newSha);
+});
+
+function stateStorage(state: Lifecycle) {
+  let bytes = JSON.stringify(state, null, 2) + '\n';
+  let version = baseSha;
+  const github = new GitHub('owner/repo', policy, 'sdlc[bot]', api((method, path, body) => {
+    if (path.includes('/git/ref/')) return { object: { sha: baseSha } };
+    if (method === 'GET') return { type: 'file', sha: version, size: Buffer.byteLength(bytes),
+      content: Buffer.from(bytes).toString('base64') };
+    assert.equal(method, 'PUT');
+    assert.equal(body.sha, version);
+    bytes = Buffer.from(String(body.content), 'base64').toString('utf8');
+    version = newSha;
+    return { content: { sha: version } };
+  }));
+  return { github, bytes: () => bytes };
+}
+
+test('every delivery phase keeps the exact version-2 state bytes through load, migration and save', async () => {
+  for (const phase of phaseSchema.options) {
+    const { state } = active();
+    state.phase = phase;
+    const { github, bytes } = stateStorage(state);
+    const original = bytes();
+    const record = (await github.load(123))!;
+    assert.equal(record.needsMigration, false);
+    await github.save(record);
+    assert.equal(bytes(), original, phase);
+  }
+});
+
+test('version transitions keep the correct branch identity for each lifecycle, including interrupted revision', async () => {
+  const at = '2026-09-08T12:00:00Z';
+  for (const kind of [undefined, 'spec_change', 'build'] as const) {
+    const { state } = active();
+    state.kind = kind;
+    state.branch = branchFor(kind, 123, 1);
+    if (kind === 'spec_change') assert.equal(state.branch, 'agentic/spec-123-v1');
+    if (kind === 'build') assert.equal(state.branch, 'agentic/build-123-v1');
+    if (kind === 'spec_change') state.spec = { changeType: 'feature', features: ['123'], allocation: {} };
+    if (kind === 'build') state.build = { specSha: baseSha, specHash: digest('spec'), constitutionHash: digest('constitution'),
+      manifestHash: null, scope: { added: ['REQ-123-001'], modified: [], retired: [], rework: [] }, requestedBy: 'writer', grants: [] };
+    const { github } = stateStorage(state);
+    const record = (await github.load(123))!;
+    const roundTrip = async (expectedVersion: number) => {
+      await github.save(record);
+      const reloaded = (await github.load(123))!;
+      assert.equal(reloaded.state.branch, branchFor(kind, 123, expectedVersion));
+      assert.deepEqual(reloaded.state, JSON.parse(JSON.stringify(record.state)));
+      record.state = reloaded.state;
+    };
+    const target = { sha: baseSha, branch: 'main' };
+    beginAmendment(record.state, target, state.request, 'Adjust plan', true, false);
+    await roundTrip(1);
+    record.state.phase = 'awaiting_amendment';
+    record.state.amendment!.status = 'awaiting_approval';
+    record.state.amendment!.plan = makePlan('Updated plan', 1);
+    await roundTrip(1);
+    decideAmendment(record.state, 2, 'writer', 5, at, true, target, state.request, true);
+    await roundTrip(2);
+    record.state.amendment = undefined;
+    record.state.approval = undefined;
+    record.state.branch = branchFor(kind, 123, 3);
+    for (const phase of ['researching', 'preflighting', 'paused', 'blocked', 'cancelled'] as const) {
+      record.state.phase = phase;
+      await roundTrip(3);
+      for (const branch of [branchFor(kind === 'build' ? 'spec_change' : 'build', 123, 3),
+        branchFor(kind, 124, 3), branchFor(kind, 123, 4)]) {
+        const invalid = { ...record.state, branch };
+        await assert.rejects(stateStorage(invalid).github.load(123), /State identity mismatch/);
+        await assert.rejects(github.save({ ...record, state: invalid }), /State identity mismatch/);
+      }
+    }
+    record.state.phase = 'awaiting_approval';
+    await assert.rejects(github.save(record), /State identity mismatch/);
+    record.state.plan = makePlan('Revised', 2);
+    await roundTrip(3);
+  }
 });
 
 test('legacy state loads read-only and round-trips with the original concurrency token', async () => {

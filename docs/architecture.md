@@ -1439,9 +1439,13 @@ A lifecycle for a registered foreign target is stored as
 `targets/<repository-id>/issues/<number>.json` and records its target binding; the
 adapter rejects a record loaded from, saved to, or dispatched under another target's
 path. That branch is initialized with an isolated root commit, separate from feature
-history. The default feature branch pattern is `agentic/epic-<number>-v<version>`;
-the branch is created lazily when an accepted text change or an approved
-amendment integration is published.
+history. Delivery uses `agentic/epic-<number>-v<version>`. The state contract
+reserves `agentic/spec-<number>-v<version>` for `spec_change` and
+`agentic/build-<number>-v<version>` for `build`. The controller checks the
+kind and issue number even during a revision. A revision can select the next
+version before the new plan exists. An amendment keeps the current branch
+until approval. The controller creates a branch only when it publishes an
+accepted text change or an approved amendment integration.
 
 ### Schema Migration
 
@@ -1543,6 +1547,8 @@ Deploy only after older controller and worker runs are idle, following
 | `headSha` | Latest controller-accepted feature commit |
 | `plan.hash` | Immutable plan content and version fingerprint |
 | `plan.policy` | Hashed requirements, dependency pins, bounded repair flexibility and optional exact conflict resolutions |
+| `plan.specProposal` | Optional requirement text, scenarios, and controller hashes. The plan hash covers this proposal separately from the 16,000-character permission budget. |
+| `job.specSha`, `job.specHash`, `evidence[].specHash` | Optional spec snapshot references for a registered job and its evidence |
 | `job.inputSha` | Source commit supplied to a particular worker |
 | `job.executionHash` and `job.stepId` | Bind the execution breakdown and optional split step; during feedback also bind the round, original head, finding hash, and verdicts |
 | `job.findingsHash` | Bind the read-only triage result to the exact collected findings |

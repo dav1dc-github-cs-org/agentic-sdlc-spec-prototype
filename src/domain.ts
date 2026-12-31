@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { PlanPolicy } from './contracts.ts';
+import type { PlanPolicy, SpecProposal } from './contracts.ts';
 
 export type Phase =
   | 'researching' | 'awaiting_approval' | 'decomposing' | 'coding'
@@ -12,6 +12,7 @@ export interface Plan {
   body: string;
   hash: string;
   policy?: PlanPolicy;
+  specProposal?: SpecProposal;
 }
 
 export interface Approval {
@@ -57,17 +58,19 @@ function ordered(value: unknown): unknown {
   return value;
 }
 
-export function planHash(plan: Pick<Plan, 'version' | 'body' | 'policy'>): string {
-  return digest({ version: plan.version, body: plan.body, ...(plan.policy ? { policy: ordered(plan.policy) } : {}) });
+export function planHash(plan: Omit<Plan, 'hash'>): string {
+  return digest({ version: plan.version, body: plan.body, ...(plan.policy ? { policy: ordered(plan.policy) } : {}),
+    ...(plan.specProposal ? { specProposal: ordered(plan.specProposal) } : {}) });
 }
 
-export function makePlan(body: string, previousVersion: number, policy?: PlanPolicy): Plan {
+export function makePlan(body: string, previousVersion: number, policy?: PlanPolicy, specProposal?: SpecProposal): Plan {
   const normalized = body.trim();
   if (!normalized || normalized.length > 24000) throw new Error('Invalid plan length');
   if (!Number.isSafeInteger(previousVersion) || previousVersion < 0 ||
       previousVersion >= Number.MAX_SAFE_INTEGER) throw new Error('Invalid plan version');
   const version = previousVersion + 1;
-  const plan = { version, body: normalized, ...(policy ? { policy: structuredClone(policy) } : {}) };
+  const plan = { version, body: normalized, ...(policy ? { policy: structuredClone(policy) } : {}),
+    ...(specProposal ? { specProposal: structuredClone(specProposal) } : {}) };
   return { ...plan, hash: planHash(plan) };
 }
 

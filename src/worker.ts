@@ -5,7 +5,7 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { assessChanges, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges, type Capabilities } from './changes.ts';
-import { advisoriesSchema, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
+import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, workerReportSchema, type Blocker, type Change,
   type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
 import { feedbackFixes } from './feedback.ts';
@@ -198,6 +198,7 @@ function collect(): void {
   validateChanges(changes, job.stage, context.policy, context.capabilities?.immutableTests ?? []);
   const report = reportSchema.parse({ ...raw, jobId: job.id, inputSha: job.inputSha, changes,
     ...(job.purpose === 'pr_feedback' ? { findingsHash: job.findingsHash } : {}) });
+  assertReportFor(context.state.kind, job.stage, report, context.policy.spec);
   writeFileSync(join(workspace, '.sdlc-output/result.json'), JSON.stringify(report));
 }
 

@@ -1,5 +1,5 @@
 import { digest, planHash, type Approval, type Phase, type Plan } from './domain.ts';
-import type { Advisories, Amendment, AmendmentDecision, Cost, DelegatedDecision, PrFeedback, Recovery, Report } from './contracts.ts';
+import type { Advisories, Amendment, AmendmentDecision, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
 
 export type Stage = 'research' | 'decompose' | 'code' | 'scan' | 'security' | 'test' | 'validate' | 'document' | 'review' | 'integrate' | 'maintain';
@@ -31,6 +31,8 @@ export interface Job {
   inputSha: string;
   controlSha: string;
   planHash: string | null;
+  specSha?: string;
+  specHash?: string;
   taskId: string | null;
   feedback: string;
   attempt: number;
@@ -87,6 +89,7 @@ export interface Evidence {
   jobId: string;
   runId: number;
   summary: string;
+  specHash?: string;
   advisories?: Advisories;
 }
 
@@ -97,6 +100,12 @@ export interface Revision { version: number; feedback: string; actor: string; co
 
 export interface Lifecycle {
   schemaVersion: 2;
+  kind?: 'spec_change' | 'build';
+  intake?: 'label' | 'comment';
+  spec?: SpecState;
+  build?: BuildState;
+  locks?: { desired: string[]; acquired: string[] };
+  publishIntent?: { branch: string; headSha: string };
   issueNumber: number;
   // Absent for the control repository itself, so existing state needs no migration.
   target?: TargetRef;
@@ -149,6 +158,30 @@ export interface Lifecycle {
   quiescent?: true;
 }
 
+export type LifecycleKind = 'delivery' | NonNullable<Lifecycle['kind']>;
+
+export function createTaskIssues(kind: LifecycleKind = 'delivery'): boolean {
+  return kind !== 'spec_change';
+}
+
+export function branchFor(kind: LifecycleKind | undefined, issue: number, version: number): string {
+  const prefix = { delivery: 'epic', spec_change: 'spec', build: 'build' }[kind ?? 'delivery'];
+  return `agentic/${prefix}-${issue}-v${version}`;
+}
+
+export function previousPlanVersion(state: Lifecycle): number {
+  return Math.max(state.planVersion ?? 0, state.plan?.version ?? 0, ...(state.amendmentHistory ?? []).map(item => item.version));
+}
+
+export function validBranch(state: Lifecycle, checkVersion = true): boolean {
+  const version = Number(state.branch.split('-v').at(-1));
+  if (!Number.isSafeInteger(version) || version < 1 || state.branch !== branchFor(state.kind, state.issueNumber, version)) return false;
+  if (!checkVersion || version === (state.plan?.version ?? 1)) return true;
+  // Revision moves the branch before research replaces the plan. Amendment keeps the old branch until approval.
+  return ['researching', 'preflighting', 'maintaining', 'paused', 'blocked', 'cancelled'].includes(state.phase) &&
+    version === previousPlanVersion(state) + 1;
+}
+
 export function createLifecycle(issueNumber: number, requester: string, request: string, baseSha: string, baseBranch = 'main',
   controlSha = baseSha, target?: TargetRef): Lifecycle {
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || !/^[a-f0-9]{40}$/.test(baseSha) ||
@@ -158,7 +191,7 @@ export function createLifecycle(issueNumber: number, requester: string, request:
   return {
     schemaVersion: 2, issueNumber, ...(target ? { target: { id: target.id, repository: target.repository } } : {}),
     requester, request, phase: 'researching',
-    baseSha, headSha: baseSha, baseBranch, controlSha, branch: `agentic/epic-${issueNumber}-v1`,
+    baseSha, headSha: baseSha, baseBranch, controlSha, branch: branchFor('delivery', issueNumber, 1),
     tasks: [], retiredTasks: [], evidence: [], processedEvents: [], sequence: 0, repairs: 0, failures: 0, feedback: '',
     spend: { runs: 0, runnerMs: 0, credits: 0, nearLimit: 0, preempted: 0, historyComplete: true },
   };

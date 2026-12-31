@@ -337,6 +337,11 @@ not reported as a zero-cost lifecycle. Follow [State Upgrades](docs/operations.m
 before deploying to an existing installation; older controller and worker runs
 must be stopped before version-2 state is written.
 
+The optional `policy.spec` section defines separate limits for spec proposals
+and builds. The target registry accepts `spec: true`. An omitted target flag
+means `false`. These contracts do not start spec changes or builds. The
+committed policy still uses delivery mode.
+
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their
 totals unchanged. Older strict readers cannot load records containing this
