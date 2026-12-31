@@ -1,13 +1,14 @@
 # Ownership of the automation, policy, and controller surface.
 #
-# These paths mirror protectedPaths in .github/sdlc/policy.json. That policy
-# stops agents editing them at all; this file stops unreviewed human edits
-# reaching the default branch. /src/*.ts deliberately matches top-level
-# controller modules only, so agent feature work in src/ subdirectories is
-# reviewed as ordinary code rather than as a policy change. /scripts/ holds the
-# target setup scripts that operators run with administrator credentials.
+# Code-owner review is separate from protectedPaths in .github/sdlc/policy.json.
+# In particular, /specs/ needs review but is not a protected path.
+# /src/*.ts matches top-level controller modules only. Feature work in src/
+# subdirectories gets ordinary review rather than policy review. /scripts/
+# holds the target setup scripts that operators run with administrator credentials.
 
 /.github/           @dav1dc-github
+/.specify/          @dav1dc-github
+/specs/             @dav1dc-github
 /src/*.ts           @dav1dc-github
 /test/              @dav1dc-github
 /package.json       @dav1dc-github
