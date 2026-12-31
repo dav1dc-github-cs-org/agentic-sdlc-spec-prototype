@@ -370,6 +370,32 @@ These are load-bearing and currently unverified or only partially verified:
   validates provenance, paths, and budgets, and cost is measured by the workflow
   rather than self-reported.
 
+## Spec variant pilot
+
+These are hypotheses and measurements to collect in a registered target. They
+are not results from the delivery runs above. Use the label route and collect
+evidence from issue status, accepted job records, and the reviewed PR head.
+Report missed events, incomplete accounting, and work stopped before merge
+separately from successful work.
+
+| Hypothesis | Measurement |
+| --- | --- |
+| Separate spec approval exposes incorrect requirements before coding. | Count spec revisions and review findings on requirements before merge. Compare with requirement-related rework during builds. Record defects found after merge separately. |
+| A spec change costs less to revise than an implementation. | Record agent job count, credits, and elapsed time per spec change, build, and repair. Start with three agent jobs for an unrepaired spec change: research, write, and analyze. Report check jobs and retries separately. |
+| Incremental builds reduce work without losing unbuilt requirements. | Build two changed features in successive partial builds from the same spec. Check selected and unselected requirement debt after each merge. Compare scope size, tasks, credits, and elapsed time. Do not use the PR change-record list as a scope measure. |
+| The freeze, locks, and traceability expose stale or incomplete work. | Count lock refusals, stale snapshots, and missing, failing, or retired test annotations; record where each was detected. Record recovery time and which cases required revision. Include a human spec edit and cancellation with an open PR. |
+| Review and deterministic checks add different evidence. | Record model identities when available, findings by stage, the exact head each gate checked, and defects found in human review. Exercise a long requirement and a scope that exceeds a build bound. |
+
+### Spec variant open questions
+
+See the [design decisions](spec-driven.md#pilot-and-open-questions) for the
+initial answers. Compare a single-pass proposal with the measured three-job
+baseline. Use observed rework and debt to decide whether spec amendments,
+a full rebuild, or generated release notes are useful. Compare model roles
+only when the run records identify the models. The first release uses a
+human-approved constitution, one spec set per repository, dependency pins in
+the build plan, and a separate Build issue instead of a hub issue.
+
 ## Open questions
 
 1. Would a different model at the `security` and `review` stages catch defects

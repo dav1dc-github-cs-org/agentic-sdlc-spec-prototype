@@ -1,23 +1,23 @@
 # Agentic SDLC Architecture
 
-This document describes the implemented process from an `agentic-SDLC` issue
-through baseline and dependency preflight, research, human plan approval, task execution, security, testing,
-independent review, PR publication, and optional PR feedback. The controller makes lifecycle
-decisions deterministically; agents propose plans, code, and assessments.
+This document describes issue intake, human approval, execution, and PR
+publication for `delivery`, `spec_change`, and `build`. The controller makes
+lifecycle decisions deterministically; agents propose plans, changes, and
+assessments. A spec merge does not start a build.
 
 The scope is one control repository, Node.js/TypeScript, and sequential coding
 tasks. The control repository can also serve registered target repositories: it
 authenticates their intake receipts, runs workers against their source, and
 publishes their PRs (see [Cross-Repository Intake](#cross-repository-intake)).
-The diagrams show delivery under the committed policy. Recovery also shows
-the rules for registered spec changes and builds. They do not prove a successful
-live deployment. See [operations.md](operations.md) for activation, credentials,
+The committed policy starts delivery only. The diagrams also show the paths
+available when spec mode is on. They do not prove a successful live
+deployment. See [operations.md](operations.md) for activation, credentials,
 branch protection, and the first live pilot.
 
 ## Diagram Guide
 
 - [Application Architecture](#application-architecture): services and trust zones.
-- [Detailed Process Flow](#detailed-process-flow): the complete feature lifecycle.
+- [Detailed Process Flow](#detailed-process-flow): delivery and the separate spec change and build flows.
 - [PR Feedback Rounds](#pr-feedback-rounds): collection, triage, repair, and thread replies.
 - [Approval Conversation](#approval-conversation): requester decisions and revisions.
 - [Worker Handoff](#worker-handoff): dispatch, artifacts, and result acceptance.
@@ -40,11 +40,11 @@ hosted controller, separate webhook receiver, database server, or message broker
 ```mermaid
 flowchart TD
     subgraph ArchInterface["GitHub interaction"]
-        ArchIssue["Epic issue, label, and human comments"]
+        ArchIssue["Issue, intake labels, and human comments"]
         ArchEvents["Issue events, completion events, schedule"]
     end
     subgraph ArchTarget["Registered target repository"]
-        ArchTargetIssue["Target issue, label, and human comments"]
+        ArchTargetIssue["Target issue, intake labels, and human comments"]
         ArchReceipt["Credential-free receipt run and event snapshot"]
         ArchTargetCode[("Target default branch, feature branch, final PR, and check")]
     end
@@ -65,7 +65,7 @@ flowchart TD
         ArchContext["Repository and allowlisted documentation"]
     end
     subgraph ArchRecords["GitHub records and outputs"]
-        ArchState[("Protected lifecycle, recovery, approvals, costs and usage")]
+        ArchState[("Protected lifecycle, locks, recovery, approvals, costs and usage")]
         ArchArtifacts[("Actions result, evidence, and cost artifacts")]
         ArchBranch[("Versioned feature branch")]
         ArchTasks["Native sub-issues and dependencies"]
@@ -178,7 +178,7 @@ remain necessary. The pipeline still targets Node.js/TypeScript.
 <!-- mermaid-checked: safe quoted labels, unique IDs, closed subgraphs -->
 ```mermaid
 flowchart TD
-    ProcIntake["Open issue carrying agentic-SDLC here or in a registered target"]
+    ProcIntake["Delivery mode: open issue carrying agentic-SDLC here or in a registered target"]
     ProcAuthorize["Labeled-event or authenticated receipt sender is a human repository writer"]
     ProcIgnore["Ignore unauthorized intake"]
     ProcInitialize["Bind request and default-branch revision. Select the registered delivery profile"]
@@ -314,14 +314,41 @@ Important details behind the diagram:
 8. Pending cost reconciliation is independent of these phases. It may continue
    after cancellation or merge but never authorizes a worker result or new work.
 
+### Spec change and build flows
+
+These are separate lifecycles with separate approvals. The diagram shows
+the successful paths. See [Approval Conversation](#approval-conversation)
+for the checks before approval and [Recovery Flow](#recovery-flow) for
+refusals and revisions.
+
+```mermaid
+flowchart TD
+    SpecIntake["Spec mode: writer applies the intake label"] --> SpecBase["Required baseline spec check"]
+    SpecBase --> SpecPreview["Research and controller validation of the proposed delta"]
+    SpecPreview --> SpecApproval["Human approves exact plan; controller locks existing features and allocates IDs"]
+    SpecApproval --> SpecWrite["One synthesized task: write spec prose and plan; controller derives files"]
+    SpecWrite --> SpecGates["Secret scan, spec check, and read-only review on the same head and spec hash"]
+    SpecGates --> SpecPR["Publish spec PR and completion check"]
+    SpecPR --> SpecMerge["Verified human merge: spec merged, not yet built"]
+    SpecMerge -->|"Separate writer request"| BuildIntake
+    BuildIntake["Build label, or new build command in the spec-enabled control repository"] --> BuildFreeze["Take build lock and freeze published spec, manifest, constitutions, scope, and test authority"]
+    BuildFreeze --> BuildPlan["Code preflight if enabled; research and validate proposed build plan"]
+    BuildPlan --> BuildApproval["Writer approves exact plan and test grants; controller checks freeze"]
+    BuildApproval --> BuildWork["Decompose and implement; controller writes the manifest"]
+    BuildWork --> BuildGates["Run code gates, traceability, and convergence review"]
+    BuildGates --> BuildPR["Recheck freeze and lock; publish build PR and completion check"]
+    BuildPR --> BuildMerge["Verify human merge and manifest before credit"]
+```
+
 ## PR Feedback Rounds
 
 Without `prFeedback` in the trusted policy, `pr_open` monitors the PR
 and pending costs and permits revision of a spec PR. With the [optional policy](operations.md#pr-feedback-rounds),
 the controller can register round 1 in the same state write as initial
-publication. A poll of an existing PR cannot grant that authority. Every
-other round needs the requester's or a writer's exact `/sdlc address rN` on
-the parent issue. The controller checks the next number, the round limit,
+publication of a delivery or spec PR if `autoRound` is on. A poll of an
+existing PR cannot grant that authority. Other rounds need the requester's or
+a writer's exact `/sdlc address rN` on the parent issue. Builds never start a
+round automatically and only a writer can start one. The controller checks the next number, the round limit,
 the original PR and its head, and that no round or job is active. It does not
 read commands from PR comments.
 
@@ -351,8 +378,9 @@ read commands from PR comments.
    issue and proceed to replies without a push. Otherwise clear old evidence,
    convert the original PR to draft and run `code` without a task. Coding
    and the final reviewer receive only the `fix` findings and rationales.
-   After a change, select the first missing current-head gate until all six
-   pass. Publish the verdict summary in the new advisory review. Confirm
+   After a change, select the first missing current-head gate until all gates
+   for that profile pass. A spec repair changes only prose or `plan.md`; a
+   build repair regenerates the manifest. Publish the verdict summary in the new advisory review. Confirm
    `SDLC / Complete` on the new head (H2) before marking the PR ready.
    Save the PR ID and H2 before the ready request. Recheck the head immediately
    before that mutation. If the mutation reports another head, return the PR
@@ -411,8 +439,8 @@ sequenceDiagram
     ApIssue-)ApControl: Comment created event
     ApControl->>ApControl: Verify current writer and unedited comment, require no lifecycle, and bind the issue snapshot
   end
-    opt Build only
-  ApControl->>ApState: Persist the intake intent before acquiring the build lock
+    opt Build only, first lock read does not find another owner
+  ApControl->>ApState: Persist intake intent before creating the build lock
   ApControl->>ApState: Persist the validated freeze, scope and baseline test lists or block
     end
   Note over ApControl,ApChecks: A spec change always checks the baseline. Delivery and build run code preflight when policy.preflight is on
@@ -530,7 +558,10 @@ The [authority table](../src/commands.ts) and state checks govern both command
 execution and the controls on the issue. An absent rule denies access. Build
 commands require current write access, even for `build.requestedBy`. A
 non-writer's `/sdlc build` gets no reply or state write. A writer cannot
-use it on an existing record, even when paused. The following describes delivery.
+use it on an existing record, even when paused. See the [command and authority
+matrix](spec-driven.md#command-and-authority-matrix) for the phase and kind
+restrictions, including the exception for revision of an open spec PR.
+The following describes delivery.
 
 Only new, unedited human comments with standalone recognized commands are
 processed, once per comment ID. Before publication the requester may approve or revise after
@@ -543,9 +574,9 @@ starts with `/sdlc` but matches no command form is also processed once: it gets
 a fixed usage reply that never quotes the comment. From any other author, such a
 comment stays an ordinary comment, with no reply and no state write.
 
-A first lifecycle can only be created from an authorized human label event, not
-from a later schedule or manual reconciliation. If the issue changes after that
-event, the event snapshot remains authoritative and execution blocks before a
+Delivery intake needs an authorized human label event or authenticated target
+label receipt. A scan of labeled issues alone cannot authorize it. If the issue
+changes after intake, the event snapshot remains authoritative and execution blocks before a
 worker is dispatched. A revision snapshots the current issue and default branch, invalidates the
 active job, clears approval and evidence, retires existing tasks as not planned,
 records its feedback in the revision history, and chooses a new versioned
@@ -869,7 +900,7 @@ flowchart TD
     GatePrepare["Validate dispatch and registered lifecycle"]
     GateStage["Select the checks of the registered kind"]
     GateDependencies["Hash-check installed pins or stage declared preflight bytes"]
-    subgraph GateScan["scan stage: three parallel jobs for delivery or build, secrets only for spec changes"]
+    subgraph GateScan["scan stage: CodeQL and two security matrix legs for delivery or build; secrets leg only for spec changes"]
         GateCodeQL["CodeQL extended security queries"]
         GateSarif["Validate SARIF findings against policy"]
         GateAudit["npm dependency audit against lockfile"]
@@ -926,8 +957,10 @@ flowchart TD
     GateFail --> GateController
 ```
 
-`scan` requires `prepare`, `codeql`, and `security`. `validate` requires
-`prepare` and `tests`. `integrate` requires `prepare`, `integration`, and a valid
+`scan` requires `prepare` and `security`; delivery and build also require
+`codeql`. For spec changes the `security` job runs only the secret scanner.
+`validate` requires `prepare` and `tests`; build also requires `traceability`.
+Delivery's `integrate` stage requires `prepare`, `integration`, and a valid
 tree-hash receipt; unrelated jobs are intentionally not required. A delivery or build
 baseline preflight also runs the `coverage` job, which is never required. A
 spec baseline preflight runs neither the scan jobs nor the `coverage` job.
@@ -1570,7 +1603,10 @@ flowchart TD
 
 The schedule reconciles every 10 minutes and can recover established lifecycles
 after events are coalesced by Actions concurrency. Initial lifecycle creation
-still requires a live authorized label event. Manual dispatch can reconcile one
+requires an authorized label event, an authenticated target label receipt, or
+a fresh build command event in the spec-enabled control repository. A replaced
+pending run can lose a build command before intake. The writer must post again
+if there is no status or reply. Manual dispatch can reconcile one
 issue or all known lifecycles. Turning `SDLC_ENABLED` off prevents new starts and transitions, but
 already-running jobs must also be cancelled for an immediate emergency stop.
 
@@ -1775,14 +1811,16 @@ Under these locks the controller reads the current source commit and checks
 its constitution and the published requirement hashes. The final approval
 write removes the temporary field and records the command, approval, source
 commit and ID allocation together.
-After an interruption the controller checks both path lists, removes new locks
+After an interruption during spec approval the controller checks both path lists, removes new locks
 it owns, and checks the unprocessed command again. A revision keeps the locks
 until the next approval recalculates the set. A rejected approval keeps only
-the overlap. A provisional build that loses a race gets a refusal comment.
-The controller deletes only that provisional record, with its recorded SHA.
+the overlap. If the first build lock read finds another owner, there is no
+new record to remove. A provisional build that loses a race gets a refusal
+comment. For label intake the controller deletes the provisional record with
+its recorded SHA. For comment intake it keeps the record and cancels it.
 
-A new build request has a writer, optional release name and feature list,
-and no grants. Until the freeze succeeds, it has no scope, job, plan,
+A new build request has a writer, an optional release name, and no grants.
+Only label intake reads the feature list. Until the freeze succeeds, the request has no scope, job, plan,
 evidence or publication. The controller resumes interrupted lock acquisition
 and freeze from the recorded request. A refusal requires a writer decision.
 A comment-started record does not need a label, including

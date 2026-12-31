@@ -584,8 +584,10 @@ Discovery lists open issues that have the intake label or, when `policy.spec`
 exists, the build label. This keeps lifecycles moving, but it cannot start one,
 because only a live event or an authenticated receipt shows who applied the
 label. After a missed label event, remove the label and apply it again.
-Discovery does not scan comments for `/sdlc build`. After a missed comment
-event, the writer posts the command again in a new comment. In the
+Discovery does not scan comments for `/sdlc build`. The controller concurrency
+group keeps only one pending run. A later event can replace a pending comment
+run without a reply. If no status or reply appears, the writer posts the
+command again in a new comment. In the
 spec-enabled control repository, a new build command is the comment route.
 Registered targets use the label route. Reconciliation can recover a missed
 authenticated label receipt, and the pinned target caller does not forward
@@ -772,8 +774,12 @@ field results in a refusal before lock acquisition. Notes do not set scope.
 
 The controller records `intake: label` or `intake: comment`, `kind: build`,
 the writer as `build.requestedBy`, and branch name `agentic/build-<N>-v1`.
-For comment intake, it also records the command comment as processed and saves
-the intake before it acquires the lock. It acquires the
+Comment intake ignores the form's feature list and uses the default scope.
+If the first lock read finds another owner, there is no state. The writer
+can post again on the same issue when the lock is free. Otherwise, the
+controller saves the intake and comment ID before it tries to create the lock.
+If it loses that race, it cancels the saved lifecycle. The writer must use a
+new issue. The controller acquires the
 build lock before reading the spec. It checks the entire published tree
 even if `policy.preflight` is off. That switch controls only the code scan,
 coverage measurement and dependency preflight. Only a writer can approve,
@@ -951,14 +957,19 @@ commits the manifest alone when the agent proposes no changes. This applies
 to rework, retirement-only and modified-only scopes. Later empty results do
 not write. Run the gates on that commit. Publish
 `agentic/build-<N>-v<K>` with the snapshot link, scope, trace summary, change
-records, evidence, and cost. Record `Built from spec <specSha>` only after
+records, evidence, and cost. The records cover the whole spec snapshot since
+the previous manifest, not just the selected features. If A and B have new
+records and A merges before B builds from the same spec, A lists both records
+and B lists none. This does not change per-requirement debt. Record
+`Built from spec <specSha>` only after
 verification. Close the task issues and reconcile pending effects. The
 worker compares a candidate's manifest with the hash recorded for that head.
 Baseline validation still compares against the frozen manifest, so the new
 manifest cannot hide unbuilt work or change baseline test authority.
 
-**Feedback on a build PR.** With `prFeedback` configured, the requester or a
-writer can post `/sdlc address rN` on an open build PR. A repair uses the
+**Feedback on a build PR.** With `prFeedback` configured, a writer can post
+`/sdlc address rN` on the build issue while its PR is open. `autoRound` does
+not apply. A repair uses the
 original owned draft PR only. It must change files on the verified gated
 head. The controller regenerates the manifest in the same commit, records
 the pending push before it moves the branch, and repeats all six gates on
@@ -1065,7 +1076,7 @@ means a repository writer. Each command needs a new, unedited human comment.
 | `/sdlc pause`, `/sdlc cancel` | Requester or writer | Requester or writer | Writer |
 | `/sdlc resume`, `/sdlc retry` | Writer | Writer | Writer |
 | `/sdlc address rN` | Requester or writer | Requester or writer | Writer |
-| `/sdlc propose-maintenance JOB HASH` | Writer | Unsupported | Unsupported |
+| `/sdlc propose-maintenance RECOVERY-ID HASH` | Writer | Unsupported | Unsupported |
 | `/sdlc build [name]` | Reject | Reject | Writer at intake only, never on an existing lifecycle |
 
 The build requester is the writer who started the build, not necessarily

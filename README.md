@@ -1,16 +1,14 @@
 # Agentic SDLC Prototype
 
-A GitHub-native, approval-gated delivery pipeline. Label an issue
-`agentic-SDLC`; the controller preflights the baseline, then agents research it,
-propose a plan and bounded repair permissions, implement tasks,
-assess security, add tests, and review the integrated feature. A deterministic
-controller creates the final PR only after every required gate passes.
+A GitHub-native pipeline with human approval. Deliver code from an issue, or
+approve and merge specs separately before you request a build. A deterministic
+controller publishes each PR only after its required checks pass.
 
 **Automation is disabled until configured. Nothing here automatically merges
 code.** This is a single-repository, sequential prototype for Node.js/TypeScript
 projects, not a production-ready guarantee of correct or secure AI output.
 
-## Lifecycle
+## Lifecycle routes
 
 One mapping turns the issue labels into a lifecycle kind at intake (see the
 [label table](docs/spec-driven.md#lifecycles)). The registered kind selects the
@@ -25,60 +23,23 @@ configured labels gets one refusal comment and no lifecycle.
 
 ```mermaid
 flowchart TD
-  issue[Trusted issue label] --> preflight[Baseline scanner preflight and coverage measurement]
-  preflight --> research[Research and proposed plan]
-  research --> dependencies[Preflight declared dependencies when needed]
-  dependencies --> approval{Requester approval}
-  approval -->|Full revision| preflight
-  approval -->|Approve exact version| vendor[Approved vendor repair and rescan when needed]
-  vendor --> tasks[Native sub-issues and dependencies]
-  tasks -->|"Ready tasks remain"| coding[Sequential coding jobs]
-  tasks -->|"All tasks retained complete"| scans[CodeQL, dependency audit, secret scan]
-  coding -->|"More ready tasks or steps"| coding
-  coding -->|"All tasks complete"| scans
-  coding -->|"Small reversible ambiguity with an approved grant"| delegated[Record granted decision and resume stage]
-  delegated -->|"Invalidate old evidence"| coding
-  scans --> security[Independent security agent]
-  security --> testing[Independent testing agent]
-  testing -->|Tests changed| scans
-  testing -->|No changes| validation[Check coverage hints, execute sandboxed tests, and compare coverage]
-  security -->|Tests already prepared| validation
-  validation --> documentation[Documentation agent]
-  documentation -->|Docs changed| scans
-  documentation -->|No changes| review[Independent review agent]
-  review --> publication[Publish the gated head, advisory review, and completion check]
-  publication -->|First publication| pr[Open feature PR]
-  pr --> human[Human review and merge]
-  pr -->|"Optional: once at creation or by explicit round command"| wait[Wait for enabled Copilot and CodeQL sources]
-  wait -->|No new findings| pr
-  wait -->|New findings| triage[Read-only feedback triage]
-  triage -->|No fixes| replies[Report verdicts and reply to Copilot threads]
-  triage -->|Accepted fixes| draft[Convert the same PR to draft]
-  draft --> coding
-  publication -->|Gated repair on the same PR| ready[Mark ready for review]
-  ready --> replies --> pr
-  scans -->|Blocking findings| recovery[Classify and bound recovery]
-  security -->|Findings| recovery
-  testing -->|Findings| recovery
-  validation -->|Failures| recovery
-  documentation -->|Findings| recovery
-  review -->|Findings| recovery
-  coding -->|Incomplete work or conflict| recovery
-  preflight -->|Baseline defect| maintenance[Prepare a maintainer repair proposal]
-  preflight -->|"Secret finding or other prerequisite"| blocked
-  recovery -->|"Permitted coding repair"| coding
-  recovery -->|"Permitted retry or continuation"| continuation[Resume the registered stage]
-  recovery -->|"Eligible approval conflict before PR publication"| amendment[Propose scoped amendment]
-  recovery -->|"No authorized recovery or budget exhausted"| blocked[Wait for a human decision]
-  amendment --> decision{Explicit human approval}
-  decision -->|Approved| integrate[Integrate retained work and invalidate old evidence]
-  decision -->|Rejected| blocked
-  integrate --> tasks
-  recovery -->|Baseline defect before PR publication| maintenance
-  maintenance --> maintainer[Explicit draft publication and human review]
-  maintainer -->|"Merged, approved plan: request amendment"| amendment
-  maintainer -->|"Merged, no approval or restart intended: request revision"| preflight
+  Label["Writer applies agentic-SDLC"] --> Mode{"Spec mode enabled here?"}
+  Mode -->|No| Delivery["Delivery: plan and human approval"]
+  Delivery --> Code["Implement, scan, test, and review"]
+  Code --> DeliveryPR["Delivery PR for human review and merge"]
+  Mode -->|Yes| Spec["Spec change: check baseline and validate proposal"]
+  Spec --> SpecApproval["Human approval: lock affected existing features and bind approved requirements"]
+  SpecApproval --> SpecPR["Spec PR after secret scan, spec check, and read-only review"]
+  SpecPR --> Debt["Verified spec merge: not yet built"]
+  Debt -->|"Separate writer request, not an automatic trigger"| BuildIntake
+  BuildIntake["Build: build label or control-repository build command"] --> Freeze["Acquire build lock and freeze scope against the published spec"]
+  Freeze --> BuildApproval["Writer approves the plan and test grants"]
+  BuildApproval --> BuildGate["Implement against the freeze; run code gates and traceability"]
+  BuildGate --> BuildPR["Build PR with manifest for human review and merge"]
 ```
+
+See [Spec-driven development](docs/spec-driven.md) for intake, approval, and
+publication rules, or the [detailed delivery flow](docs/architecture.md#detailed-process-flow).
 
 Retry and continuation return to the registered stage: for example, an incomplete
 Security review resumes Security, not coding. Task-local decisions may leave
@@ -122,11 +83,10 @@ empty values default to `250`; accepted values are whole numbers from 1 to
 10,000. The limit is validated and captured once per agent workflow, so changing
 the variable affects subsequent runs without editing or recompiling workflows.
 
-Label intake requires that authorized human `labeled` event. The
-controller binds the request to the event's title and body; scheduled and manual
-reconciliation cannot authorize an issue that was already labeled. If the label
-was applied while automation was disabled, remove it and have a writer reapply
-it after enabling the controller.
+Label intake requires an authorized human `labeled` event or an authenticated
+target receipt. The controller binds the request to the event's title and body.
+A scan of labeled issues alone cannot authorize intake. If a local label event
+was missed, remove the label and have a writer apply it again.
 
 Research includes a **Technology and Architecture Decision**: application context,
 product requirements, credible alternatives, a recommendation, pipeline support,
@@ -171,10 +131,9 @@ Ordinary discussion does not grant approval. An approval binds to the stored
 plan hash, not an editable issue comment. Editing the original issue after
 planning stops execution until the request is replanned.
 
-Except for the build intake row, the table below applies to delivery. The [command rules](src/commands.ts)
-also generate the controls for registered spec changes and builds. A spec
-change does not support amendments or maintenance. A build has the same
-restrictions and requires a current repository writer for **every** command.
+The [command rules](src/commands.ts) also generate the controls on the issue.
+Amendments and maintenance are delivery only. A build requires a current
+repository writer for **every** command.
 Issue authorship does not grant build access. `/sdlc build [name]` cannot
 start or resume work on an existing record. In the spec-enabled control
 repository, a writer can post it on a new open issue without a build label.
@@ -182,8 +141,8 @@ Registered targets still use label intake.
 See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 
 In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)
-uses `agentic-SDLC-build` by default. A writer must apply the configured
-label. The controller locks the build and checks the full spec, manifest,
+uses `agentic-SDLC-build` by default. For label intake, a writer must apply
+the configured label. The controller locks the build and checks the full spec, manifest,
 constitutions and baseline tests before any job. A partial build leaves
 other features in debt. Review the snapshot, scope, test grants and plan
 hash before `/sdlc approve vN`. Use `/sdlc revise <feedback>` for a new
@@ -225,12 +184,12 @@ After it verifies the merge, the issue status says **Spec merged. Not yet built.
 | --- | --- | --- |
 | `/sdlc build [name]` | Repository writer | Start a build on a new open issue in the spec-enabled control repository |
 | `/sdlc approve vN` | Requester or writer | Approve the current plan |
-| `/sdlc revise <feedback>` | Requester or writer | Replan; require approval |
+| `/sdlc revise <feedback>` | Requester or writer; writer only for builds | Replan and require new approval; in `pr_open`, supersede only an open spec PR at the controller-owned head |
 | `/sdlc amend <feedback>` | Requester or writer; writer for trusted-baseline changes or unresolved maintainer prerequisites | Propose a source-preserving amendment to an already approved plan |
 | `/sdlc approve-amendment vN` | Requester or writer; writer when specified | Approve the exact amendment and integration |
 | `/sdlc reject-amendment vN` | Same required authority | Reject without discarding source |
-| `/sdlc propose-maintenance JOB HASH` | Repository writer | Explicitly publish the exact baseline repair as a draft PR |
-| `/sdlc address rN` | Requester or writer | Start the next enabled feedback round on the open feature PR |
+| `/sdlc propose-maintenance RECOVERY-ID HASH` | Repository writer | Publish the exact baseline repair as a draft PR; use the recovery ID (such as `42-3`) and the full 64-character lowercase hexadecimal hash |
+| `/sdlc address rN` | Requester or writer; writer only for builds | Post on the issue to start the next enabled round for the open PR |
 | `/sdlc pause` | Requester or writer | Invalidate active work and pause; rejected for a blocked or paused lifecycle |
 | `/sdlc resume` | Repository writer | Resume with a new job |
 | `/sdlc retry` | Repository writer | Retry an eligible block, including an exhausted PR feedback gate repair or a restored feature PR; cannot override a decision |
@@ -250,13 +209,14 @@ build PRs do not support this command.
 Feedback is **off by default**. The optional
 [`prFeedback` policy](docs/operations.md#pr-feedback-rounds) selects Copilot
 review threads, non-blocking pipeline CodeQL findings, or both. With
-`autoRound: true`, the controller starts one round at initial PR publication.
+`autoRound: true`, the controller can start one round at initial delivery or
+spec PR publication. It does not start a build feedback round.
 It waits for the selected sources on that commit, normally up to 60 minutes.
 No new findings means no jobs. Otherwise `triaging` uses a read-only `review`
 job to check each finding against the approved plan.
 
 Only `fix` findings go to `coding`. The controller makes the same PR a draft
-before any repair push. It runs all six gates again and publishes the advisory
+before any repair push. It runs the profile's gates again and publishes the advisory
 review and `SDLC / Complete` on the new head before marking the PR ready.
 For a build PR, the repair commit also contains the regenerated build
 manifest, and a round starts only with `/sdlc address rN`. The controller
@@ -384,7 +344,12 @@ compiler upgrades require deliberate review and validation.
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
 | [Worker](src/worker.ts) | Validate registered jobs and package bounded proposals |
 | [Validation](src/validate.ts) | Actual tests, coverage comparison, coverage-ignore hint check, baseline coverage measurement, scanner-result enforcement, proven-failure diagnostics |
-| [Spec model](src/spec.ts) | In-memory spec validation, requirement hashes, change detection and leaf test annotations. Not connected to delivery. |
+| [Profiles](src/profiles.ts) | Stage order, worker roles, and gates for delivery, spec changes, and builds |
+| [Commands](src/commands.ts) | Authorization and issue controls by kind, role, phase, and state |
+| [Spec model](src/spec.ts) | Spec validation, requirement hashes, change detection, manifests, and leaf test annotations |
+| [Spec proposals](src/spec-proposal.ts) | Validate previews, allocate requirement IDs, and protect approved requirement blocks |
+| [Build](src/build.ts) | Check the freeze, compute scope and test authority, and supply frozen spec inputs |
+| [Traceability](src/traceability.ts) | Bind passing tests to requirements in the approved build scope |
 | [Sandbox](src/sandbox.ts) | Test runs as an unprivileged user in a probed, read-only systemd unit, and safe collection of their output |
 | [Policy](.github/sdlc/policy.json) | File restrictions, test discovery, thresholds, and execution budgets |
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
