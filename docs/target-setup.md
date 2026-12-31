@@ -5,7 +5,8 @@ Once a target is enabled, a writer applies the intake label to an issue in the
 target, everyone uses `/sdlc` commands in comments on that issue, and the
 pipeline publishes the feature branch, final PR, and `SDLC / Complete` check in
 the target. State, workers, and both App keys stay in this repository; the
-target receives only a secret-free caller workflow.
+target receives a secret-free caller workflow. [Spec setup](#prepare-a-target-for-spec-mode)
+also adds protected files and a read-only check.
 
 [Registered Targets](operations.md#registered-targets) describes the moving
 parts, and [Cross-Repository Intake](architecture.md#cross-repository-intake)
@@ -46,6 +47,10 @@ With `--apply` it can:
 - create the intake label in the target, or fix its letter case;
 - commit the rendered caller to a branch in the target and open a pull request;
 - edit the local registry file, `.github/sdlc/targets.json`.
+
+For `spec: true`, a human must set Actions access and select both App
+installations. The scripts report missing settings instead of changing them.
+Setup can also open a separate spec setup PR. Neither script sets `spec`.
 
 It never creates or configures Apps, keys, environments, or branch rules; never
 pushes to this repository; never merges anything; and never changes
@@ -111,8 +116,8 @@ For a private or internal control repository, the Actions access level under
 | Private, organization-owned | Private repositories in another organization of the same enterprise | Enterprise |
 | Private, user-owned | Private repositories of the same user | User |
 
-The setup script checks the visibility and raises the access level when
-needed. Raising it lets workflows in those repositories call any reusable
+The setup script checks the visibility. For delivery setup only, it can raise
+the access level. Raising it lets workflows in those repositories call any reusable
 workflow in this repository. A caller never receives this repository's secrets,
 variables, or environments, but anyone who can read a caller's Actions runs,
 including outside collaborators, can read the called workflow's logs.
@@ -198,7 +203,7 @@ must allow installation on any account: in each App's settings, open
 its owner's account. Then install it from `https://github.com/apps/<app-slug>`
 and pick the target's account.
 
-If an App is already installed on the target's account, the setup script adds
+If an App is already installed on the target's account, delivery setup can add
 the target to that installation. Adding a repository needs administrator access
 to it, and GitHub may refuse the request for some token types; the script then
 tells you to add it under **Settings > GitHub Apps > Configure** instead. If your
@@ -306,6 +311,58 @@ Verification sends only `GET` requests. It repeats every setup check, requires
 the caller on the target's default branch to match the registered pin, and
 warns when the registry on this repository's default branch differs from your
 local file. It exits 0 when the target is ready.
+
+## Prepare a Target for Spec Mode
+
+Get explicit approval for each live change. Do not apply an intake label
+during setup. For a new target, complete steps 1 to 6 first. Leave `enabled`
+false. For an existing target, drain active work before the change.
+
+1. Select a reviewed `intake.receiptRef` on the control default branch that
+   includes the [spec action](../.github/actions/spec-check/action.yml).
+   Use a matching control checkout with Git installed. If necessary,
+   [upgrade the pin](#upgrading-the-receipt-pin) before spec setup.
+2. Set `"spec": true` on **only** this entry in your local
+   `.github/sdlc/targets.json`. Do not merge this change yet. You can use
+   `--registry FILE` for a proposed registry. A missing or false flag skips
+   spec setup, even if the shared policy has `spec`.
+3. Have a human write the target's first constitution. Use the
+   [template](../.specify/templates/constitution-template.md) as a guide.
+   Supply the reviewed UTF-8 file, not a secret or an unedited template.
+   Select a target user or visible team with write access for code review.
+   Omit `--constitution` if the target already has its own constitution.
+4. Preview the changes. After approval, repeat the command with `--apply`:
+
+   ```sh
+   scripts/sdlc-target-setup.sh --target octo-org/app \
+     --constitution ../app-constitution.md --spec-owner @octo-org/maintainers
+   ```
+
+5. Review the target PR on `sdlc/spec-setup-<tree prefix>`. Check the human
+   constitution at `.specify/memory/constitution.md`, templates, prompts,
+   license, notice and lock. Setup never replaces an existing constitution.
+   It creates missing `specs/` and `.sdlc/` directories with empty `.gitkeep`
+   files. It appends missing `/.specify/`, `/specs/` and `/.sdlc/` rules to
+   the active CODEOWNERS file. Check for later overrides, valid owners and
+   protection of `.github/`. Approve the constitution explicitly before merge.
+6. An administrator must allow the pinned control action and GitHub actions.
+   Confirm the new `.github/workflows/sdlc-spec.yml` runs `CI / Spec` on PRs
+   and merge groups. It checks every snapshot, even for unrelated changes.
+   It runs the control pin's `spec:check`, not a target package script.
+   After the check runs, require it and code-owner review on the default
+   branch. Protect `agentic/spec-*` and `agentic/build-*`. Confirm App
+   selection and Actions access. The file checks cannot prove these rules.
+7. After merge, run `scripts/sdlc-target-verify.sh --target octo-org/app`
+   with the same registry. Check any warning about an unpublished entry.
+   A missing constitution fails both verification and `CI / Spec`.
+   For a changed template, lock, or workflow, review and correct the target
+   file in a human PR. Setup refuses to overwrite a different file. When
+   changing the receipt pin, also update the spec action SHA in that workflow.
+8. Only with separate approval, merge the registry and policy changes, check
+   the caller and labels, then verify again before enabling intake. The
+   target needs both `spec: true` and `policy.spec` for new spec work.
+   Keep the check pin's policy limits in sync with the active control policy.
+   See [human spec edits](spec-driven.md#human-spec-edits) for local commands.
 
 ## 7. Enable
 

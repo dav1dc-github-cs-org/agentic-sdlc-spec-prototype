@@ -375,6 +375,13 @@ target must also have exactly this repository's visibility. See
 with the scripts in [Target Repository Setup](docs/target-setup.md). Targets have not yet
 completed a live pilot.
 
+For [target spec setup](docs/target-setup.md#prepare-a-target-for-spec-mode),
+start with a disabled registration. A human supplies or approves the target
+constitution. Setup proposes pinned Spec Kit files, owner rules, and a
+read-only `CI / Spec` workflow in a target PR. It does not opt the target in.
+The Reader records the target's own constitution hash in the source manifest.
+A change after approval requires a new plan.
+
 State uses `schemaVersion: 2`. Valid version-1 records, with or without cost
 accounting, are upgraded automatically by the controller without resetting plans,
 approvals, tasks, or evidence. Missing historical costs are marked as unavailable,

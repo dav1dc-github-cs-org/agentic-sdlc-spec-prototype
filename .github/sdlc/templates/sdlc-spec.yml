@@ -1,0 +1,19 @@
+name: SDLC Spec
+on:
+  pull_request:
+  merge_group:
+    types: [checks_requested]
+permissions:
+  contents: read
+jobs:
+  spec:
+    name: CI / Spec
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: __CONTROL_REPOSITORY__/.github/actions/spec-check@__RECEIPT_REF__

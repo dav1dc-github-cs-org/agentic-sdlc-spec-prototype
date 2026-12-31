@@ -6,6 +6,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=lib/sdlc-target.sh
 . "$ROOT/scripts/lib/sdlc-target.sh"
+# shellcheck source-path=SCRIPTDIR source=lib/sdlc-target-spec.sh
+. "$ROOT/scripts/lib/sdlc-target-spec.sh"
 
 usage() {
   cat <<'EOF'
@@ -20,6 +22,7 @@ Options:
   --skip-apps           skip the App installation checks, for tokens that cannot list installations
   -h, --help            show this help
 
+For spec: true, also checks the target constitution, pinned files, owners, directories and CI / Spec.
 Exit status: 0 when ready, 1 when a check failed, 2 on a usage error.
 EOF
 }
@@ -48,6 +51,7 @@ print_header
 REF=$(jq -r .intake.receiptRef <<<"$ENTRY")
 say "Receipt pin    $REF"
 run_checks "$REF"
+check_spec "$REF"
 section 'Registry'
 ok "$(describe_entry)"
 check_published_entry

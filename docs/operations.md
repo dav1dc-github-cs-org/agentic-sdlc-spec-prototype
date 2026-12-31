@@ -727,7 +727,7 @@ No verdict dismisses an alert or suppresses a scanner result.
 ## Registered Targets
 
 This repository can act as a control plane for other repositories. A registered
-target receives only a secret-free caller workflow; state, workers, and both App
+target receives a secret-free caller workflow; state, workers, and both App
 keys stay here. A writer applies the intake label to a target issue, and the
 requester and writers post `/sdlc` commands as comments on that same issue. The
 feature branch, final PR, and `SDLC / Complete` check are published in the
@@ -789,7 +789,7 @@ The intake pieces are:
 
 | Piece | Location | Purpose |
 | --- | --- | --- |
-| Registry | [`.github/sdlc/targets.json`](../.github/sdlc/targets.json) | Target ID, name, enabled flag, activation time, receipt pin |
+| Registry | [`.github/sdlc/targets.json`](../.github/sdlc/targets.json) | Target ID, name, enabled flag, optional spec flag, activation time, receipt pin |
 | Receipt workflow | [`.github/workflows/sdlc-intake-receipt.yml`](../.github/workflows/sdlc-intake-receipt.yml) | Callee that snapshots the label event into an artifact |
 | Caller template | [`.github/sdlc/templates/sdlc-intake.yml`](../.github/sdlc/templates/sdlc-intake.yml) | Rendered into the target as `.github/workflows/sdlc-intake.yml` |
 | Cursor | `targets/<id>/intake.json` on `sdlc-state` | Scan window and decided receipt runs |
@@ -839,6 +839,28 @@ the same enterprise, or `user` for a user-owned private repository's other
 private repositories. The target's own Actions policy must allow GitHub-authored
 actions. Receipt artifacts contain the issue title and body and are visible to
 anyone who can read the target's Actions runs.
+
+### Target spec files
+
+Follow [Prepare a Target for Spec Mode](target-setup.md#prepare-a-target-for-spec-mode)
+before enablement. A missing or false `spec` flag keeps delivery setup.
+For `"spec": true`, setup and verification check the target's `.specify/`
+snapshot, human constitution, `specs/`, `.sdlc/`, owner rules and `CI / Spec`.
+These checks apply even before `policy.spec` exists. Only a reviewed registry
+change and the shared policy together opt an enabled target into spec intake.
+
+The [target workflow](../.github/sdlc/templates/sdlc-spec.yml) runs a control
+action pinned to `receiptRef`. It checks the target merge against the event
+base without an App key. A human must allow that action, configure Actions
+access and App selection, protect the branches and require `CI / Spec` and
+code-owner review. Do not permit the controller to bypass them. Update the
+action pin when the trusted checker or policy changes.
+
+The Reader binds target spec and constitution paths and the target
+constitution hash to each spec or build job. It checks the approved base
+against the current target branch. If the constitution changes, use
+`/sdlc revise <feedback>` for a new plan. Do not substitute the control
+repository's constitution.
 
 ### Reader App
 

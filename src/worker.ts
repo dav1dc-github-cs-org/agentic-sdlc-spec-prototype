@@ -15,7 +15,7 @@ import { GitHub } from './github.ts';
 import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
   type TargetRef } from './lifecycle.ts';
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
-import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory,
+import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory, sourceMetadata,
   verifyManifest, workerTarget } from './source.ts';
 import { checkSpecSnapshot, specInputRules, specIssue, type SpecIssue } from './spec.ts';
 import { readSpecBase, readSpecFiles, SpecInputError } from './spec-io.ts';
@@ -146,10 +146,13 @@ function workerInput() {
   return input;
 }
 
-function sourceManifest(state: Lifecycle, target: TargetRef, input: ReturnType<typeof workerInput>, policy: Policy): string[] {
+function sourceManifest(state: Lifecycle, target: TargetRef, input: ReturnType<typeof workerInput>, policy: Policy) {
   const directory = resolve(process.env.GITHUB_WORKSPACE ?? process.cwd(), process.env.SDLC_SOURCE_DIR ?? sourceDirectory);
-  return verifyManifest(readManifest(directory), { target, issue: input.issue, job: input.job,
+  const manifest = readManifest(directory);
+  verifyManifest(manifest, { target, issue: input.issue, job: input.job, kind: state.kind,
+    constitutionHash: state.build?.constitutionHash, preflight: state.job?.purpose === 'baseline_preflight',
     controlSha: input.controlSha, commits: sourceCommits(state) }, policy);
+  return manifest;
 }
 
 export async function prepare(registry = join(root, registryPath)): Promise<void> {
@@ -164,7 +167,8 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   const record = await github.load(input.issue);
   if (!record) throw new Error('No registered lifecycle');
   prepareContext(record.state, input);
-  const baselineTests = target ? sourceManifest(record.state, target, input, policy) : await github.baselineTests(record.state);
+  const manifest = target && sourceManifest(record.state, target, input, policy);
+  const baselineTests = manifest?.baselineTests ?? await github.baselineTests(record.state);
   const job = record.state.job!;
   const profile = profileFor(record.state.kind);
   if (isCheck(job.stage) && (input.kind ?? 'delivery') !== profile.kind) throw new Error('Missing registered check kind');
@@ -196,6 +200,8 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   state.evidence = state.evidence.map(({ advisories, ...item }) => item);
   writeFileSync(join(workspace, '.sdlc-context.json'), JSON.stringify({
     state, policy, capabilities,
+    ...(manifest && 'constitutionHash' in manifest ? { sourceSpec: { specPaths: manifest.specPaths,
+      constitutionPaths: manifest.constitutionPaths, constitutionHash: manifest.constitutionHash } } : {}),
     decisions: job.purpose && job.purpose !== 'pr_feedback' ? [] : activeDecisions(record.state),
     ...(job.purpose === 'pr_feedback' ? { findings: prFeedback!.findings } : {}),
     ...(prFeedback?.status === 'repairing' && ['code', 'review'].includes(job.stage) ? { repairs: feedbackFixes(prFeedback) } : {}),
@@ -428,7 +434,7 @@ export async function source(registry = join(root, registryPath)): Promise<void>
   if (!record) throw new Error('No registered lifecycle');
   prepareContext(record.state, input);
   const commits = sourceCommits(record.state);
-  const baselineTests = await github.baselineTests(record.state);
+  const metadata = await sourceMetadata(record.state, policy, target.spec === true, github);
   const directory = join(process.env.GITHUB_WORKSPACE ?? process.cwd(), sourceDirectory);
   mkdirSync(directory, { recursive: true });
   const outputs: string[] = [];
@@ -440,8 +446,8 @@ export async function source(registry = join(root, registryPath)): Promise<void>
   } else {
     bundle = createBundle({ remote: `https://github.com/${target.repository}.git`, token, commits, output: join(directory, bundleFile) });
   }
-  const manifest = manifestSchema.parse({ schemaVersion: 1, target, issue: input.issue, job: input.job,
-    controlSha: input.controlSha, commits, bundle, baselineTests });
+  const manifest = manifestSchema.parse({ schemaVersion: 1, target: { id: target.id, repository: target.repository },
+    issue: input.issue, job: input.job, controlSha: input.controlSha, commits, bundle, ...metadata });
   writeFileSync(join(directory, manifestFile), JSON.stringify(manifest));
   if (process.env.GITHUB_OUTPUT && outputs.length) appendFileSync(process.env.GITHUB_OUTPUT, `${outputs.join('\n')}\n`);
 }

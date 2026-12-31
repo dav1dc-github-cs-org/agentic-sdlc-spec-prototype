@@ -4,12 +4,14 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
+import { constitutionHash } from '../src/changes.ts';
 import { policySchema } from '../src/contracts.ts';
 import { approvePlan, makePlan } from '../src/domain.ts';
 import { createLifecycle, startJob, type Lifecycle } from '../src/lifecycle.ts';
 import { beginAmendment, decideAmendment } from '../src/recovery.ts';
-import { bundleFile, createBundle, manifestFile, materialize, readManifest, sourceCommits, sourceDirectory, verifyManifest,
+import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory, sourceMetadata, verifyManifest,
   workerTarget, type Manifest } from '../src/source.ts';
+import { constitutionPath } from '../src/spec.ts';
 import { intakeWorkflow } from '../src/targets.ts';
 import { prepare, source } from '../src/worker.ts';
 
@@ -92,7 +94,7 @@ test('materialization refuses unregistered commits, tampered bundles, and unsafe
     const bundle = createBundle({ remote: directory, commits, output, protocol: 'file' });
     const workspace = join(root, 'workspace');
     mkdirSync(workspace);
-    const write = (value: Manifest) => writeFileSync(join(artifact, manifestFile), JSON.stringify(value));
+    const write = (value: unknown) => writeFileSync(join(artifact, manifestFile), JSON.stringify(value));
     const attempt = (sha: string, destination = 'source') => materialize({ directory: artifact, destination, sha, workspace });
     write(manifest(commits, bundle));
     assert.throws(() => attempt('f'.repeat(40)), /not part of the registered source bundle/);
@@ -107,7 +109,7 @@ test('materialization refuses unregistered commits, tampered bundles, and unsafe
     assert.throws(() => attempt(commits.source), /digest does not match/);
     write(manifest(commits, null));
     assert.throws(() => attempt(commits.source), /carries no source bundle/);
-    write({ ...manifest(commits, bundle), extra: true } as Manifest);
+    write({ ...manifest(commits, bundle), extra: true });
     assert.throws(() => attempt(commits.source));
     rmSync(join(artifact, manifestFile));
     writeFileSync(join(root, 'elsewhere.json'), JSON.stringify(manifest(commits, bundle)));
@@ -176,6 +178,77 @@ test('the source commit set follows the registered job and its preflight probe',
   assert.equal(sourceCommits(state).scan, 'f'.repeat(40));
 });
 
+test('the Reader binds spec paths and the target constitution to the bundle and rejects drift after approval', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'sdlc-spec-source-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { directory } = origin(root);
+  const enabled = policySchema.parse({ ...policy, spec: { constitutionPaths: ['rules/**'] } });
+  const base = commit(directory, { [constitutionPath]: 'Human policy', '.specify/.hidden': 'protected', 'rules/extra.md': 'rules' }, 'policy');
+  const head = commit(directory, { 'specs/012-note/spec.md': 'draft' }, 'feature');
+  const state = createLifecycle(123, 'requester', 'Feature', base, 'main', controlSha, target, 'spec_change');
+  state.headSha = head;
+  state.plan = makePlan('Plan', 0);
+  state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1,
+    authorized: true, actor: 'requester', commentId: 1, at: '2026-09-17T12:00:00Z' });
+  state.phase = 'validating';
+  const job = startJob(state, 'validate', '2026-09-17T12:01:00Z');
+  let current = base;
+  const reader = {
+    head: async (branch: string) => { assert.equal(branch, 'main'); return current; },
+    sourceFiles: async (sha: string) => new Map(git(directory, 'ls-tree', '-rt', sha).split('\n').map(line => {
+      const [mode, type, object, path] = line.split(/\s+/);
+      return [path!, { mode, type, sha: object }];
+    })),
+  };
+  const metadata = await sourceMetadata(state, enabled, true, reader);
+  const commits = sourceCommits(state);
+  const bundle = createBundle({ remote: directory, commits, output: join(root, bundleFile), protocol: 'file' });
+  const legacy = manifest(commits, bundle, { job: job.id });
+  writeFileSync(join(root, manifestFile), JSON.stringify({ ...legacy, ...metadata }));
+  const written = readManifest(root);
+  assert.ok('constitutionHash' in written);
+  assert.deepEqual(written.specPaths, ['specs/012-note/spec.md']);
+  assert.deepEqual(written.constitutionPaths, ['.specify/.hidden', constitutionPath, 'rules/extra.md']);
+  assert.equal(written.constitutionHash, constitutionHash(await reader.sourceFiles(base), enabled));
+  const expected = { target, job: job.id, issue: state.issueNumber, controlSha, commits, kind: state.kind };
+  assert.deepEqual(verifyManifest(written, expected, enabled), ['test/existing.test.ts']);
+  materialize({ directory: root, destination: 'source', sha: head, workspace: root });
+  assert.equal(readFileSync(join(root, 'source', constitutionPath), 'utf8'), 'Human policy');
+  assert.deepEqual(manifestSchema.parse(legacy), legacy);
+  assert.throws(() => verifyManifest(legacy, expected, enabled), /lacks spec metadata/);
+  for (const change of [{ constitutionPaths: [] }, { specPaths: ['src/app.ts'] }, { constitutionPaths: [constitutionPath, 'src/app.ts'] }]) {
+    assert.throws(() => verifyManifest({ ...written, ...change }, expected, enabled), /metadata does not match/);
+  }
+  for (const change of [{ constitutionHash: undefined }, { constitutionHash: 'invalid' }, { specPaths: ['specs/../src'] },
+    { specPaths: ['specs/b', 'specs/a'] }, { constitutionPaths: [constitutionPath, constitutionPath] }]) {
+    assert.equal(manifestSchema.safeParse({ ...written, ...change }).success, false);
+  }
+  assert.throws(() => verifyManifest(written, { ...expected, kind: 'build', constitutionHash: '0'.repeat(64) }, enabled),
+    /metadata does not match/);
+  await assert.rejects(sourceMetadata(state, enabled, false, reader), /not enabled/);
+  await assert.rejects(sourceMetadata(state, policy, true, reader), /not enabled/);
+  current = commit(directory, { 'README.md': 'unrelated' }, 'docs');
+  assert.deepEqual(await sourceMetadata(state, enabled, true, reader), metadata);
+  current = commit(directory, { [constitutionPath]: 'New human policy' }, 'policy change');
+  await assert.rejects(sourceMetadata(state, enabled, true, reader), /constitution changed; use \/sdlc revise/);
+});
+
+test('only baseline preflight can pass a missing target constitution to the diagnostic check', async () => {
+  const enabled = policySchema.parse({ ...policy, spec: {} });
+  const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40), 'main', controlSha, target, 'spec_change');
+  const reader = { sourceFiles: async () => new Map(), head: async () => assert.fail('No approved base yet') };
+  await assert.rejects(sourceMetadata(state, enabled, true, reader), /Missing or invalid target constitution/);
+  state.phase = 'preflighting';
+  state.preflight = { kind: 'baseline', sourceSha: state.baseSha, resumePhase: 'researching' };
+  const job = startJob(state, 'validate', '2026-09-17T12:01:00Z');
+  const commits = sourceCommits(state);
+  const metadata = await sourceMetadata(state, enabled, true, reader);
+  const written = manifestSchema.parse({ ...manifest(commits, null), ...metadata });
+  const expected = { target, job: job.id, issue: state.issueNumber, controlSha, commits, kind: state.kind };
+  assert.deepEqual(verifyManifest(written, { ...expected, preflight: true }, enabled), []);
+  assert.throws(() => verifyManifest(written, expected, enabled), /metadata does not match/);
+});
+
 function writeRegistry(root: string, targets: unknown[]): string {
   const path = join(root, 'targets.json');
   writeFileSync(path, JSON.stringify({ schemaVersion: 1, targets }));
@@ -201,6 +274,8 @@ test('workers serve only the enabled registered target named by the dispatch', (
     }
     assert.throws(() => workerTarget({ ...env, SDLC_TARGET_OWNER: '' }, path));
     assert.throws(() => workerTarget({ ...env, GITHUB_REPOSITORY_ID: '' }, path));
+    assert.deepEqual(workerTarget(env, writeRegistry(root, [registered({ spec: false })])), target);
+    assert.deepEqual(workerTarget(env, writeRegistry(root, [registered({ spec: true })])), { ...target, spec: true });
     assert.throws(() => workerTarget(env, writeRegistry(root, [registered({ id: 1, repository: 'owner/control' })])), /control repository/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

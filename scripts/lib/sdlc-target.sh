@@ -15,6 +15,7 @@ CALLER_PR=''
 INSTALLATIONS=''
 INSTALLATIONS_ERROR=''
 VALUE=''
+SPEC=0
 
 INTAKE_WORKFLOW='.github/workflows/sdlc-intake.yml'
 RECEIPT_WORKFLOW='.github/workflows/sdlc-intake-receipt.yml'
@@ -174,6 +175,8 @@ check_visibility() {
   current=$(jq -r .access_level "$SDLC_WORK/access.json")
   if [ "$current" = "$required" ] || { [ "$required" = organization ] && [ "$current" = enterprise ]; }; then
     ok "$CONTROL workflows are accessible at level $current"
+  elif [ "$SPEC" = 1 ]; then
+    fail "Administrator: set the Actions access level of $CONTROL to $required"
   elif needs_change "Set the Actions access level of $CONTROL from $current to $required"; then
     api_send PUT "repos/$CONTROL/actions/permissions/access" "{\"access_level\":\"$required\"}" ||
       fail "Could not set the access level: $API_ERROR"
@@ -339,6 +342,8 @@ check_app() { # NAME APP_ID PERMISSIONS EXCLUSIVE
   fi
   if jq -s -e --argjson target "$TARGET_ID" 'any(.[].repositories[]?; .id == $target)' "$SDLC_WORK/installation-repositories.json" >/dev/null; then
     ok "$TARGET is selected in installation $id"
+  elif [ "$SPEC" = 1 ]; then
+    fail "Administrator: add $TARGET to the $name App installation $id"
   elif needs_change "Add $TARGET to the $name App installation $id"; then
     api_send PUT "user/installations/$id/repositories/$TARGET_ID" ||
       fail "Could not add $TARGET to installation $id ($API_ERROR); add it under Settings > GitHub Apps > Configure"
@@ -488,6 +493,10 @@ registry_lookup() {
   ENTRY=$(jq -c '.[0]' <<<"$matches")
   if [ "$(jq -r .id <<<"$ENTRY")" != "$TARGET_ID" ] || [ "$(lower "$(jq -r .repository <<<"$ENTRY")")" != "$(lower "$TARGET")" ]; then
     abort "The registry records $(jq -r '"\(.repository) (ID \(.id))"' <<<"$ENTRY"), but GitHub reports $TARGET (ID $TARGET_ID); a renamed or recreated repository needs a deliberate registry edit"
+  fi
+  if jq -e 'has("spec")' <<<"$ENTRY" >/dev/null; then
+    jq -e '.spec | type == "boolean"' <<<"$ENTRY" >/dev/null || abort 'The target spec flag must be a Boolean'
+    if jq -e '.spec' <<<"$ENTRY" >/dev/null; then SPEC=1; fi
   fi
 }
 
