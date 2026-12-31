@@ -1,8 +1,9 @@
-import { globSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { globSync, realpathSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { z } from 'zod';
 import { isSafePath, isTestPath, type SnapshotEntry } from './changes.ts';
 import { maxStateBytes, traceabilitySchema, type FrozenBuild, type Policy, type Report, type Traceability } from './contracts.ts';
+import { readUntrusted } from './sandbox.ts';
 import { scanAnnotations } from './spec.ts';
 
 export const runtimeReportLimit = 8_000_000;
@@ -76,10 +77,16 @@ export function readTraceTests(root: string, policy: Policy) {
   for (const path of paths) {
     if (!isSafePath(path) || path.length > 240) throw new TraceFailure('Unsafe test path.');
     const file = join(directory, path);
-    const stat = lstatSync(file);
-    if (!stat.isFile() || relative(directory, realpathSync(file)).split(sep).join('/') !== path ||
-        stat.size > maxStateBytes || (remaining -= stat.size) < 0) throw new TraceFailure(`Unsupported test file: ${path}`);
-    try { files.set(path, new TextDecoder('utf-8', { fatal: true }).decode(readFileSync(file))); }
+    const parent = dirname(file);
+    // The verified checkout has no concurrent writer in this job. Reject aliases in its parent path, and check
+    // the final entry's type and size on the same no-follow descriptor used to read its bytes.
+    if (realpathSync(parent) !== parent) throw new TraceFailure(`Unsupported test directory: ${path}`);
+    let bytes: Buffer | undefined;
+    try { bytes = readUntrusted(join(parent, basename(file)), Math.min(maxStateBytes, remaining)); }
+    catch (error) { throw new TraceFailure(`Unsupported test file: ${path}`, { cause: error }); }
+    if (!bytes) throw new TraceFailure(`Missing test file: ${path}`);
+    remaining -= bytes.length;
+    try { files.set(path, new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
     catch (error) {
       if (!(error instanceof TypeError)) throw error;
       throw new TraceFailure(`Unsupported test file: ${path}`);
@@ -161,11 +168,11 @@ export function validateConvergence(report: Report, build: FrozenBuild, files: R
       }
     }
     if (tests.some(path => !isTestPath(path, policy))) throw new Error(`Trace test path is outside the test set: ${id}`);
+    if (!retired.has(id) && (!code.length || !tests.length)) throw new Error(`Active trace requires code and test paths: ${id}`);
   }
   if (report.outcome === 'pass') {
     if (report.convergence !== 'converged' || !report.trace ||
-        [...inScope].some(id => !report.trace?.[id]) ||
-        active.some(id => !report.trace?.[id]?.code.length || !report.trace[id].tests.length)) {
+        [...inScope].some(id => !report.trace?.[id])) {
       throw new Error('Converged review requires a complete build trace');
     }
   } else if (report.outcome === 'changes_requested') {

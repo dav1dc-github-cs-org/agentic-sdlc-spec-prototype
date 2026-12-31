@@ -5416,7 +5416,7 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
   const path = 'test/reader.test.ts';
   const code = 'apps/notes/main.js';
   const complete = { [id]: { code: [code], tests: [path] } };
-  for (const variant of ['fake path', 'missing trace', 'outside scope', 'repair', 'converged'] as const) {
+  for (const variant of ['fake path', 'missing trace', 'empty active trace', 'outside scope', 'repair', 'converged'] as const) {
     const { platform, controller } = await buildCoding(undefined, undefined, { ...specPolicy, maxRepairs: 1 });
     const enter = async () => {
       platform.patch(state => {
@@ -5447,9 +5447,9 @@ test('build convergence rejects fake paths and incomplete traces and bounds the 
     } else if (variant !== 'repair') {
       if (variant === 'outside scope') platform.finish({ outcome: 'changes_requested', convergence: [{ id: 'REQ-013-001', gap: 'Add a test' }] });
       else platform.finish({ convergence: 'converged', trace: variant === 'missing trace' ? {} :
-        { [id]: { ...complete[id], code: ['apps/notes/missing.js'] } } });
+        { [id]: { ...complete[id], code: variant === 'empty active trace' ? [] : ['apps/notes/missing.js'] } } });
       await controller.tick(123);
-      assert.match(platform.stored!.state.error!, /Trace path is not a file|complete build trace|in-scope convergence gaps/);
+      assert.match(platform.stored!.state.error!, /Trace path is not a file|complete build trace|Active trace requires|in-scope convergence gaps/);
       assert.equal(platform.stored!.state.repairs, 0);
     } else {
       const gap: Partial<Report> = { outcome: 'changes_requested', trace: complete, convergence: [{ id, gap: 'Check the blank note case' }] };
@@ -5689,11 +5689,12 @@ test('an exhausted build budget stops the lifecycle without truncating the scope
 
 // The real worker runs against a git checkout of the frozen baseline. Prepare writes the checkpoint, the agent edits the checkout
 // and reports, and collect packages the result. GitHub is mocked, and the controller reads exactly the file that collect wrote.
-function workerCheckout() {
+function workerCheckout(extra: Record<string, string> = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'sdlc-build-worker-'));
   const source = join(directory, 'source');
   const files = new Map([[constitutionPath, 'Constitution']]);
   for (const name of ['spec.md', 'plan.md', 'requirements.json']) files.set(`specs/012-read-note/${name}`, readNote(name));
+  for (const [path, text] of Object.entries(extra)) files.set(path, text);
   for (const [path, text] of files) {
     mkdirSync(dirname(join(source, path)), { recursive: true });
     writeFileSync(join(source, path), text);
@@ -5734,7 +5735,8 @@ globalThis.fetch = async (input, init) => {
 };
 `;
 
-function runWorker(checkout: ReturnType<typeof workerCheckout>, state: Lifecycle, limits: object, edits: Record<string, string>) {
+function runWorker(checkout: ReturnType<typeof workerCheckout>, state: Lifecycle, limits: object, edits: Record<string, string>,
+  report: Partial<Report> = { outcome: 'pass', summary: 'Implemented the task.' }) {
   const { directory, source } = checkout;
   const job = state.job!;
   const preload = join(directory, 'mock-github.mjs');
@@ -5750,15 +5752,45 @@ function runWorker(checkout: ReturnType<typeof workerCheckout>, state: Lifecycle
   assert.equal(prepared.status, 0, prepared.stderr);
   const result = join(directory, '.sdlc-output/result.json');
   // Prepare leaves an incomplete-work checkpoint as the result until the agent collects a real one.
-  const checkpoint = JSON.parse(readFileSync(result, 'utf8')) as Report;
+  const checkpoint = ['code', 'security'].includes(job.stage) ? JSON.parse(readFileSync(result, 'utf8')) as Report : undefined;
   for (const [path, text] of Object.entries(edits)) {
     mkdirSync(dirname(join(source, path)), { recursive: true });
     writeFileSync(join(source, path), text);
   }
-  writeFileSync(join(directory, '.sdlc-output/report.json'), JSON.stringify({ outcome: 'pass', summary: 'Implemented the task.' }));
+  writeFileSync(join(directory, '.sdlc-output/report.json'), JSON.stringify(report));
   const collected = run('collect');
   return { checkpoint, collected, result: JSON.parse(readFileSync(result, 'utf8')) as Report };
 }
+
+test('a retirement-only convergence trace with no paths survives collection, acceptance, and state decoding', async () => {
+  const id = 'REQ-012-002';
+  const trace = { [id]: { code: [], tests: [] } };
+  const checkout = workerCheckout({ [buildManifestPath]: retirement });
+  try {
+    const { platform, controller } = await buildCoding(input => { input.files.set(buildManifestPath, retirement); },
+      undefined, specPolicy, [buildTask('remove', [id])], checkout.sha);
+    platform.patch(state => {
+      state.job = undefined;
+      state.phase = 'reviewing';
+      for (const task of state.tasks) task.completed = true;
+      const build = frozenBuild(state);
+      assert.deepEqual(build.requirements.map(({ id }) => id), ['REQ-012-002']);
+      state.evidence = [{ stage: 'validate', kind: 'build', sha: state.headSha, jobId: 'validation', runId: 7,
+        summary: 'No retired annotations remain.', specHash: build.specHash,
+        traceability: { buildHash: buildHash(build), planHash: state.plan!.hash, tests: {} } }];
+    });
+    await controller.tick(123);
+    const { collected, result } = runWorker(checkout, platform.stored!.state, {}, {},
+      { outcome: 'pass', summary: 'Retired behavior and tests are absent.', convergence: 'converged', trace });
+    assert.equal(collected.status, 0, collected.stderr);
+    assert.deepEqual(result.trace, trace);
+    platform.finish(result);
+    await controller.tick(123);
+    const stored = lifecycleSchema.parse(JSON.parse(JSON.stringify(platform.stored!.state)));
+    assert.deepEqual(stored.evidence.find(item => item.stage === 'review')?.trace, trace);
+    assert.equal(platform.published, 0);
+  } finally { rmSync(checkout.directory, { recursive: true, force: true }); }
+});
 
 test('a build over its file or byte budget returns a stop-only result from the real collector, and the controller blocks without a retry', async () => {
   const sameBytes = /Change-size budget exceeded \(build limits: 12 tasks, 80 jobs, 60 files, 10 bytes\)/;
@@ -5778,7 +5810,7 @@ test('a build over its file or byte budget returns a stop-only result from the r
         const before = platform.stored!.state;
         const dispatched = platform.dispatched.length;
         const { checkpoint, collected, result } = runWorker(checkout, before, limits, edits);
-        assert.equal(checkpoint.blocker?.category, 'incomplete_work', label);
+        assert.equal(checkpoint?.blocker?.category, 'incomplete_work', label);
         // The collector replaces the checkpoint with a stop: bound to the job, no changes, and nothing else to retry.
         assert.equal(collected.status, 0, collected.stderr);
         assert.match(collected.stderr, /^Build stopped: .*Do not shorten, split or retry the work/, label);

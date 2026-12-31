@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { traceReporter, traceTests } from '../src/traceability.ts';
-import { approvedBuild, fixtureBaseline } from './fixtures/build.ts';
+import { buildTraceIds, readTraceTests, traceReporter, traceTests } from '../src/traceability.ts';
+import { approvedBuild, enabledPolicy, fixtureBaseline, plannedBuild, readNote, readerRecord } from './fixtures/build.ts';
+import { checkSpecSnapshot } from '../src/spec.ts';
+import { frozenBuild } from '../src/build.ts';
+import { maxStateBytes } from '../src/contracts.ts';
 import { startJob } from '../src/lifecycle.ts';
 
 const id = 'REQ-012-001';
@@ -58,6 +61,53 @@ test('rejects invalid source annotations and new unlinked tests with only IDs an
     assert.throws(() => check(source), (thrown: Error) => error.test(thrown.message) && !thrown.message.includes('secret test label'));
   }
   assert.throws(() => check(`${example}\ntest('new orphan', () => {});`, report, files(example)), /New test has no annotation/);
+});
+
+test('a partial build requires a passing test for each active rework requirement but not for debt outside the selection', async () => {
+  const baseline = fixtureBaseline({}, readerRecord.active, '1'.repeat(64));
+  for (const file of ['spec.md', 'plan.md']) baseline.files.set(`specs/013-other/${file}`, readNote(file).replaceAll('REQ-012-', 'REQ-013-'));
+  const derived = checkSpecSnapshot(baseline.files, enabledPolicy.spec!, { base: baseline.files, derive: true });
+  assert.deepEqual(derived.issues, []);
+  for (const [path, text] of derived.derived) baseline.files.set(path, text);
+  const build = frozenBuild(await plannedBuild(baseline, [], ['012']));
+  assert.deepEqual(build.scope, { added: [], modified: [], retired: [], rework: ['012'] });
+  const { active, retired } = buildTraceIds(build);
+  assert.deepEqual(active, [id]);
+  assert.deepEqual(traceTests(files(example), new Map(), report, active, effective, retired),
+    { [id]: [{ path, name: [name] }] });
+  const legacy = `test('old behavior', () => {});`;
+  const legacyReport = report.replaceAll(name, 'old behavior');
+  assert.throws(() => traceTests(files(legacy), files(legacy), legacyReport, active, effective, retired), /No passing test.*REQ-012-001/);
+});
+
+test('reads only contained regular UTF-8 test files within file and aggregate limits', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sdlc-trace-read-'));
+  try {
+    const testDir = join(dir, 'test');
+    const candidate = join(testDir, 'notes.test.ts');
+    const outside = join(dir, 'outside');
+    mkdirSync(testDir);
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'notes.test.ts'), example);
+    writeFileSync(candidate, example);
+    assert.deepEqual([...readTraceTests(dir, enabledPolicy)], [['test/notes.test.ts', example]]);
+    writeFileSync(candidate, Buffer.from([0xff]));
+    assert.throws(() => readTraceTests(dir, enabledPolicy), /Unsupported test file: test\/notes.test.ts/);
+    truncateSync(candidate, maxStateBytes + 1);
+    assert.throws(() => readTraceTests(dir, enabledPolicy), /Unsupported test file: test\/notes.test.ts/);
+    rmSync(candidate);
+    symlinkSync(join(outside, 'notes.test.ts'), candidate);
+    assert.throws(() => readTraceTests(dir, enabledPolicy), /Unsupported test file: test\/notes.test.ts/);
+    rmSync(candidate);
+    symlinkSync(outside, join(testDir, 'alias'), 'dir');
+    assert.throws(() => readTraceTests(dir, { ...enabledPolicy, testPaths: ['test/alias/notes.test.ts'] }), /Unsupported test directory/);
+    for (let i = 0; i <= 20; i++) {
+      const path = join(testDir, `limit${String(i).padStart(2, '0')}.test.ts`);
+      writeFileSync(path, '');
+      truncateSync(path, maxStateBytes);
+    }
+    assert.throws(() => readTraceTests(dir, enabledPolicy), /Unsupported test file: test\/limit20.test.ts/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('rejects missing, duplicate, skipped, todo, truncated and wrong-path runtime records', () => {

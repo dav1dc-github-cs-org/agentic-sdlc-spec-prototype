@@ -345,7 +345,8 @@ const reviewFindingSchema = z.object({
   path: location.path, line: numberSchema,
   requirementIds: scopeIds, target: z.enum(['bound_text', 'prose', 'plan']), text: text.max(2000),
 }).strict();
-const traceSchema = z.record(finalIdSchema, z.object({ code: paths, tests: paths }).strict())
+const tracePaths = z.array(text.max(240)).max(60);
+const traceSchema = z.record(finalIdSchema, z.object({ code: tracePaths, tests: tracePaths }).strict())
   .refine(trace => Object.keys(trace).length <= maxPlanRequirements && JSON.stringify(trace).length <= maxFindingChars,
     'Trace budget exceeded');
 const convergenceSchema = z.union([z.literal('converged'),

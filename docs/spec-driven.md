@@ -927,6 +927,8 @@ and qualified name) with the job, run, head, spec hash, plan hash, and build
 hash. The entire traceability receipt has a 24,000-byte limit. Review evidence
 stores the accepted advisory `trace`. The controller checks that every trace
 path exists in the candidate commit and that each gap names an in-scope ID.
+Each active ID must have both code and test paths. A retired ID still needs
+a trace entry, but its path lists can be empty if the removal leaves no paths.
 Gaps use the existing `maxRepairs` bound. Traceability does not replace coverage.
 Until the build manifest publisher is available, a passing review does not
 permit the delivery publisher to open a build PR.
