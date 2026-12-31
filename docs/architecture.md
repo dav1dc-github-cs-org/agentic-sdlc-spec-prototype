@@ -262,7 +262,7 @@ flowchart TD
     ProcTriage -->|"Invalid or stale result"| ProcBlocked
     ProcPublish -->|"Feedback repair: all gates pass on the new head"| ProcReady
     ProcReady -->|"Confirmed on the gated head"| ProcReply --> ProcPR
-    ProcHuman -->|"Human merges"| ProcMerged
+    ProcHuman -->|"Human merges or queues the PR and merge group CI passes"| ProcMerged
     ProcHuman -->|"Closed without merging"| ProcCancelled
 ```
 
@@ -770,7 +770,9 @@ final candidate gate. Baseline scans precede research; declared dependency bytes
 are checked before implementation. Alternatives are bounded and explicit patch
 permissions require human approval before any vendor-only repair. The repaired
 installed bytes must pass preflight before feature tasks proceed. Ordinary
-`CI / CodeQL` applies the same findings policy to PRs and default-branch pushes.
+`CI / CodeQL` applies the same findings policy to PRs, merge groups, and
+default-branch pushes. For PRs and merge groups, CI checks the candidate
+with the validator from the event's base commit.
 
 The current checks include:
 

@@ -182,6 +182,18 @@ test('preflight and integration workflows retain read-only credentials and the r
   assert.equal(gate['continue-on-error'], undefined);
 });
 
+test('merge queue checks scan the candidate with the trusted base policy', () => {
+  const ci = read('ci.yml');
+  assert.deepEqual(ci.on.merge_group.types, ['checks_requested']);
+  const { verify, codeql } = ci.jobs;
+  assert.deepEqual([verify.name, codeql.name], ['CI / Verify', 'CI / CodeQL']);
+  const checkouts = codeql.steps.filter((step: { uses?: string }) => step.uses?.startsWith('actions/checkout@'));
+  assert.equal(checkouts[0].with.path, 'control');
+  assert.equal(checkouts[0].with.ref, '${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.sha }}');
+  assert.equal(checkouts[1].with.path, 'source');
+  assert.equal(checkouts[1].with.ref, undefined);
+});
+
 test('manual workflows pin actions to immutable commits and never persist git credentials', () => {
   for (const name of ['ci.yml', 'sdlc-controller.yml', 'sdlc-checks.yml', 'sdlc-intake-receipt.yml', 'sdlc-source.yml']) {
     for (const job of Object.values(read(name).jobs) as { uses?: string; steps?: { uses?: string; with?: Record<string, unknown> }[] }[]) {

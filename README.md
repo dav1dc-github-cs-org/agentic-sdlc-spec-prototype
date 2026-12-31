@@ -259,8 +259,10 @@ npm run verify
 
 Verification runs TypeScript checking, tests with coverage enforcement, and a
 build. Tests use local fixtures and mocked GitHub responses, not live writes.
-Ordinary CI also runs `CI / CodeQL` with the same security-extended findings
-policy as SDLC. Local `npm run verify` does not run CodeQL.
+`CI / Verify` and `CI / CodeQL` run on pull requests, [merge queue
+groups](docs/operations.md#3-protect-branches), and pushes to `main`.
+CodeQL uses the same security-extended findings policy as SDLC.
+Local `npm run verify` does not run CodeQL.
 Some negative fixtures deliberately run failing child tests; the outer test
 runner must still finish successfully. Locally, the test validator runs tests
 without the test sandbox. A fake `sudo` lets the fixtures exercise the sandbox
