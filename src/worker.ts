@@ -170,9 +170,11 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   const record = await github.load(input.issue);
   if (!record) throw new Error('No registered lifecycle');
   prepareContext(record.state, input);
-  const manifest = target && sourceManifest(record.state, target, input, policy);
-  const baselineTests = manifest?.baselineTests ?? await github.baselineTests(record.state);
   const job = record.state.job!;
+  const metadata = target ? sourceManifest(record.state, target, input, policy) :
+    record.state.kind === 'spec_change' && !isCheck(job.stage) ? await sourceMetadata(record.state, policy, true, github) :
+      { baselineTests: await github.baselineTests(record.state) };
+  const { baselineTests } = metadata;
   const profile = profileFor(record.state.kind);
   if (isCheck(job.stage) && (input.kind ?? 'delivery') !== profile.kind) throw new Error('Missing registered check kind');
   const capabilities = describeCapabilities(job.stage, policy, ...changeAuthority(record.state, baselineTests),
@@ -203,8 +205,8 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
   state.evidence = state.evidence.map(({ advisories, ...item }) => item);
   writeFileSync(join(workspace, '.sdlc-context.json'), JSON.stringify({
     state, policy, capabilities,
-    ...(manifest && 'constitutionHash' in manifest ? { sourceSpec: { specPaths: manifest.specPaths,
-      constitutionPaths: manifest.constitutionPaths, constitutionHash: manifest.constitutionHash } } : {}),
+    ...('constitutionHash' in metadata ? { sourceSpec: { specPaths: metadata.specPaths,
+      constitutionPaths: metadata.constitutionPaths, constitutionHash: metadata.constitutionHash } } : {}),
     ...(state.kind === 'spec_change' && job.stage === 'code' ?
       { requirementBlocks: renderProposal(state.plan!.specProposal!, state.spec!.allocation) } : {}),
     decisions: job.purpose && job.purpose !== 'pr_feedback' ? [] : activeDecisions(record.state),

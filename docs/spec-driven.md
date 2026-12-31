@@ -591,7 +591,8 @@ flowchart TD
   Approval -->|Approve vN| Lock["Take feature locks and check base hashes"]
   Lock -->|Busy or stale| Reject["Release new locks and reject approval"]
   Lock -->|Current| Allocate["Allocate IDs and save approval"]
-  Allocate --> Write["Write prose and plan.md with controller-rendered blocks"]
+  Allocate --> Task["Controller creates update-specs with all final IDs"]
+  Task --> Write["Write prose and plan.md with controller-rendered blocks"]
   Write --> Check["Check blocks and delta; commit derived files with changes"]
   Check --> Gates["Secret scan and deterministic spec check"]
   Gates --> Review["Independent analyze review"]
@@ -686,14 +687,29 @@ Each entry has `feature`, final `id`, `op` and `block`. `block` includes the
 final blank line. It is `null` for a retirement. The controller compares
 the actual block bytes, not normalized text or a copy in another section.
 
-**Write and review.** Synthesize one `update-specs` task for all delta IDs.
-Use `createTaskIssues: false`. The controller renders the approved blocks
-and verifies each byte. Reject a different operation, ID set, or content hash.
-The human reviews the new prose and design in the PR. Derive the files from
-the approved baseline and cumulative candidate tree, not only the last edit.
-`applyChanges` includes them in the same commit, replay digest, and expected
-tree. A retry must reproduce that tree. Check the complete diff before using
-the reduced gates and before publication.
+**Write.** After approval and any required baseline recheck, the controller
+resolves every delta ID and validates coverage of one `update-specs` task.
+It saves that task before dispatching `code`. No decomposition job runs and
+`createTaskIssues` returns `false`. A restart uses the saved task.
+
+The [research role](../.github/agents/research.spec_change.agent.md) and
+[writer](../.github/agents/code.spec_change.agent.md) treat the issue and
+spec as data. Both receive `sourceSpec` from the registered source tree or
+verified target manifest. The writer supplies prose and `plan.md` only.
+It inserts the rendered strings without editing them. It must preserve
+every published block outside the approved delta, including whitespace.
+
+For each passing write, the controller overlays the reported files on the
+affected features at the registered input commit. It checks the result
+against the approved baseline, not the previous repair. It checks exact
+block bytes and compares all additions, modifications, retirements and
+their hashes. It derives `requirements.json` with the new `bodyHash`,
+`planHash` and retained tombstones. Only the controller can supply these
+files to `applyChanges`. The commit, replay digest and expected tree include
+their exact bytes. The complete diff must qualify for the reduced gates.
+
+**Review and publication.** The human reviews the new prose and design
+in the PR. Publication also requires the [change record](#change-record).
 
 Analyze checks ambiguity, testability, conflicting features, and instructions
 addressed to agents. Findings on `prose` or `plan` can use bounded repair.

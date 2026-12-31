@@ -469,7 +469,12 @@ sequenceDiagram
       ApControl-)ApChecks: Recheck the new base before decomposition
       ApChecks-->>ApControl: Pass, or route the failed preflight through recovery
         end
+        alt Spec change
+      ApControl->>ApControl: Resolve IDs and check exact coverage of update-specs
+      ApControl->>ApState: Save one task and register the writer without a decomposition job or sub-issues
+        else Delivery or build
       ApControl->>ApState: Register required dependency repair or decomposition
+        end
         else Command is stale or invalid
       ApControl->>ApState: Release only locks taken by this attempt
       ApControl->>ApIssue: Reject command without starting implementation
@@ -555,7 +560,16 @@ from lifecycle state, not from the report. The worker lists `writablePaths`,
 `.sdlc-context.json`. The controller checks proposals again, including drafts,
 feedback fixes, dependency files and integration resolutions.
 
-For `spec_change`, the GitHub adapter compares the complete source trees at
+For `spec_change`, the research and code roles use the trusted Spec Kit
+references in `control/.specify/` and read the source inventory in `sourceSpec`.
+The writer inserts `requirementBlocks` without editing them. The controller
+checks the resulting `spec.md` and `plan.md` for each approved feature at
+the job input commit plus the proposed edits. It verifies the exact blocks
+and recomputes the delta against `baseSha`, even for a plan-only repair.
+It passes generated `requirements.json` files separately from the agent
+changes. Both sets of bytes count toward the commit budget and replay checks.
+
+The GitHub adapter compares the complete spec change source trees at
 `baseSha` and `headSha` before it dispatches a candidate `scan`, `validate` or
 `review` job and again before PR publication. The comparison checks both sides
 of each change, including deletions and mode changes. A baseline preflight
@@ -690,6 +704,10 @@ sequenceDiagram
         Note over HwControl,HwBranch: Maintenance pass does not publish feature changes or satisfy a gate
           end
             opt Coding, testing, or documentation stage proposes text changes
+              opt Spec change writer
+        HwControl->>HwControl: Verify cumulative blocks, operations, IDs and hashes against approval
+        HwControl->>HwControl: Validate generated requirements separately and include them in the commit and replay checks
+              end
               opt Feedback repair on an existing PR
         HwControl->>HwState: Persist the job and exact proposed commit before the ref update
         HwControl->>HwControl: Confirm the original open draft and registered input head
@@ -784,7 +802,7 @@ flowchart TD
     GatePrepare["Validate dispatch and registered lifecycle"]
     GateStage["Select the checks of the registered kind"]
     GateDependencies["Hash-check installed pins or stage declared preflight bytes"]
-    subgraph GateScan["scan stage: three required parallel jobs"]
+    subgraph GateScan["scan stage: three parallel jobs for delivery or build, secrets only for spec changes"]
         GateCodeQL["CodeQL extended security queries"]
         GateSarif["Validate SARIF findings against policy"]
         GateAudit["npm dependency audit against lockfile"]
@@ -811,6 +829,7 @@ flowchart TD
     GateSource -->|"Target integrate: tree hash or conflict blocker"| GateResult
     GatePrepare --> GateStage
     GateStage -->|"Delivery or build scan, including preflight"| GateDependencies
+    GateStage -->|"Spec change candidate scan"| GateSecrets
     GateDependencies --> GateCodeQL --> GateSarif
     GateDependencies --> GateAudit
     GateDependencies --> GateSecrets

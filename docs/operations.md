@@ -564,8 +564,9 @@ The same label starts a `spec_change` lifecycle instead of delivery only in
 spec mode: the policy has a `policy.spec` section and, for a target, the
 registry entry has `spec: true`. The committed policy has no `policy.spec`
 section, so every intake starts delivery. Do not add the section to the live
-policy until the spec writing lifecycle exists. The controller records the kind
-once, at intake, and later policy changes do not alter it. When the policy
+policy while spec review, publication and build execution are incomplete.
+The controller records the kind at intake. Later policy changes do not
+alter it. When the policy
 defines a build label, an issue that carries both labels gets one refusal
 comment and no lifecycle. Remove one label, and then have a writer apply the
 wanted label again. In spec mode, the build label alone registers a
@@ -1518,6 +1519,13 @@ plan can have a separate details comment with the same hash. If a feature
 is busy, wait for its owner to finish before you post a new approval.
 If the spec or constitution changed, request a revision instead. Revision
 clears the ID mapping but keeps the locks until the next approval attempt.
+
+After approval, expect one `update-specs` task in state and no sub-issue.
+A rejected write does not change the branch. Check the diagnostic and
+the approved blocks, including the final blank line. A retry can correct
+the prose or restore the exact approved bytes. Use `/sdlc revise <feedback>`
+to change requirement text, scenarios or the fix classification. A repair
+to `plan.md` alone still requires the entire approved delta.
 
 For delivery, only an approved plan with no pending amendment, a current
 trusted head and no ready work qualifies for an automatic amendment.
