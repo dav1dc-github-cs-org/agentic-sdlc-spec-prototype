@@ -417,8 +417,9 @@ Then run `scripts/sdlc-target-verify.sh --target octo-org/app`.
 For an opted-in target in spec mode, setup also manages the build label.
 Verification checks its exact spelling after the caller upgrade.
 The caller alone does not enable builds. The control policy needs `spec`,
-and the target entry needs `spec: true`. Build intake currently stops before
-preflight. The receipt workflow and its pin do not need to change.
+and the target entry needs `spec: true`. The [build freeze](spec-driven.md#build)
+checks both the control and target constitutions before it starts a job.
+The receipt workflow and its pin do not need to change.
 
 ## Upgrading the Receipt Pin
 

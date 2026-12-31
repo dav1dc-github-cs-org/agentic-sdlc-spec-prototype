@@ -569,7 +569,7 @@ once, at intake, and later policy changes do not alter it. When the policy
 defines a build label, an issue that carries both labels gets one refusal
 comment and no lifecycle. Remove one label, and then have a writer apply the
 wanted label again. In spec mode, the build label alone registers a
-[build request](spec-driven.md#build) and stops before preflight. The
+[build request](spec-driven.md#build) and starts the freeze. The
 [issue form](../.github/ISSUE_TEMPLATE/agentic-build.yml) uses the default
 label `agentic-SDLC-build`. If the configured name differs, a writer must
 apply the configured label instead.
@@ -1193,7 +1193,7 @@ Drain older runs before you deploy the controller, workers, and workflows
 together. Older strict readers cannot read the optional version-2 fields
 `kind`, `intake`, `spec`, `build`, `locks` (including temporary `locks.retained`),
 `publishIntent`, `plan.specProposal`, `plan.changeType`, `plan.fix`,
-`spec.proposalRepair`, `approval.specBinding`,
+`spec.proposalRepair`, `approval.specBinding`, `plan.buildHash`, `plan.policy.mutableTests`,
 `job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
 these records during rollback. Version 1 cannot contain these fields.
 An omitted `kind` means delivery. An omitted `intake` means label intake.
@@ -1371,9 +1371,26 @@ writer in `build.requestedBy`. The issue author has no special access.
 The controller ignores `/sdlc build` from non-writers. On an existing
 record it rejects a writer's `/sdlc build [name]`, even when paused.
 Build intake by label records the writer, not the issue author, as requester.
-It stops at **Build not yet supported** in `blocked`. There is no frozen
-snapshot or active job. A writer can cancel the request. Do not use retry
-or revision to start execution. Neither new kind accepts amendment decisions,
+The build lock stays with the issue during revision and recovery. Before
+any job the controller checks the full spec set, both constitutions, the
+manifest and its ancestry, and baseline test annotations. The code scan
+and coverage measurement still depend on `policy.preflight`.
+
+1. For `spec_baseline_defect`, repair the default branch through human
+   review. A writer can then use `/sdlc retry`. Do not use maintenance.
+2. For an empty scope, cancel the request. For an oversized scope, restrict
+   the feature list or split the feature as directed. Use `/sdlc revise
+   <feedback>` after changing the request. The controller never truncates it.
+3. Check the plan's snapshot SHA, requirement table, feature plan changes,
+   test conflicts, proposed `mutableTests` and hash. To change a grant,
+   request a revision. Split a mixed file separately if it must not be
+   granted. Every grant must still name a baseline test at approval.
+4. A writer posts `/sdlc approve vN` to approve that version and its grants.
+   A code-only update can move the base. A change to the spec, manifest or
+   either constitution blocks the build. Use `/sdlc revise <feedback>` to
+   freeze again. Use `/sdlc cancel` to abandon an unpublished build.
+
+Neither new kind accepts amendment decisions,
 requests for amendments, or `/sdlc propose-maintenance`.
 
 Controller runs are serialized. Actions may coalesce pending events; every

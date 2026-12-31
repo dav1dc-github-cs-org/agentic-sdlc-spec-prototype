@@ -12,6 +12,7 @@ import { branchFor, createLifecycle, recordChange, startJob, type Lifecycle } fr
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
 import { reconcileLocks, releaseLock, withFeatureLocks } from '../src/locks.ts';
 import { beginAmendment, decideAmendment, routeRecovery } from '../src/recovery.ts';
+import { registerFrozenBuild } from './fixtures/build.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 const baseSha = 'a'.repeat(40);
@@ -334,6 +335,60 @@ test('scheduled recovery can select an unlabelled holder past the Contents direc
 
 const specPolicy = policySchema.parse({ ...policy, spec: {} });
 
+test('build inputs isolate the control tree from target blobs and verify ancestry in the target', async () => {
+  const constitution = '.specify/memory/constitution.md';
+  const control = api((method, path) => {
+    assert.equal(method, 'GET');
+    if (path === `/repos/owner/control/git/commits/${baseSha}`) return { tree: { sha: 'control' } };
+    assert.equal(path, '/repos/owner/control/git/trees/control');
+    return { truncated: false, tree: [{ path: constitution, sha: baseSha, mode: '100644', type: 'blob' }] };
+  });
+  const files = [constitution, 'test/read.test.ts', 'specs/012-read-note/spec.md'].map((path, i) =>
+    ({ path, mode: '100644', type: 'blob', sha: String(i + 1).repeat(40), size: 1 }));
+  const blobs: string[] = [];
+  let status = 200;
+  let comparison = 'ahead';
+  let content = Buffer.from('x');
+  const target = api((method, path) => {
+    assert.equal(method, 'GET');
+    assert.ok(path.startsWith('/repos/owner/notes/'));
+    if (path.endsWith(`/git/commits/${newSha}`)) return { tree: { sha: 'target' } };
+    if (path.endsWith('/git/trees/target')) return { truncated: false, tree: files };
+    if (path.endsWith(`/compare/${baseSha}...${newSha}`)) {
+      return Response.json({ status: comparison, merge_base_commit: { sha: baseSha } }, { status });
+    }
+    const file = files.find(file => path.endsWith(`/git/blobs/${file.sha}`))!;
+    blobs.push(file.path);
+    return { sha: file.sha, content: content.toString('base64'), encoding: 'base64' };
+  });
+  const github = new GitHub('owner/control', specPolicy, 'sdlc[bot]', control, 'auto',
+    { id: 42, repository: 'owner/notes', api: target });
+  const base = { branch: 'main', sha: newSha, controlSha: baseSha };
+  const inputs = await github.buildBaseline(base);
+  assert.deepEqual([...inputs.tests], [['test/read.test.ts', 'x']]);
+  assert.deepEqual([...inputs.files.keys()], [constitution, files[2]!.path]);
+  assert.equal(inputs.control.get(constitution)?.sha, baseSha);
+  assert.equal(inputs.source.get(constitution)?.sha, files[0]!.sha);
+  assert.equal(await inputs.isAncestor(newSha), true);
+  assert.equal(await inputs.isAncestor(baseSha), true);
+  comparison = 'diverged';
+  assert.equal(await inputs.isAncestor(baseSha), false);
+  status = 404;
+  assert.equal(await inputs.isAncestor(baseSha), false);
+  status = 503;
+  await assert.rejects(inputs.isAncestor(baseSha), { status: 503 });
+  blobs.length = 0;
+  await github.buildBaseline(base, 'snapshot');
+  assert.deepEqual(blobs, [constitution, files[2]!.path]);
+  files[2]!.mode = '120000';
+  await assert.rejects(github.buildBaseline(base), /file-mode-or-size/);
+  files[2]!.mode = '100644';
+  files[2]!.size = specPolicy.spec!.maxSpecBytes + 1;
+  await assert.rejects(github.buildBaseline(base), /spec-size/);
+  content = Buffer.from([0xff]);
+  await assert.rejects(github.buildBaseline(base), /invalid-utf8/);
+});
+
 test('proposal inputs use bounded regular blobs in the source repository and compare its constitution before allocation', async () => {
   const files = ['requirements.json', 'spec.md'].map((name, i) => {
     const bytes = readFileSync(`test/fixtures/spec/012-read-note/${name}`);
@@ -456,8 +511,7 @@ test('version transitions keep the correct branch identity for each lifecycle, i
     if (kind === 'spec_change') assert.equal(state.branch, 'agentic/spec-123-v1');
     if (kind === 'build') assert.equal(state.branch, 'agentic/build-123-v1');
     if (kind === 'spec_change') state.spec = { changeType: 'feature', features: ['123'], allocation: {} };
-    if (kind === 'build') state.build = { specSha: baseSha, specHash: digest('spec'), constitutionHash: digest('constitution'),
-      manifestHash: null, scope: { added: ['REQ-123-001'], modified: [], retired: [], rework: [] }, requestedBy: 'writer', grants: [] };
+    if (kind === 'build') registerFrozenBuild(state);
     const { github } = stateStorage(state);
     const record = (await github.load(123))!;
     const roundTrip = async (expectedVersion: number) => {
@@ -717,6 +771,7 @@ test('only positive check jobs for the registered kind can authenticate a pass l
       state.target = target;
       state.phase = stage === 'scan' ? 'scanning' : 'validating';
       state.evidence = [];
+      if (kind === 'build') registerFrozenBuild(state);
       const job = startJob(state, stage, '2026-09-08T12:00:00Z');
       const names = ['SDLC Check Result', 'prepare', ...target ? ['source / source'] : [], ...checks];
       let jobs = names.map(name => ({ name, conclusion: 'success' }));

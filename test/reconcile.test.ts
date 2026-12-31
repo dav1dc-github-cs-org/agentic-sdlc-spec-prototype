@@ -68,6 +68,8 @@ function fixture(options: Fixture = {}) {
       return { id: 1, full_name: 'owner/control', default_branch: 'main', visibility: options.controlVisibility ?? 'private' };
     }
     if (path === '/repos/owner/control/git/ref/heads/main') return { object: { sha: controlSha } };
+    if (path === `/repos/owner/control/git/commits/${controlSha}`) return { tree: { sha: controlSha } };
+    if (path === `/repos/owner/control/git/trees/${controlSha}`) return { tree: [], truncated: false };
     if (path === `/repos/owner/control/git/ref/heads/${policy.stateBranch}`) return { object: { sha: 'state' } };
     if (path === `/repos/owner/control/compare/${receiptRef}...${controlSha}`) return { status: 'ahead' };
     if (path === '/repos/owner/control/contents/issues') return listing(options.selfActive ?? []);
@@ -117,6 +119,8 @@ function fixture(options: Fixture = {}) {
         return { permission: options.targetPermission ?? 'write' };
       }
       if (path === `/repos/${repository}/git/ref/heads/main`) return { object: { sha: 'a'.repeat(40) } };
+      if (path === `/repos/${repository}/git/commits/${'a'.repeat(40)}`) return { tree: { sha: 'source' } };
+      if (path === `/repos/${repository}/git/trees/source`) return { tree: [], truncated: false };
       if (path === `/repos/${repository}/actions/workflows/sdlc-intake.yml/runs`) {
         const runs = options.runs?.[target.id] ?? [];
         return runs instanceof Response ? runs : { total_count: runs.length, workflow_runs: runs };
@@ -292,16 +296,18 @@ test('a target build binds the authenticated label and current target writer bef
   assert.equal(await allowed.run(options), true, allowed.errors.join('\n'));
   assert.ok(allowed.requests.includes('octo/app GET /repos/octo/app/collaborators/maintainer/permission'));
   const path = 'targets/42/locks/build.json';
+  assert.equal(allowed.requests.filter(request => request === `control PUT /repos/owner/control/contents/${path}`).length, 1);
   assert.deepEqual(allowed.states.map(state => state.locks), [
-    { desired: [path], acquired: [] }, { desired: [path], acquired: [path] },
+    { desired: [path], acquired: [] }, { desired: [path], acquired: [path] }, { desired: [path], acquired: [path] },
   ]);
   const state = allowed.states.at(-1)!;
-  assert.deepEqual(state.build, { requestedBy: 'maintainer', grants: [] });
+  assert.deepEqual(allowed.states[1]!.build, { requestedBy: 'maintainer', grants: [] });
+  assert.deepEqual(state.build, { requestedBy: 'maintainer', grants: [], failure: 'spec_baseline_defect' });
   assert.deepEqual(state.target, { id: 42, repository: 'octo/app' });
   assert.equal(state.controlSha, controlSha);
   assert.equal(state.phase, 'blocked');
   assert.equal(state.branch, 'agentic/build-7-v1');
-  assert.match(allowed.comments[0]!, /Build not yet supported/);
+  assert.match(allowed.comments[0]!, /spec_baseline_defect: missing-constitution/);
 });
 
 test('a target whose identity drifted or whose content would widen its audience is never read', async () => {

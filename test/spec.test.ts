@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { reportSchema, specPolicySchema, type Report } from '../src/contracts.ts';
 import { allocate, assertProposalBlocks, prepareSpecPlan, renderProposal } from '../src/spec-proposal.ts';
+import { buildScope } from '../src/build.ts';
 import { buildManifestPath, changeRecordSchema, checkSpecSnapshot, computeDelta, constitutionPath, deriveRequirements,
   isSpecArtifact, parseSpec, requirementHash, requirementsSchema, scanAnnotations, specHash, validateSpecSet,
   type SpecFiles } from '../src/spec.ts';
@@ -111,6 +112,54 @@ test('a fix must add or change a scenario on an affected requirement, not reorde
 function snapshot(markdown = spec, design = plan) {
   return files(markdown, design).set(constitutionPath, 'Project rules').set(recordPath, fixture('requirements.json'));
 }
+
+test('incremental scope uses content and scenario hashes, tombstones, and all active IDs of reworked features', () => {
+  const { active, bodyHash, planHash, retired } = published;
+  const manifest = { built: active, features: { '012': { bodyHash, planHash } }, planHash,
+    scope: { added: [id], modified: [], retired: [], rework: [] }, specHash: specHash(base),
+    specSha: 'a'.repeat(40), toolVersions: {}, trace: {} };
+  const first = buildScope(base, undefined, undefined, 100);
+  assert.deepEqual(first.scope, manifest.scope);
+  assert.deepEqual(first.requirements, [{ id, hash: active[id] }]);
+  assert.throws(() => buildScope(base, manifest, undefined, 100), /scope is empty/);
+  for (const content of [spec.replace(text, 'Show the whole note.'), spec.replace('an empty page', 'a placeholder')]) {
+    const records = deriveRequirements(files(content), base);
+    const changed = buildScope(records, manifest, undefined, 100);
+    assert.deepEqual(changed.scope, { added: [], modified: [id], retired: [], rework: [] });
+    assert.deepEqual(changed.requirements, [{ id, hash: records['012']!.active[id] }]);
+  }
+  const removal = buildScope(base, { ...manifest, built: { ...active, ...retired } }, undefined, 100);
+  assert.deepEqual(removal.scope.retired, ['REQ-012-002']);
+  assert.deepEqual(removal.requirements, [{ id: 'REQ-012-002', hash: retired['REQ-012-002'] }]);
+  for (const planOnly of [false, true]) {
+    const records = deriveRequirements(planOnly ? files(spec, plan + '\nChange the design.') :
+      files(spec.replace('A note can be empty.', 'A note may be blank.')), base);
+    const result = buildScope(records, manifest, undefined, 100);
+    assert.deepEqual(result.scope, { added: [], modified: [], retired: [], rework: ['012'] });
+    assert.deepEqual(result.planChanges, planOnly ? ['012'] : []);
+    assert.deepEqual(result.requirements, first.requirements);
+  }
+});
+
+test('scope is deterministic, does not truncate, and leaves unselected features in debt', () => {
+  const { bodyHash, planHash } = published;
+  const feature = (prefix: string, count: number) => ({ bodyHash, planHash, retired: {},
+    active: Object.fromEntries(Array.from({ length: count }, (_, i) =>
+      [`REQ-${prefix}-${String(count - i).padStart(3, '0')}`, bodyHash])) });
+  const records = { '013': feature('013', 1), '012': feature('012', 100) };
+  assert.throws(() => buildScope(records, undefined, undefined, 100), /restrict the scope by feature/);
+  assert.throws(() => buildScope({ '012': feature('012', 101) }, undefined, undefined, 100), /split the feature/);
+  const first = buildScope(records, undefined, ['012'], 100);
+  assert.equal(first.requirements.length, 100);
+  const partial = { built: records['012'].active, features: { '012': { planHash, bodyHash } }, planHash,
+    scope: first.scope, specHash: specHash(records), specSha: 'a'.repeat(40), toolVersions: {}, trace: {} };
+  const debt = buildScope(records, partial, undefined, 100);
+  assert.deepEqual(debt.scope.added, ['REQ-013-001']);
+  const reversed = { '012': { ...records['012'], active: Object.fromEntries(Object.entries(records['012'].active).reverse()) },
+    '013': records['013'] };
+  assert.deepEqual(buildScope(reversed, undefined, ['012'], 100), first);
+  assert.deepEqual(buildScope(reversed, partial, undefined, 100), debt);
+});
 
 test('snapshot checks the complete set, exact stored bytes, and publication level', () => {
   const check = (input: SpecFiles) => checkSpecSnapshot(input, policy, { base: predecessor }).issues;

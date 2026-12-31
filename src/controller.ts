@@ -1,4 +1,6 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
+import { approvedGrants, assertFrozen, bindBuildPlan, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild,
+  SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
@@ -52,6 +54,7 @@ export interface Platform extends LockStore {
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
   proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalBase>;
+  buildBaseline(base: Baseline, mode?: 'snapshot' | 'with-tests'): Promise<BuildBaseline>;
   baselineTests(state: Lifecycle): Promise<string[]>;
   integration(state: Lifecycle): Promise<string>;
   applyIntegration(state: Lifecycle, job: Job, expectedHash: string): Promise<string>;
@@ -158,12 +161,11 @@ export class Controller {
         this.requestText(intake.title, intake.body), baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target,
         initial) };
       if (record.state.kind === 'build') {
-        if (await acquireBuildLock(this.platform, record)) return;
-        await this.status(record.state);
-        return;
+        issue.labeled = issue.buildLabeled === true;
+      } else {
+        if (this.baselinePreflight(record.state)) enterPreflight(record.state, 'baseline', 'researching');
+        await this.platform.save(record);
       }
-      if (this.baselinePreflight(record.state)) enterPreflight(record.state, 'baseline', 'researching');
-      await this.platform.save(record);
     }
     const state = record.state;
     const intakeCancelled = !issue.open || state.intake !== 'comment' && !issue.labeled;
@@ -180,7 +182,7 @@ export class Controller {
         await this.platform.save(record);
       }
     }
-    if (provisionalBuild(state) && !terminalPhases.includes(state.phase)) {
+    if (state.kind === 'build' && (!record.version || provisionalBuild(state)) && !terminalPhases.includes(state.phase)) {
       if (await acquireBuildLock(this.platform, record)) return;
     } else if (state.locks && (!state.prNumber || state.phase === 'merged')) {
       await this.syncLocks(record, state.phase === 'merged' && state.prNumber ? 'merged' : publication);
@@ -207,6 +209,10 @@ export class Controller {
       return;
     }
     if (terminalPhases.includes(state.phase)) return;
+    if (state.build && !('scope' in state.build) && !state.build.failure) {
+      await this.freeze(state, state.build);
+      await this.platform.save(record);
+    }
     const comments = (await this.platform.comments(number)).sort((first, second) => first.id - second.id);
     const present = new Set(comments.map(comment => `comment:${comment.id}`));
     state.processedEvents = state.processedEvents.filter(key => present.has(key));
@@ -262,7 +268,7 @@ export class Controller {
           const checkRevision = async (baseline: Baseline) => baseline.branch !== state.baseBranch ||
             await this.platform.trustedPathsChanged(state.controlSha, controlRevision(baseline))
             ? 'The trusted revision changed since this plan; request a revised plan first' : undefined;
-          if (!specApproval) {
+          if (!state.kind) {
             baseline = await this.platform.baseline();
             const refusal = await checkRevision(baseline);
             if (refusal) throw new Error(refusal);
@@ -271,6 +277,16 @@ export class Controller {
             phase: state.phase, plan: state.plan, version: command.version, authorized: true,
             actor: comment.actor, commentId: comment.id, at: comment.createdAt,
           });
+          if (state.kind === 'build') {
+            checkingSpec = true;
+            baseline = await this.platform.baseline();
+            const inputs = await this.platform.buildBaseline(baseline);
+            await assertFrozen(state, inputs);
+            const rejected = await checkRevision(baseline);
+            checkingSpec = false;
+            if (rejected) throw new Error(rejected);
+            frozenBuild(state).grants = approvedGrants(state, inputs);
+          }
           if (specApproval) {
             const limits = this.policy.spec;
             if (!limits) throw new Error('Spec mode is not enabled');
@@ -311,7 +327,13 @@ export class Controller {
           state.phase = 'decomposing';
           if (moved && this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'decomposing');
           else activateVendorRepair(state);
-        } else if (command.kind === 'revise') {
+        } else if (command.kind === 'revise' || command.kind === 'retry' && state.build && !('scope' in state.build)) {
+          const request = state.build && (state.intake === 'comment' || command.kind === 'retry' ?
+            { requestedBy: state.build.requestedBy, name: state.build.name, features: state.build.features, grants: [] } satisfies BuildRequest :
+            parseBuildRequest(issue.body, state.build.requestedBy, this.policy.spec!.maxFeatures));
+          if (typeof request === 'string') throw new Error(request);
+          if (command.kind === 'retry' && state.request !== this.request(issue)) throw new Error('Issue changed; use /sdlc revise.');
+          checkingSpec = !!request;
           const baseline = await this.platform.baseline();
           const previousJob = state.job;
           if (previousJob) this.retainCost(state, previousJob);
@@ -340,13 +362,21 @@ export class Controller {
           state.tasks = [];
           state.tasksLinked = undefined;
           state.evidence = [];
-          state.feedback = command.feedback.slice(0, 24000);
-          state.revisions = recordRevision(state.revisions, { version, feedback: state.feedback, actor: comment.actor,
-            commentId: comment.id, at: comment.createdAt });
+          if (command.kind === 'revise') {
+            state.feedback = command.feedback.slice(0, 24000);
+            state.revisions = recordRevision(state.revisions, { version, feedback: state.feedback, actor: comment.actor,
+              commentId: comment.id, at: comment.createdAt });
+          }
           state.error = undefined;
           state.phase = 'researching';
           state.resumePhase = undefined;
-          if (this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'researching');
+          if (request) {
+            state.planVersion = previousPlanVersion(state) || undefined;
+            state.plan = undefined;
+            state.failures = 0;
+            state.retryAt = undefined;
+            await this.freeze(state, request);
+          } else if (this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'researching');
           await this.platform.save(record);
           if (previousJob) {
             const run = await this.platform.findRun(previousJob);
@@ -363,6 +393,7 @@ export class Controller {
             if (state.recoveries?.some(item => baselineRecheck(state, item))) {
               checkingSpec = true;
               const baseline = await this.platform.baseline();
+              if (state.kind === 'build') await assertFrozen(state, await this.platform.buildBaseline(baseline, 'snapshot'));
               checkingSpec = false;
               if (baseline.branch !== state.baseBranch || state.approval && baseline.sha !== state.baseSha) {
                 throw new Error('The approved baseline changed. Use `/sdlc revise <feedback>`.');
@@ -385,8 +416,14 @@ export class Controller {
           state.error = undefined;
         } else throw new Error('Command not valid in this phase.');
       } catch (error) {
-        if (checkingSpec || error instanceof Error && 'status' in error) throw error;
-        await this.platform.comment(number, key, `Command rejected: ${this.message(error)}`);
+        if (error instanceof BuildRefusal) {
+          state.phase = 'blocked';
+          state.resumePhase = undefined;
+          state.error = staleBuild;
+        } else {
+          if (checkingSpec || error instanceof Error && 'status' in error) throw error;
+          await this.platform.comment(number, key, `Command rejected: ${this.message(error)}`);
+        }
       }
       // Only the final approval or rejection can consume this event, never the intermediate lock receipts.
       if (specApproval) state.processedEvents.push(key);
@@ -437,6 +474,9 @@ export class Controller {
     await this.status(state);
     if (['awaiting_approval', 'awaiting_amendment', 'paused', 'blocked', 'cancelled'].includes(state.phase)) return;
     const current = await this.platform.baseline();
+    if (state.kind === 'build' && (current.sha !== state.baseSha || controlRevision(current) !== state.controlSha)) {
+      if (!await this.checkFreeze(record, current)) return;
+    }
     if (current.branch !== state.baseBranch ||
         await this.platform.trustedPathsChanged(state.controlSha, controlRevision(current))) {
       await this.interrupt(record, 'blocked');
@@ -491,6 +531,7 @@ export class Controller {
     }
     if (round?.status === 'repairing' && pull && !pull.draft) await this.platform.setDraft(pull, true);
     if (state.phase === 'publishing') {
+      if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
       try { assertPublishable(state); }
       catch (error) {
         state.resumePhase = 'coding';
@@ -547,6 +588,39 @@ export class Controller {
 
   private async syncLocks(record: RecordState, publication: PublicationState): Promise<void> {
     await reconcileLocks(this.platform, record, publication, this.policy.spec?.maxFeatures ?? 0);
+  }
+
+  private async freeze(state: Lifecycle, request: BuildRequest): Promise<void> {
+    if (!state.locks?.acquired.length) throw new Error('Build freeze requires the build lock');
+    try {
+      const inputs = await this.platform.buildBaseline({ branch: state.baseBranch, sha: state.baseSha, controlSha: state.controlSha });
+      state.build = await freezeBuild(request, inputs);
+      state.phase = 'researching';
+      state.error = undefined;
+      if (this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'researching');
+    } catch (error) {
+      if (!(error instanceof BuildRefusal)) throw error;
+      state.build = { ...request, failure: error instanceof SpecBaselineDefect ? 'spec_baseline_defect' : 'refused' };
+      state.phase = 'blocked';
+      state.error = error.message;
+    }
+  }
+
+  private async checkFreeze(record: RecordState, base: Baseline): Promise<boolean> {
+    try {
+      await assertFrozen(record.state, await this.platform.buildBaseline(base, 'snapshot'));
+      return true;
+    } catch (error) {
+      if (!(error instanceof BuildRefusal)) throw error;
+      record.state.error = staleBuild;
+      await this.interrupt(record, 'blocked', false);
+      await this.status(record.state);
+      return false;
+    }
+  }
+
+  private async frozenInputs(state: Lifecycle, mode: 'snapshot' | 'with-tests'): Promise<BuildBaseline> {
+    return this.platform.buildBaseline({ branch: state.baseBranch, sha: frozenBuild(state).specSha, controlSha: state.controlSha }, mode);
   }
 
   private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition']): Promise<boolean> {
@@ -778,6 +852,8 @@ export class Controller {
     let report: Report;
     let proposed: ReturnType<typeof prepareSpecPlan> | undefined;
     let baselineTests: string[] | undefined;
+    let researchPlan: Lifecycle['plan'];
+    if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
     try {
       report = reportSchema.parse(await this.platform.report(run, job, state.kind));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
@@ -830,14 +906,24 @@ export class Controller {
           if (!this.policy.spec || !report.specDelta?.length) throw new ProposalError('missing-spec-delta');
           const base = await this.platform.proposalBase(job.inputSha, proposalFeatures(report.specDelta));
           proposed = prepareSpecPlan(report, base, state.issueNumber, previousPlanVersion(state), this.policy.spec);
-        } else makePlan(report.plan ?? '',
-          job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
+        } else {
+          const inputs = state.kind === 'build' ? await this.frozenInputs(state, report.planPolicy?.mutableTests?.length ?
+            'with-tests' : 'snapshot') : undefined;
+          const policy = inputs ? buildPolicy(state, inputs, report.planPolicy) : report.planPolicy;
+          researchPlan = makePlan(report.plan ?? '',
+            job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), policy);
+          if (inputs) bindBuildPlan(state, researchPlan, inputs);
+        }
       }
       if (report.blocker) {
         baselineTests ??= await this.platform.baselineTests(state);
         routeRecovery(structuredClone(state), job, report, this.policy, baselineTests, this.clock().toISOString());
       }
     } catch (error) {
+      if (error instanceof BuildRefusal) {
+        state.error = error.message;
+        return this.interrupt(record, 'blocked', false);
+      }
       if (transientPlatformError(error)) {
         const age = this.clock().getTime() - Date.parse(job.createdAt);
         if (age <= this.policy.jobTimeoutMinutes * 60_000) throw error;
@@ -1014,8 +1100,7 @@ export class Controller {
     state.error = undefined;
     const profile = profileFor(state.kind);
     if (job.stage === 'research') {
-      const plan = proposed?.plan ?? makePlan(report.plan!,
-        job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
+      const plan = proposed?.plan ?? researchPlan!;
       if (proposed) state.spec = proposed.spec;
       state.planVersion = plan.version;
       if (job.purpose === 'amendment' && state.amendment) {
@@ -1068,6 +1153,7 @@ export class Controller {
     } else {
       state.evidence = state.evidence.filter(item => item.stage !== job.stage);
       state.evidence.push({ stage: job.stage, sha: state.headSha, jobId: job.id, runId: run.id, summary: report.summary,
+        ...(job.specHash ? { specHash: job.specHash } : {}),
         ...(state.kind ? { kind: state.kind } : {}),
         ...(report.advisories && this.policy.prFeedback?.sources.includes('pipeline_codeql') ? { advisories: report.advisories } : {}) });
       if (state.decisionRecovery || state.prFeedback) {
@@ -1232,10 +1318,10 @@ export class Controller {
     await this.platform.save(record);
   }
 
-  private async interrupt(record: RecordState, phase: 'paused' | 'cancelled' | 'blocked' | 'pr_open'): Promise<void> {
+  private async interrupt(record: RecordState, phase: 'paused' | 'cancelled' | 'blocked' | 'pr_open', resumable = true): Promise<void> {
     const state = record.state;
     const job = state.job;
-    if (phase === 'pr_open') state.resumePhase = undefined;
+    if (phase === 'pr_open' || !resumable) state.resumePhase = undefined;
     else if (!['paused', 'blocked', 'cancelled', 'merged'].includes(state.phase)) state.resumePhase = state.phase;
     state.phase = phase;
     if (job) this.retainCost(state, job);
@@ -1300,8 +1386,9 @@ export class Controller {
         description += `\n\n${request}`;
       }
       await this.platform.comment(state.issueNumber, `plan:${state.plan.hash}`,
+        state.kind === 'build' ? buildComment(state, state.plan, (await this.frozenInputs(state, 'snapshot')).files) :
         `## Proposed plan v${state.plan.version}\n\n${kindLine}${description}\n\nPlan hash: \`${state.plan.hash}\`\n\n` +
-        `${profile.writerOnly ? `Repository writers (requested by @${state.build!.requestedBy})` : `@${state.requester}`}: ` +
+        `@${state.requester}: ` +
         `approve with \`/sdlc approve v${state.plan.version}\` or request changes with \`/sdlc revise <feedback>\`.`);
     }
     await this.platform.comment(state.issueNumber, 'status',

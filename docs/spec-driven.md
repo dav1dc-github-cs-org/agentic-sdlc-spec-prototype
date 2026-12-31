@@ -552,7 +552,7 @@ when `policy.spec` exists. A registered target is in spec mode when
 `policy.spec` exists and its registry entry has `spec: true`. A missing flag
 means `false`. Without `policy.spec`, the policy defines no build label, so a
 label of that name is an ordinary label and the intake label starts `delivery`.
-The `build` row registers a [blocked request](#build) only.
+The `build` row starts the [freeze and approval process](#build).
 
 Register the kind at intake. A later policy change or a worker input cannot
 change it. Delivery keeps its original record format without `kind` or
@@ -718,10 +718,11 @@ field results in a refusal before lock acquisition. Notes do not set scope.
 
 The controller records `intake: label`, `kind: build`, the writer as
 `build.requestedBy`, and branch name `agentic/build-<N>-v1`. It acquires the
-build lock and stops in `blocked` with **Build not yet supported.**
-There is no snapshot, grant, preflight, job, or branch publication.
-Only a writer can use `/sdlc cancel`. The following diagram describes the
-planned stages, including comment intake and the freeze.
+build lock before reading the spec. It checks the entire published tree
+even if `policy.preflight` is off. That switch controls only the code scan,
+coverage measurement and dependency preflight. Only a writer can approve,
+revise or cancel. The diagram also shows planned comment intake, execution
+and publication. A successful approval hands off to decomposition.
 
 ```mermaid
 flowchart TD
@@ -731,7 +732,8 @@ flowchart TD
   Freeze -->|Invalid baseline| Invalid["Blocked: human repairs the default branch"]
   Freeze --> Scope["Compute scope and check test conflicts"]
   Scope -->|Empty, too large or impossible retirement| Refuse["Refuse before build jobs and explain why"]
-  Scope --> Preflight["Baseline code scan and coverage"]
+  Scope -->|Code preflight enabled| Preflight["Baseline code scan and coverage"]
+  Scope -->|Code preflight disabled| Plan
   Preflight --> Plan["Propose build plan, dependency pins and test grants"]
   Plan --> Approve{"Writer approves the exact plan and grants?"}
   Approve -->|Revise| Freeze
@@ -761,6 +763,14 @@ result, at integration, and before publication, call `assertFrozen` against
 the proposed baseline. Recompute the spec, manifest, and constitution hashes.
 A code-only change can move the base. A different frozen input blocks the
 build: "the spec changed since the freeze; use /sdlc revise".
+
+The controller stores the source `constitutionHash` and a separate
+`controlConstitutionHash`. The plan hash includes `buildHash`, a digest of
+the frozen inputs, scope, references, conflicts and request. The writer
+approves this hash through the exact plan version. The controller copies
+`planPolicy.mutableTests` into `build.grants` only at approval. It rechecks
+the baseline files and conflicts before it moves the base. A retirement
+has no text at `specSha`; the plan shows the retired ID and tombstone hash.
 
 **Scope.** With no manifest, select every active requirement. Otherwise,
 compare each current content hash with `built[ID]`. A missing entry means
@@ -818,12 +828,12 @@ merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
 [Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
 preflight, synthesized work and publication gates. Intake starts `delivery`,
 and it starts `spec_change` in spec mode. The `build` column describes the
-planned stages after intake. A missing implementation cannot
+stages through approval and planned execution. A missing implementation cannot
 satisfy a gate.
 
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |
-| Preflight | Code scan and coverage when `policy.preflight` is on | Always: deterministic spec baseline check, stage `validate` | Snapshot, test conflicts, code scan and coverage |
+| Preflight | Code scan and coverage when `policy.preflight` is on | Always: deterministic spec baseline check, stage `validate` | Always: snapshot and test conflicts. Code scan and coverage when `policy.preflight` is on |
 | `research` | Delivery plan | Requirements and plan | Approach, dependencies and grants |
 | Approval | Requester or writer | Requester or writer | Writer |
 | `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage |
@@ -912,8 +922,9 @@ Bind a valid start to the open issue's title and body at that time. Reject
 Targets use the label route until authenticated comment receipts have a
 separate security review.
 
-The table covers existing records. A build without a frozen snapshot
-permits only writer cancellation. The table
+The table covers existing records. A writer can revise or cancel a refused
+build. For `spec_baseline_defect`, a writer can also retry the freeze after
+a human repairs the default branch. The table
 reserves `pr_open` revision for spec changes. Until spec publication can
 close and supersede the old PR, the controller refuses that operation and
 does not list it in the controls.

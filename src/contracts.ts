@@ -83,8 +83,12 @@ const specStateSchema = z.object({
     'Each placeholder needs a distinct requirement ID');
 export type SpecState = z.infer<typeof specStateSchema>;
 const scopeIds = z.array(finalIdSchema).max(maxPlanRequirements);
+const buildReference = z.object({ id: requirementIdSchema.build, hash: hashSchema }).strict();
+const testGrants = z.array(text.max(240)).max(60).refine(sortedUnique);
 export const buildStateSchema = z.object({
   specSha: shaSchema, specHash: hashSchema, manifestHash: hashSchema.nullable(), constitutionHash: hashSchema,
+  controlConstitutionHash: hashSchema.optional(), requirements: z.array(buildReference).max(maxPlanRequirements).optional(),
+  conflicts: testGrants.optional(), planChanges: features.optional(),
   scope: z.object({ added: scopeIds, modified: scopeIds, retired: scopeIds, rework: features }).strict()
     .refine(scope => Object.values(scope).every(sortedUnique), 'Build scope lists must be sorted and unique'),
   features: features.min(1).optional(), name: z.string().regex(/^[A-Za-z0-9._-]{1,40}$/).optional(),
@@ -92,9 +96,10 @@ export const buildStateSchema = z.object({
 }).strict();
 // An intake has no snapshot or authority to run jobs. Never substitute dummy hashes for a freeze.
 const buildRequestSchema = buildStateSchema.pick({ requestedBy: true, name: true, features: true })
-  .extend({ grants: z.tuple([]) });
+  .extend({ grants: z.tuple([]), failure: z.enum(['spec_baseline_defect', 'refused']).optional() });
 export type BuildRequest = z.infer<typeof buildRequestSchema>;
-export type BuildState = z.infer<typeof buildStateSchema> | BuildRequest;
+export type FrozenBuild = z.infer<typeof buildStateSchema>;
+export type BuildState = FrozenBuild | BuildRequest;
 
 // A label can also be applied to a plain issue. Only the form fields select a release or partial build.
 export function parseBuildRequest(body: string, requestedBy: string, maxFeatures: number): BuildRequest | string {
@@ -150,8 +155,9 @@ export const planPolicySchema = z.object({
   requirements: z.array(z.union([
     z.object({ id: requirementIdSchema.delivery, text: text.max(1000) }).strict(),
     z.object({ id: requirementIdSchema.spec_change }).strict(),
-    z.object({ id: requirementIdSchema.build, hash: hashSchema }).strict(),
+    buildReference,
   ])).max(maxPlanRequirements).optional(),
+  mutableTests: testGrants.optional(),
   decisionGrants: z.array(z.object({
     id: z.string().regex(/^DEC-\d{3}$/),
     question: text.max(1000),
@@ -183,7 +189,7 @@ export const planPolicySchema = z.object({
 });
 export type PlanPolicy = z.infer<typeof planPolicySchema>;
 export const planSchema = z.object({ version: numberSchema, body: text.max(24000), hash: hashSchema,
-  policy: planPolicySchema.optional(), specProposal: specProposalSchema.optional(),
+  policy: planPolicySchema.optional(), specProposal: specProposalSchema.optional(), buildHash: hashSchema.optional(),
   changeType: changeTypeSchema.optional(), fix: fixSchema.optional() }).strict()
   .refine(plan => (plan.changeType === 'fix') === !!plan.fix && (!plan.changeType || !!plan.specProposal?.length),
     'Invalid spec request');
@@ -381,7 +387,7 @@ export type Report = z.infer<typeof reportSchema>;
 
 function requirementsMatch(kind: LifecycleKind, policy?: PlanPolicy, tasks?: Report['tasks']): boolean {
   const validId = (id: string) => requirementIdSchema[kind].safeParse(id).success;
-  return (policy?.requirements ?? []).every(item => validId(item.id) &&
+  return (kind === 'build' || !policy?.mutableTests) && (policy?.requirements ?? []).every(item => validId(item.id) &&
     (kind === 'delivery' ? 'text' in item : kind === 'build' ? 'hash' in item : !('text' in item || 'hash' in item))) &&
     (policy?.decisionGrants ?? []).every(grant => grant.requirementIds?.every(validId) ?? true) &&
     (tasks ?? []).every(task => task.requirementIds?.every(validId) ?? true);
@@ -634,7 +640,8 @@ export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan
   if (build && 'scope' in build) {
     const { added, modified, retired, rework } = build.scope;
     const ids = [...added, ...modified, ...retired];
-    if (ids.length > limits.build.maxScopeRequirements || new Set(ids).size !== ids.length ||
+    if (ids.length > limits.build.maxScopeRequirements || (build.requirements?.length ?? 0) > limits.build.maxScopeRequirements ||
+        new Set(ids).size !== ids.length ||
         rework.length > limits.maxFeatures) return false;
   }
   const specProposal = plan?.specProposal;
@@ -653,14 +660,15 @@ function matchesLifecycleKind(state: Lifecycle): boolean {
   const build = state.build;
   if (build && !('scope' in build)) {
     return !!state.intake && state.requester === build.requestedBy && ['blocked', 'cancelled'].includes(state.phase) &&
-      !state.resumePhase && !state.sequence && !state.job && !state.plan && !state.approval && !state.preflight &&
+      !state.resumePhase && (!state.sequence || !!build.failure) && !state.job && !state.plan && !state.approval && !state.preflight &&
       !state.tasks.length && !state.evidence.length && !state.amendment && !state.prNumber && !state.publishIntent && !state.prFeedback;
   }
   if (build && (state.job?.specSha && state.job.specSha !== build.specSha ||
       state.job?.specHash && state.job.specHash !== build.specHash ||
       state.evidence.some(item => item.specHash && item.specHash !== build.specHash))) return false;
   const plans = [state.plan, state.amendment?.previousPlan, state.amendment?.plan];
-  return plans.every(plan => (!plan?.specProposal || kind === 'spec_change') && requirementsMatch(kind, plan?.policy)) &&
+  return plans.every(plan => (!plan?.specProposal || kind === 'spec_change') && (!plan?.buildHash || kind === 'build') &&
+    requirementsMatch(kind, plan?.policy)) &&
     requirementsMatch(kind, undefined, state.tasks) && requirementsMatch(kind, undefined, state.amendment?.tasks);
 }
 

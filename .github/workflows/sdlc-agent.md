@@ -454,10 +454,15 @@ trusted baseline is defective; do not route it as a baseline repair.
 
 Successful research includes a `planPolicy` with `allowTaskSplits`, exact
 `vendorSecurityPatches` paths, `dependencies`, and `requirements` (`id` matching
-`REQ-001`, `text`), and optionally bounded `decisionGrants` (`id` matching
+`REQ-001`, `text` for delivery), and optionally bounded `decisionGrants` (`id` matching
 `DEC-001`, question, two to six options, selection criteria, and optional
 requirement IDs). The structured permissions are included in human approval's
 plan hash; default to no patch authority where the request forbids changes.
+For build research, copy the controller's `state.build.requirements` as exact
+`{ id, hash }` references instead of delivery requirements. Propose only
+existing baseline test paths in `planPolicy.mutableTests`. A writer must
+approve the plan and grants. A build can report `spec_defect` for a spec
+that cannot be implemented. Use revision, not amendment, for builds.
 Dependencies declare `id`, npm `package`, `license`, and one to three `variants`.
 Each variant declares an exact `version` and `files` containing `path`,
 `archivePath` (under `package/`), `sha256`, and `role` (`runtime`, `types`,

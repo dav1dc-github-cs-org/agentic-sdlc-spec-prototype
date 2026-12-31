@@ -14,6 +14,7 @@ import { beginAmendment, decideAmendment, enterPreflight, routeRecovery } from '
 import { readSpecFiles } from '../src/spec-io.ts';
 import { requirementHash } from '../src/spec.ts';
 import { collectChanges, prepareContext, restoreCheckpoint, writeDraft } from '../src/worker.ts';
+import { registerFrozenBuild } from './fixtures/build.ts';
 
 const policy = policySchema.parse(JSON.parse(readFileSync('.github/sdlc/policy.json', 'utf8')));
 
@@ -156,14 +157,21 @@ test('registered check dispatch rejects the wrong kind and stale inputs locally 
         kind === 'spec_change' ? kind : 'delivery');
       state.kind = kind;
       enterPreflight(state, 'baseline', 'researching');
+      if (kind === 'build') {
+        assert.throws(() => startJob(state, 'scan', '2026-09-08T12:00:00Z'), /missing frozen build/);
+        assert.equal(state.job, undefined);
+        assert.equal(state.sequence, 0);
+        registerFrozenBuild(state);
+      }
       const job = startJob(state, kind === 'spec_change' ? 'validate' : 'scan', '2026-09-08T12:00:00Z');
       const input = { issue: 123, job: job.id, sourceSha: job.inputSha, controlSha: job.controlSha, stage: job.stage, kind: kind ?? 'delivery' };
       if (kind === 'build') {
+        const frozen = state.build;
+        delete state.build;
         assert.throws(() => prepareContext(state, input), /require a frozen snapshot/);
         state.build = { requestedBy: 'requester', grants: [] };
         assert.throws(() => prepareContext(state, input), /require a frozen snapshot/);
-        state.build = { requestedBy: 'requester', grants: [], specSha: state.baseSha, specHash: digest('spec'),
-          manifestHash: null, constitutionHash: digest('constitution'), scope: { added: [], modified: [], retired: [], rework: [] } };
+        state.build = frozen;
       }
       prepareContext(state, input);
       for (const stale of [{ job: '123-2' }, { sourceSha: job.controlSha }, { controlSha: job.inputSha },

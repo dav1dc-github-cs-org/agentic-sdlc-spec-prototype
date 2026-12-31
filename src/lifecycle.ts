@@ -1,4 +1,4 @@
-import { digest, planHash, resolveRequirement, type Approval, type Phase, type Plan } from './domain.ts';
+import { buildHash, digest, hasFrozenInputs, matchesBuildPlan, planHash, resolveRequirement, type Approval, type Phase, type Plan } from './domain.ts';
 import type { Advisories, Amendment, AmendmentDecision, BuildRequest, BuildState, Cost, DelegatedDecision, PrFeedback, Recovery, Report, SpecState } from './contracts.ts';
 import type { DependencyPatch } from './dependencies.ts';
 import { profileFor, stageForPhase, stagePhases, usagePersona, type Stage } from './profiles.ts';
@@ -197,7 +197,7 @@ export function createLifecycle(issueNumber: number, requester: string, request:
   };
   if (typeof initial === 'string') return state;
   return { ...state, kind: 'build', intake: 'label', requester: initial.requestedBy, build: initial,
-    phase: 'blocked', error: 'Build not yet supported.' };
+    phase: 'blocked', error: 'Waiting for the build lock and snapshot.' };
 }
 
 export function deferCost(state: Lifecycle, job: Job, expiresAt: string, observed?: PendingCost['observed']): PendingCost | undefined {
@@ -311,6 +311,8 @@ export function nextTask(state: Lifecycle): Task | undefined {
 export function hasApprovedPlan(state: Lifecycle): boolean {
   const { plan, approval } = state;
   return !!plan && !!approval && plan.hash === approval.planHash && plan.hash === planHash(plan) &&
+    (state.kind !== 'build' || !!state.build && 'scope' in state.build && matchesBuildPlan(state.build, plan) &&
+      digest(state.build.grants) === digest(plan.policy?.mutableTests ?? [])) &&
     (!plan.changeType || state.kind === 'spec_change' && !!state.spec && approval.specBinding === specBinding(state));
 }
 
@@ -345,6 +347,7 @@ export function currentBaselineCoverage(state: Lifecycle, controlSha = state.con
 
 export function executionHash(state: Lifecycle): string {
   return digest({ ...(state.kind === 'spec_change' ? { specBinding: specBinding(state) } : {}),
+  build: state.build && 'scope' in state.build ? buildHash(state.build) : undefined,
   tasks: state.tasks.map(task => ({ id: task.id, description: task.description,
     acceptance: task.acceptance, dependsOn: task.dependsOn, requirementIds: task.requirementIds,
     steps: task.steps?.map(step => ({ id: step.id, description: step.description, acceptanceIndexes: step.acceptanceIndexes })) })),
@@ -418,6 +421,10 @@ export function jobPlan(state: Lifecycle, job: Pick<Job, 'purpose'>): Plan | und
 
 export function assertJobAuthorization(state: Lifecycle, job: Job): void {
   const profile = profileFor(state.kind);
+  if (state.kind === 'build' && (!hasFrozenInputs(state.build) || job.specSha !== state.build.specSha ||
+      job.specHash !== state.build.specHash || job.executionHash !== executionHash(state))) {
+    throw new Error('Stale or missing frozen build inputs');
+  }
   if (state.kind && (stageForPhase(profile, state.phase) !== job.stage || job.purpose === 'amendment')) {
     throw new Error('Job does not match registered profile');
   }
@@ -457,6 +464,7 @@ export function assertJobAuthorization(state: Lifecycle, job: Job): void {
 
 export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
   if (state.job) throw new Error('A job is already active');
+  if (state.kind === 'build' && !hasFrozenInputs(state.build)) throw new Error('Stale or missing frozen build inputs');
   if (stageForPhase(profileFor(state.kind), state.phase) !== stage || state.phase === 'preflighting' && !state.preflight) {
     throw new Error('Stage does not match lifecycle phase');
   }
@@ -470,6 +478,7 @@ export function startJob(state: Lifecycle, stage: Stage, at: string): Job {
       stage === 'code' && state.vendorRepair ? 'dependency_repair' as const : undefined;
   state.job = {
     id: `${state.issueNumber}-${state.sequence}`, stage, inputSha: state.headSha, controlSha: state.controlSha,
+    ...(state.build && 'scope' in state.build ? { specSha: state.build.specSha, specHash: state.build.specHash } : {}),
     planHash: jobPlan(state, { purpose })?.hash ?? null, taskId: task?.id ?? null,
     ...(stepId ? { stepId } : {}), executionHash: executionHash(state),
     ...(purpose ? { purpose } : {}), ...(state.preflight ? { probeSha: state.preflight.sourceSha } : {}),
@@ -503,10 +512,11 @@ export function recordChange(state: Lifecycle, sha: string): void {
   }
 }
 
-type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha'>;
+type GateState = Pick<Lifecycle, 'kind' | 'evidence' | 'headSha' | 'build'>;
 
 export function hasEvidence(state: GateState, stage: Stage): boolean {
-  return state.evidence.some(item => item.stage === stage && item.sha === state.headSha && item.kind === state.kind);
+  return state.evidence.some(item => item.stage === stage && item.sha === state.headSha && item.kind === state.kind &&
+    (state.kind !== 'build' || state.build && 'scope' in state.build && item.specHash === state.build.specHash));
 }
 
 function missingGate(state: GateState) {

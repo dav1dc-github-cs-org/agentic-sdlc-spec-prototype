@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
+import { registerFrozenBuild } from './fixtures/build.ts';
 import { lifecycleSchema, policySchema, type Cost, type PlanPolicy } from '../src/contracts.ts';
 import { acceptTriage, beginFeedback, collectFindings } from '../src/feedback.ts';
 import { beginAmendment, describeAmendment, recordRevision, requirementChange, resolveBlocker, retainCompletedTasks, routeRecovery, splitTask, validateMaintenance,
@@ -77,9 +78,7 @@ test('build recovery respects approved whole-file grants and refuses maintenance
   const state = approvedState();
   const path = 'test/existing.test.ts';
   const enabled = policySchema.parse({ ...policy, spec: {} });
-  state.kind = 'build';
-  state.build = { specSha: baseSha, specHash: digest('spec'), constitutionHash: digest('constitution'),
-    manifestHash: null, scope: { added: [], modified: ['REQ-012-001'], retired: [], rework: [] }, requestedBy: 'writer', grants: [path] };
+  registerFrozenBuild(state, [path]);
   const blocker = { category: 'baseline_defect' as const, scope: 'repository' as const, paths: [path],
     constraint: 'Baseline test', diagnostics: [], remedies: ['Repair'] };
   assert.equal(resolveBlocker(blocker, enabled, state, [path]).category, 'candidate_defect');

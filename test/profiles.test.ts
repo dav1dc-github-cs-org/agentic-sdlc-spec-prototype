@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { phaseSchema, stageSchema } from '../src/contracts.ts';
-import { approvePlan, makePlan, type Phase } from '../src/domain.ts';
+import { approvePlan, digest, makePlan, type Phase } from '../src/domain.ts';
+import { registerFrozenBuild } from './fixtures/build.ts';
 import { assertPublishable, createLifecycle, nextPublicationPhase, startJob, type Evidence } from '../src/lifecycle.ts';
 import { afterGate, afterTasks, checkJobs, lifecycleKinds, profileFor, runsBaselinePreflight, stageForPhase, stagePhases,
   type Stage } from '../src/profiles.ts';
@@ -67,6 +68,7 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
     const state = createLifecycle(123, 'writer', 'Request', 'a'.repeat(40));
     if (kind !== 'delivery') state.kind = kind;
     state.plan = makePlan('Approved plan', 0);
+    if (kind === 'build') registerFrozenBuild(state);
     state.approval = approvePlan({ phase: 'awaiting_approval', plan: state.plan, version: 1, authorized: true,
       actor: 'writer', commentId: 1, at: '2026-09-08T12:00:00Z' });
     state.headSha = 'b'.repeat(40);
@@ -77,7 +79,8 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
       state.phase = 'publishing';
       assert.throws(() => assertPublishable(state), new RegExp(`Missing current ${gate}`));
       const id = state.evidence.length + 1;
-      state.evidence.push({ kind: state.kind, stage: gate, jobId: `123-${id}`, runId: id, sha: state.headSha, summary: 'Passed' });
+      state.evidence.push({ kind: state.kind, stage: gate, jobId: `123-${id}`, runId: id, sha: state.headSha, summary: 'Passed',
+        ...(kind === 'build' ? { specHash: digest('spec') } : {}) });
       assert.equal(afterGate(profile, gate, false, false), nextPublicationPhase(state));
     }
     assert.doesNotThrow(() => assertPublishable(state));

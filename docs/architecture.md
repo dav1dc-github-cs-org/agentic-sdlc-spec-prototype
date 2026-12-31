@@ -149,7 +149,7 @@ its baseline preflight, even when `policy.preflight` is off or omitted, and that
 preflight is the spec check, not the scan (see
 [Security and Testing](#security-and-testing)).
 The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
-which stops at [build lock acquisition](#spec-and-build-locks) before preflight.
+which requires a [build lock and freeze](#spec-and-build-locks) before any job.
 The registered lifecycle selects the profile. An
 omitted kind means `delivery`. Changing the policy cannot change an existing
 profile.
@@ -400,10 +400,15 @@ sequenceDiagram
   ApHuman->>ApIssue: Describe the feature and have a writer apply the label
   ApIssue-)ApControl: Issue event
   ApControl->>ApControl: Verify label-event sender, map the labels to one kind, and bind its issue snapshot
-  Note over ApControl,ApChecks: A spec change always preflights the baseline. A delivery preflights it when policy.preflight is on
+    opt Build only
+  ApControl->>ApState: Acquire the build lock and persist the validated freeze, scope and test conflicts or block
+    end
+  Note over ApControl,ApChecks: A spec change always checks the baseline. Delivery and build run code preflight when policy.preflight is on
+    opt Baseline preflight applies
   ApControl->>ApState: Persist the kind, the baseline preflight and its registered job
-  ApControl-)ApChecks: A delivery preflight scans the bound baseline and measures its coverage, and a spec change runs the spec check on it, before inference
+  ApControl-)ApChecks: Scan and measure coverage for delivery or build, or run the spec check for a spec change
   ApChecks-->>ApControl: Current registered preflight result
+    end
   ApControl->>ApState: On success store any baseline coverage and register research
   ApControl-)ApWorker: Dispatch the registered job
   ApWorker-->>ApControl: Artifact and completion event through GitHub
@@ -415,7 +420,7 @@ sequenceDiagram
   ApControl->>ApControl: Check again and stop if invalid
       end
     end
-  ApControl->>ApControl: Validate result, version and hash proposed plan
+  ApControl->>ApControl: Validate result, bind build references and proposed grants if applicable, version and hash proposed plan
   ApControl->>ApState: Persist proposed plan before any dependency preflight
     opt Newly declared dependency artifacts
   ApControl-)ApChecks: Hash-check and scan declared artifacts with required policy
@@ -436,7 +441,8 @@ sequenceDiagram
     ApControl-)ApWorker: Request cancellation without accepting old results
       end
     ApControl->>ApIssue: Retire superseded task issues
-    ApControl-)ApChecks: Recheck the revised baseline
+    ApControl->>ApControl: Freeze again for a build
+    ApControl-)ApChecks: Recheck the revised baseline when applicable
     ApControl-)ApWorker: After preflight dispatch revised research
     ApWorker-->>ApControl: New plan proposal through artifact and event
     ApControl->>ApState: Persist the next plan version
@@ -452,6 +458,9 @@ sequenceDiagram
       opt Eligible spec change
     ApControl->>ApState: Persist lock intent and take existing feature locks
     ApControl->>ApControl: Recheck trusted revision, source constitution and base hashes before allocating IDs
+      end
+      opt Build only
+    ApControl->>ApControl: Require a writer, compare frozen hashes before moving the base, and verify all test grants
       end
     ApControl->>ApControl: Require the trusted revision check to pass
         alt Approval is valid
@@ -580,7 +589,7 @@ sequenceDiagram
     HwControl->>HwState: Settle attributed usage once or retain until the fixed deadline
     Note over HwControl,HwState: Accounting never reads or accepts old worker results
     end
-  HwControl->>HwState: Persist job, source, workflow, plan and execution hashes
+  HwControl->>HwState: Persist job, source, workflow, plan and execution hashes and any build spec SHA and hash
   HwState-->>HwControl: Updated state-file version
   HwControl->>HwState: Persist dispatch timestamp
   HwControl->>HwActions: workflow_dispatch on trusted default branch
@@ -659,6 +668,7 @@ sequenceDiagram
     HwControl->>HwState: Retain attributed usage, charge observed values, and mark incomplete history
     end
     alt Workflow permits result acceptance
+    HwControl->>HwControl: For builds, compare the current default branch with the frozen inputs
     HwControl->>HwArtifacts: Download exactly one eligible result artifact
     HwArtifacts-->>HwControl: Untrusted result JSON
     HwControl->>HwControl: Check schema, current job, kind, required job conclusions, plan, source, policy, and any feedback binding
@@ -800,7 +810,7 @@ flowchart TD
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
     GateSource -->|"Target integrate: tree hash or conflict blocker"| GateResult
     GatePrepare --> GateStage
-    GateStage -->|"delivery scan, including its preflight"| GateDependencies
+    GateStage -->|"Delivery or build scan, including preflight"| GateDependencies
     GateDependencies --> GateCodeQL --> GateSarif
     GateDependencies --> GateAudit
     GateDependencies --> GateSecrets
@@ -808,7 +818,7 @@ flowchart TD
     GateSarif -->|"Conclusion, failure diagnostics or optional passing advisory receipt"| GateResult
     GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
     GateAudit -->|"Conclusion and any advisory diagnostics"| GateResult
-    GateStage -->|"Delivery baseline preflight only"| GateMeasure
+    GateStage -->|"Delivery or build baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
     GateStage -->|"delivery validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
     GateStage -->|"Spec change validate, including its baseline preflight"| GateSpec
@@ -829,7 +839,7 @@ flowchart TD
 
 `scan` requires `prepare`, `codeql`, and `security`. `validate` requires
 `prepare` and `tests`. `integrate` requires `prepare`, `integration`, and a valid
-tree-hash receipt; unrelated jobs are intentionally not required. A delivery
+tree-hash receipt; unrelated jobs are intentionally not required. A delivery or build
 baseline preflight also runs the `coverage` job, which is never required. A
 spec baseline preflight runs neither the scan jobs nor the `coverage` job.
 If preparation fails, the result job cannot produce an accepted report.
@@ -838,7 +848,7 @@ For a registered target, every stage also requires `source`. A target's
 needed to compare target trees; the `integration` job does not run, and its
 output cannot vouch for a target.
 
-A delivery preflight is a registered `scan` with a separate purpose and probe
+A delivery or build code preflight is a registered `scan` with a separate purpose and probe
 SHA, not a final candidate gate. The switch `policy.preflight` turns it on. A
 spec change preflights with a registered `validate` that has the same purpose
 and probe SHA, whatever the switch says. Its `tests` job runs the
@@ -1291,6 +1301,11 @@ flowchart TD
     RecoveryActive -->|"Before PR: authorized revision command"| RecoveryRevise
     RecoveryRevise -->|"Spec change, or delivery with policy.preflight on"| RecoveryPreflight -->|"Pass"| RecoveryResearch --> RecoveryActive
     RecoveryRevise -->|"Delivery with policy.preflight off"| RecoveryResearch
+    RecoveryRevise -->|"Build"| RecoveryFreeze["Validate the complete snapshot and recompute scope and conflicts"]
+    RecoveryBlocked -->|"Writer retries a repaired build spec baseline"| RecoveryFreeze
+    RecoveryFreeze -->|"Invalid or refused"| RecoveryBlocked
+    RecoveryFreeze -->|"Pass, code preflight enabled"| RecoveryPreflight
+    RecoveryFreeze -->|"Pass, code preflight disabled"| RecoveryResearch
 ```
 
 ### Recovery Rules
@@ -1403,7 +1418,8 @@ flowchart TD
   `/sdlc revise`. A full revision always starts again from the same check.
 - **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel
   a delivery or spec change. A build requires a writer for all three.
-  A build without a frozen snapshot permits cancellation only.
+  A writer can revise or cancel a refused build, or retry a failed spec
+  baseline check after human repair.
   Only a writer may resume or retry. Scoped amendments additionally support
   source-preserving decisions. Retry clears infrastructure failures, not global
   budgets, and rejects unresolved structured decisions or exhausted recoveries
@@ -1555,6 +1571,7 @@ flowchart LR
 | [Installation](../src/installation.ts) | Control | Credentials | Mint per-target tokens with exact permissions |
 | [Controller](../src/controller.ts) | Control | Orchestrator | Reconcile stages and pending costs |
 | [Locks](../src/locks.ts) | Control | Recovery | Acquire feature and build locks, reconcile intent, and decide release |
+| [Build](../src/build.ts) | Control | Rules | Validate the freeze, compute requirement scope and check test grants before approval |
 | [Domain](../src/domain.ts) | Domain | Rules | Parse commands and hash plans |
 | [Commands](../src/commands.ts) | Domain | Rules | Authorize commands and generate controls by registered kind, role, phase and state |
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
@@ -1633,11 +1650,22 @@ the overlap. A provisional build that loses a race gets a refusal comment.
 The controller deletes only that provisional record, with its recorded SHA.
 
 A new build request has a writer, optional release name and feature list,
-and no grants. It has no frozen scope or hashes. State validation permits
-this form only in `blocked` or `cancelled`, with no job, plan, evidence,
-or publication. It cannot resume or revise into a worker stage. A writer
-can cancel it. A comment-started record does not need a label, including
+and no grants. Until the freeze succeeds, it has no scope, job, plan,
+evidence or publication. The controller resumes interrupted lock acquisition
+and freeze from the recorded request. A refusal requires a writer decision.
+A comment-started record does not need a label, including
 during publication recovery. Closing the issue cancels either intake route.
+
+The controller reads Git trees and blobs at immutable commits. It never
+executes candidate code. It calls `checkSpecSnapshot` on the entire published
+tree and checks manifest ancestry in the source repository. It compares
+per-ID hashes and feature plan and body hashes, then scans baseline tests.
+It stores references and paths, not spec text. The [build plan](spec-driven.md#build)
+shows text from `specSha`. The plan hash binds the snapshot, source and
+control constitution hashes, manifest hash, scope and proposed permissions.
+`assertFrozen` checks the proposed base before approval and checks the
+current base before result acceptance and publication. A mismatch blocks
+the build without moving the base. Only a writer can request a new freeze.
 
 The serialized controller counts the feature directory against
 `policy.spec.maxFeatures`. It takes paths in sorted order without waiting.
@@ -2125,7 +2153,8 @@ sequenceDiagram
         CriControl->>CriTarget: Post one refusal comment and create no lifecycle
         else Eligible build request in spec mode
         CriControl->>CriState: Acquire the target build lock or refuse if busy
-        CriControl->>CriState: On success retain a blocked build request without a job
+        CriControl->>CriTarget: Check the source snapshot, manifest ancestry and baseline tests
+        CriControl->>CriState: Save the freeze with both constitution hashes or block before any job
         else Eligible delivery or spec change
         CriControl->>CriState: Create the target lifecycle under targets/ID/issues
         end
@@ -2199,7 +2228,7 @@ sequenceDiagram
       end
     TeWorker->>TeArtifacts: Upload the result and evidence
     end
-  TeControl->>TeArtifacts: Authenticate the run and accept the result
+  TeControl->>TeArtifacts: Authenticate the run and check any build freeze before accepting the result
   TeControl->>TeTarget: Publish accepted commits, final PR, and check with the per-target token
     opt Authorized target feedback round
     TeControl->>TeTarget: Read the target PR and any selected review threads
