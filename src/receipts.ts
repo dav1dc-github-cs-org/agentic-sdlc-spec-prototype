@@ -128,14 +128,13 @@ async function loadCursor(github: GitHub, target: Target): Promise<{ cursor: Cur
   } catch (error) { if (missing(error)) return undefined; throw error; }
 }
 
-async function saveCursor(github: GitHub, target: Target, cursor: Cursor, version?: string): Promise<string | undefined> {
+async function saveCursor(github: GitHub, target: Target, cursor: Cursor, version?: string): Promise<void> {
   const content = JSON.stringify(cursorSchema.parse(cursor), null, 2) + '\n';
   await github.ensureStateBranch();
   // The stored version makes this a compare-and-swap; a concurrent writer fails here instead of losing receipts.
-  const { data } = await github.controlApi.repos.createOrUpdateFileContents({ ...github.control, branch: github.policy.stateBranch,
+  await github.controlApi.repos.createOrUpdateFileContents({ ...github.control, branch: github.policy.stateBranch,
     path: cursorPath(target), message: `SDLC ${target.id}: intake cursor`, content: Buffer.from(content).toString('base64'),
     ...(version ? { sha: version } : {}) });
-  return data.content?.sha;
 }
 
 // A fork-network or unmerged commit can be addressed through the control repository, so the pin must be on its default branch.
@@ -291,8 +290,7 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
   const inspected = { comment: 0, label: 0 };
   let pinned = false;
   let decided = false;
-  let version = stored?.version;
-  let written = stored?.cursor;
+  let unsaved = false;
   const snapshot = (next: number): Cursor => {
     // Runs before the next window start are never listed again, so only receipts still inside it need remembering.
     const retained = [...processed].filter(id => (created.get(id) ?? -Infinity) >= next).sort((first, second) => first - second);
@@ -303,113 +301,114 @@ export async function pollReceipts(github: GitHub, controller: Pick<Controller, 
     return { schemaVersion: 1, targetId: target.id, since: new Date(next).toISOString(), processed: retained,
       ...(kept.length ? { commentRuns: kept } : {}), ...(authors.length ? { refused: authors } : {}) };
   };
-  const write = async (next: Cursor) => {
-    version = await saveCursor(github, target, next, version);
-    written = next;
-    decided = false;
-  };
-  for (const run of [...runs].sort((first, second) => first.id - second.id)) {
-    const at = Date.parse(run.created_at);
-    if (!Number.isFinite(at) || at < since || at > clock) continue;
-    if (processed.has(run.id) || commentRuns.has(run.id)) continue;
-    const comment = run.event === 'issue_comment';
-    const author = run.actor?.login.toLowerCase() ?? '';
-    const defer = (outcome: 'deferred' | 'failed', reason: string, issue?: number) => {
-      hold = Math.min(hold, at);
-      if (comment) waiting.add(author);
-      outcomes.push({ runId: run.id, outcome, reason, ...(issue ? { issue } : {}) });
-    };
-    // Commands from one author are decided in order, so a later refusal cannot refuse an earlier pending command.
-    if (comment && waiting.has(author)) { defer('deferred', 'an earlier comment receipt from this author is pending'); continue; }
-    if (run.status !== 'completed') { defer('deferred', 'the receipt run has not completed'); continue; }
-    let verdict = screen(github, target, run);
-    if (!verdict) {
-      if (comment ? commentRuns.size >= maxCommentRuns : processed.size >= maxProcessedRuns) {
-        defer('deferred', 'the receipt cursor is full');
-        continue;
+  try {
+    for (const run of [...runs].sort((first, second) => first.id - second.id)) {
+      const at = Date.parse(run.created_at);
+      if (!Number.isFinite(at) || at < since || at > clock) continue;
+      if (processed.has(run.id) || commentRuns.has(run.id)) continue;
+      const comment = run.event === 'issue_comment';
+      const author = run.actor?.login.toLowerCase() ?? '';
+      const defer = (outcome: 'deferred' | 'failed', reason: string, issue?: number) => {
+        hold = Math.min(hold, at);
+        if (comment) waiting.add(author);
+        outcomes.push({ runId: run.id, outcome, reason, ...(issue ? { issue } : {}) });
+      };
+      // Commands from one author are decided in order, so a later refusal cannot refuse an earlier pending command.
+      if (comment && waiting.has(author)) { defer('deferred', 'an earlier comment receipt from this author is pending'); continue; }
+      if (run.status !== 'completed') { defer('deferred', 'the receipt run has not completed'); continue; }
+      let verdict = screen(github, target, run);
+      if (!verdict) {
+        if (comment ? commentRuns.size >= maxCommentRuns : processed.size >= maxProcessedRuns) {
+          defer('deferred', 'the receipt cursor is full');
+          continue;
+        }
+        const kind = comment ? 'comment' : 'label';
+        if (inspected[kind] >= maxInspectedRuns) { defer('deferred', 'the receipt budget for this reconciliation is spent'); continue; }
+        inspected[kind]++;
+        if (!pinned) { await assertReceiptRef(github, target); pinned = true; }
+        verdict = await inspect(github, target, run, callers, expected, clock);
       }
-      const kind = comment ? 'comment' : 'label';
-      if (inspected[kind] >= maxInspectedRuns) { defer('deferred', 'the receipt budget for this reconciliation is spent'); continue; }
-      inspected[kind]++;
-      if (!pinned) { await assertReceiptRef(github, target); pinned = true; }
-      verdict = await inspect(github, target, run, callers, expected, clock);
-    }
-    if (verdict.kind === 'defer') { defer('deferred', verdict.reason); continue; }
-    if (verdict.kind === 'reject' || verdict.kind === 'ignore') {
-      if (comment && verdict.kind === 'reject' && commentRuns.size < maxCommentRuns) {
-        commentRuns.set(run.id, { id: run.id, createdAt: run.created_at });
-        decided = true;
-      } else if (!comment && processed.size < maxProcessedRuns) {
-        processed.add(run.id);
-        decided = true;
-      }
-      outcomes.push({ runId: run.id, outcome: verdict.kind === 'ignore' ? 'ignored' : 'rejected', reason: verdict.reason });
-      continue;
-    }
-    // The tick runs before the cursor records the receipt, so an interruption repeats an idempotent tick instead of losing intake.
-    const issue = verdict.kind === 'comment' ? verdict.receipt.issue.number : verdict.intake.issueNumber;
-    let refusal = false;
-    try {
-      let outcome: ReceiptOutcome['outcome'] = 'accepted';
-      let reason = 'authenticated intake receipt';
-      if (verdict.kind === 'comment') {
-        const comment = verdict.receipt.comment;
-        const commentAuthor = comment.author.toLowerCase();
-        const before = refused.get(commentAuthor);
-        if (comments.has(comment.id)) {
-          outcome = 'ignored';
-          reason = 'the comment was already processed';
+      if (verdict.kind === 'defer') { defer('deferred', verdict.reason); continue; }
+      if (verdict.kind === 'reject' || verdict.kind === 'ignore') {
+        if (comment && verdict.kind === 'reject' && commentRuns.size < maxCommentRuns) {
           commentRuns.set(run.id, { id: run.id, createdAt: run.created_at });
           decided = true;
-        } else if (before !== undefined && Date.parse(comment.createdAt) <= Date.parse(before)) {
-          // A permission change must not revive a command that already received a final refusal.
-          outcome = 'rejected';
-          reason = 'a command from this author at or after this comment was refused';
-          commentRuns.set(run.id, { id: run.id, createdAt: run.created_at, commentId: comment.id });
-          comments.add(comment.id);
-          decided = true;
-        } else if (before === undefined && refused.size >= maxRefusedAuthors) {
-          defer('deferred', 'the refused-author record is full');
-          continue;
-        } else {
-          const live = await liveBuildComment(github, verdict.receipt);
-          if (!live) {
-            outcome = 'rejected';
-            reason = 'the live comment does not match an authorized build command';
-            refused.set(commentAuthor, comment.createdAt);
-            refusal = true;
-          } else {
-            await controller.tick(issue, undefined, live);
-            if (live.command.kind === 'invalid') {
-              outcome = 'rejected';
-              reason = 'the build command is invalid';
-            }
-          }
-          commentRuns.set(run.id, { id: run.id, createdAt: run.created_at, commentId: comment.id });
-          comments.add(comment.id);
+        } else if (!comment && processed.size < maxProcessedRuns) {
+          processed.add(run.id);
           decided = true;
         }
-      } else {
-        await controller.tick(issue, verdict.intake);
-        processed.add(run.id);
-        decided = true;
+        outcomes.push({ runId: run.id, outcome: verdict.kind === 'ignore' ? 'ignored' : 'rejected', reason: verdict.reason });
+        continue;
       }
-      outcomes.push({ runId: run.id, issue, outcome, reason });
-    } catch (error) {
-      defer('failed', error instanceof Error ? error.message : 'controller failure', issue);
+      // The tick runs before the cursor records the receipt, so an interruption repeats an idempotent tick instead of losing intake.
+      const issue = verdict.kind === 'comment' ? verdict.receipt.issue.number : verdict.intake.issueNumber;
+      try {
+        let outcome: ReceiptOutcome['outcome'] = 'accepted';
+        let reason = 'authenticated intake receipt';
+        if (verdict.kind === 'comment') {
+          const comment = verdict.receipt.comment;
+          const commentAuthor = comment.author.toLowerCase();
+          const before = refused.get(commentAuthor);
+          if (comments.has(comment.id)) {
+            outcome = 'ignored';
+            reason = 'the comment was already processed';
+            commentRuns.set(run.id, { id: run.id, createdAt: run.created_at });
+            decided = true;
+          } else if (before !== undefined && Date.parse(comment.createdAt) <= Date.parse(before)) {
+            // A permission change must not revive a command that already received a final refusal.
+            outcome = 'rejected';
+            reason = 'a command from this author at or after this comment was refused';
+            commentRuns.set(run.id, { id: run.id, createdAt: run.created_at, commentId: comment.id });
+            comments.add(comment.id);
+            decided = true;
+          } else if (before === undefined && refused.size >= maxRefusedAuthors) {
+            defer('deferred', 'the refused-author record is full');
+            continue;
+          } else {
+            const live = await liveBuildComment(github, verdict.receipt);
+            if (!live) {
+              outcome = 'rejected';
+              reason = 'the live comment does not match an authorized build command';
+              refused.set(commentAuthor, comment.createdAt);
+              unsaved = true;
+            } else {
+              await controller.tick(issue, undefined, live);
+              if (live.command.kind === 'invalid') {
+                outcome = 'rejected';
+                reason = 'the build command is invalid';
+              }
+            }
+            commentRuns.set(run.id, { id: run.id, createdAt: run.created_at, commentId: comment.id });
+            comments.add(comment.id);
+            decided = true;
+          }
+        } else {
+          await controller.tick(issue, verdict.intake);
+          processed.add(run.id);
+          decided = true;
+        }
+        outcomes.push({ runId: run.id, issue, outcome, reason });
+      } catch (error) {
+        defer('failed', error instanceof Error ? error.message : 'controller failure', issue);
+      }
     }
-    // A final refusal is saved before the pass continues, so a later failure cannot lose it and let a permission
-    // grant revive the command. The window does not move here. If this write fails, the pass fails.
-    if (refusal) await write(snapshot(since));
+  } catch (error) {
+    // A failed pass still saves its final refusals, so a permission grant before the next pass cannot revive them.
+    // This write keeps the window where it was. Only a hard stop of the runner can lose a pass's refusals.
+    if (!unsaved) throw error;
+    try { await saveCursor(github, target, snapshot(since), stored?.version); }
+    catch (flush) { throw new AggregateError([error, flush], 'Receipt polling failed and its refusals were not saved'); }
+    throw error;
   }
   const next = Math.max(since, hold);
   const updated = snapshot(next);
   // A decided receipt is always recorded, even when the window moves past it, so it is not inspected again.
   // An idle target only slides its window, so it is written at most once per margin rather than every reconciliation.
   const same = (first: unknown, second: unknown) => JSON.stringify(first ?? []) === JSON.stringify(second ?? []);
-  if (!written || decided || !same(updated.processed, written.processed) || !same(updated.commentRuns, written.commentRuns)
-    || !same(updated.refused, written.refused) || next - Date.parse(written.since) >= listingMarginMs) {
-    await write(updated);
+  if (!stored || decided || !same(updated.processed, stored.cursor.processed)
+    || !same(updated.commentRuns, stored.cursor.commentRuns) || !same(updated.refused, stored.cursor.refused)
+    || next - Date.parse(stored.cursor.since) >= listingMarginMs) {
+    await saveCursor(github, target, updated, stored?.version);
   }
   return outcomes;
 }

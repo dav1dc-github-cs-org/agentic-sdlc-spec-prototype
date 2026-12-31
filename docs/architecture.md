@@ -2386,9 +2386,6 @@ sequenceDiagram
       opt Comment receipt
         CriControl->>CriTarget: Get the comment and check its ID, issue, author, edit status, and digest
         CriControl->>CriControl: Parse the live command and check for a replay
-        opt Live check refuses the command
-          CriControl->>CriState: Save the author watermark by compare-and-swap before the next run
-        end
       end
         alt Authorized request with both intake labels present
         CriControl->>CriTarget: Post one refusal comment and create no lifecycle
@@ -2401,7 +2398,11 @@ sequenceDiagram
         end
       end
     end
+  alt Pass completes
   CriControl->>CriState: Record decided runs, comment IDs, and refused-author watermarks by compare-and-swap
+  else Pass fails after a refusal
+  CriControl->>CriState: Save the decisions and watermarks by compare-and-swap without moving the window
+  end
 ```
 
 The cursor at `targets/<repository-id>/intake.json` on the state branch records the
@@ -2413,9 +2414,14 @@ comment refusal also sets a watermark for its author: the creation time of the
 refused comment, kept for the lookback. A comment from that author created at
 or before the watermark is refused without a new permission check, so a later
 permission change cannot revive it. The cursor keeps one watermark per author,
-not one entry per refused comment. The controller saves a refusal before it
-inspects the next run, without moving the window. If that save fails, the pass
-fails, so a refusal is never lost by a later failure in the same pass.
+not one entry per refused comment. A pass writes the cursor at most once. If
+the pass fails after a refusal, the controller saves the decisions and
+watermarks of that pass in one compare-and-swap write that does not move the
+window, then fails the pass. A pass that completes writes the cursor once at the
+end. Residual risk: if the runner stops abruptly during a pass, for example when
+it is killed, the refusals of that pass are lost. If the author gets write
+access before the next pass, those commands are checked again and can be
+accepted.
 Comment receipts from one author are decided
 in run order: when one is deferred, later ones from that author wait. If the
 comment capacity or the watermark capacity is full, only new comment receipts

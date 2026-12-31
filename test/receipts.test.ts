@@ -90,6 +90,7 @@ interface Fixture {
   permission?: string;
   editedAt?: string;
   failArtifacts?: number[];
+  failSave?: boolean;
 }
 
 function fixture(options: Fixture) {
@@ -112,6 +113,7 @@ function fixture(options: Fixture) {
         return { type: 'file', sha: cursor.sha, size: content.length, content };
       }
       if (method === 'PUT') {
+        if (options.failSave) throw new Error('cursor conflict');
         const content = JSON.parse(Buffer.from(String(body.content), 'base64').toString('utf8'));
         saved.push({ content, ...(body.sha ? { sha: String(body.sha) } : {}) });
         cursor = { content, sha: `v${saved.length + 1}` };
@@ -130,6 +132,7 @@ function fixture(options: Fixture) {
     if (method === 'GET' && path === '/repos/octo/app/issues/7') return {
       url: issueUrl, number: 7, state: 'open', title: 'Live title', body: 'Live issue body', user: { login: 'requester' },
     };
+    if (method === 'GET' && /^\/repos\/octo\/app\/issues\/comments\/(?!17$)\d+$/.test(path)) return notFound();
     if (method === 'GET' && path === '/repos/octo/app/issues/comments/17') return options.comment === 404 ? notFound() : options.comment ?? liveComment;
     if (method === 'POST' && path === '/graphql') {
       assert.deepEqual(body.variables, { id: liveComment.node_id });
@@ -318,7 +321,7 @@ test('a refused comment stays refused after a permission change, with one cursor
   assert.equal(granted.requests.some(request => request.includes('/permission')), false);
 });
 
-test('a refusal is saved before the pass continues, so a failed pass and a later permission grant cannot revive it', async () => {
+test('a failed pass saves its refusals, so a later permission grant cannot revive them', async () => {
   const selected = target({ spec: true });
   const runs = [run(601, { event: 'issue_comment' }), run(602)];
   const failed = fixture({ runs, caller: commentCaller, policy: specPolicy, archives: { 601: archive(commentReceipt()) },
@@ -335,10 +338,26 @@ test('a refusal is saved before the pass continues, so a failed pass and a later
   assert.deepEqual(outcomes.map(item => [item.runId, item.outcome]), [[601, 'rejected'], [602, 'accepted']]);
   assert.deepEqual(granted.ticks.map(tick => tick.comment === undefined), [true]);
   assert.equal(granted.saved.at(-1)!.sha, 'v1');
-  const chained = fixture({ runs: [...runs, run(603)], caller: commentCaller, policy: specPolicy,
-    archives: { 601: archive(commentReceipt()) }, permission: 'read' });
-  await pollReceipts(chained.github, chained.controller, selected, template, now);
-  assert.deepEqual(chained.saved.map(entry => entry.sha), [undefined, 'v2']);
+  const lost = fixture({ runs, caller: commentCaller, policy: specPolicy, archives: { 601: archive(commentReceipt()) },
+    permission: 'read', failArtifacts: [602], failSave: true });
+  await assert.rejects(pollReceipts(lost.github, lost.controller, selected, template, now),
+    (error: unknown) => error instanceof AggregateError && /refusals were not saved/.test(error.message));
+});
+
+test('a pass of refused comments makes one cursor write, on success or failure', async () => {
+  const selected = target({ spec: true });
+  const runs = Array.from({ length: maxInspectedRuns }, (_, index) => run(900 + index, { event: 'issue_comment',
+    created_at: new Date(Date.parse('2026-09-10T11:30:00Z') + index * 1000).toISOString() }));
+  const archives = Object.fromEntries(runs.map((entry, index) => [entry.id, archive(commentReceipt({ comment: { id: 2000 + index,
+    author: 'maintainer', createdAt: new Date(Date.parse(commentAt) + index * 1000).toISOString(), bodyHash } }))]));
+  const passed = fixture({ runs, caller: commentCaller, policy: specPolicy, archives });
+  const outcomes = await pollReceipts(passed.github, passed.controller, selected, template, now);
+  assert.equal(outcomes.filter(item => item.outcome === 'rejected').length, maxInspectedRuns);
+  assert.equal(passed.saved.length, 1);
+  const failed = fixture({ runs: [...runs, run(1000)], caller: commentCaller, policy: specPolicy, archives, failArtifacts: [1000] });
+  await assert.rejects(pollReceipts(failed.github, failed.controller, selected, template, now), /transient artifact listing failure/);
+  assert.equal(failed.saved.length, 1);
+  assert.equal((failed.saved[0]!.content.commentRuns as unknown[]).length, maxInspectedRuns);
 });
 
 test('comment receipts from one author are decided in order and the refused-author record fails closed', async () => {
