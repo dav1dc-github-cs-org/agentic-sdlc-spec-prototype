@@ -17,7 +17,7 @@ import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, execu
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory,
   verifyManifest, workerTarget } from './source.ts';
-import { checkSpecSnapshot, specIssue, type SpecIssue } from './spec.ts';
+import { checkSpecSnapshot, specInputRules, specIssue, type SpecIssue } from './spec.ts';
 import { readSpecBase, readSpecFiles, SpecInputError } from './spec-io.ts';
 import { registryPath } from './targets.ts';
 
@@ -176,8 +176,10 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     `measure_baseline=${job.purpose === 'baseline_preflight' && profile.preflight !== 'spec'}\n`);
   if (process.env.GITHUB_OUTPUT && input.kind !== undefined) {
     const scanners = profile.scan.filter(scanner => scanner !== 'codeql');
+    // A baseline preflight reports a failed spec check as a defect of the default branch, so the result can name it.
     appendFileSync(process.env.GITHUB_OUTPUT, `kind=${profile.kind}\nscanners=${JSON.stringify(scanners)}\n` +
-      `codeql=${profile.scan.includes('codeql')}\nvalidation=${profile.validate[0]}\n`);
+      `codeql=${profile.scan.includes('codeql')}\nvalidation=${profile.validate[0]}\n` +
+      `baseline_preflight=${job.purpose === 'baseline_preflight'}\n`);
   }
   const workspace = process.env.GITHUB_WORKSPACE ?? process.cwd();
   if (!isCheck(job.stage)) {
@@ -267,13 +269,43 @@ function acceptsBlocker(reporter: Reporter, blocker: Blocker): boolean {
     blocker.category === 'capability_gap' && only('secrets') && paths.every(isSafePath);
 }
 
+const specFailureSchema = z.array(z.object({
+  rule: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/), path: z.string().max(240), line: z.number().int().positive().max(1_000_000),
+}).strict()).min(1).max(20);
+
+// The spec check lists the failed rules and paths in a file. The check result reads it only for a baseline preflight of
+// a spec change, and it rebuilds a bounded blocker from validated fields instead of trusting any text in the file.
+function baselineDefect(file: string | undefined, url: string): { blocker: Blocker; summary: string } | undefined {
+  if (!file || !existsSync(file)) return undefined;
+  let issues: SpecIssue[];
+  try {
+    const raw = readFileSync(file, 'utf8');
+    if (raw.length > 16_000) return undefined;
+    issues = specFailureSchema.parse(JSON.parse(raw)).map(item => specIssue(item.rule, item.path, item.line))
+      .filter(issue => !specInputRules.has(issue.rule));
+  } catch { return undefined; }
+  if (!issues.length) return undefined;
+  const named = issues.map(issue => `${issue.rule} ${issue.path}:${issue.line}`);
+  return {
+    summary: `The spec baseline check failed on the default branch: ${named.slice(0, 5).join('; ')}` +
+      `${named.length > 5 ? `; ${named.length - 5} more` : ''}. Inspect ${url}.`,
+    blocker: blockerSchema.parse({ category: 'spec_baseline_defect', scope: 'repository',
+      paths: [...new Set(issues.map(issue => issue.path).filter(isSafePath))].sort(),
+      constraint: 'The default branch must pass the spec check before a spec change can start',
+      diagnostics: issues.map((issue, index) => ({ tool: 'policy', ruleId: issue.rule, line: issue.line, message: named[index],
+        ...isSafePath(issue.path) ? { path: issue.path } : {} })),
+      remedies: ['Repair the named rule and file on the default branch', 'Repeat the baseline preflight after the repair'] }),
+  };
+}
+
 function checks(): void {
   const jobId = process.env.SDLC_JOB;
   const inputSha = process.env.SDLC_SOURCE_SHA;
   const stage = process.env.SDLC_STAGE ?? '';
   if (!isCheck(stage)) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
-    result?: string; outputs?: { kind?: string; diagnostics?: string; blocker?: string; integration_hash?: string; coverage?: string; advisories?: string };
+    result?: string; outputs?: { kind?: string; baseline_preflight?: string; diagnostics?: string; blocker?: string; integration_hash?: string;
+      coverage?: string; advisories?: string };
   }>;
   const profile = profileFor(z.enum(lifecycleKinds).parse(results.prepare?.outputs?.kind ?? 'delivery'));
   if (process.env.SDLC_KIND !== undefined && process.env.SDLC_KIND !== results.prepare?.outputs?.kind) {
@@ -325,6 +357,12 @@ function checks(): void {
     }
   }
   if (!blocker && failed.includes('integration')) blocker = decode(results[integrationJob]?.outputs?.blocker);
+  // A failed spec check of the baseline names the rule and path, so the controller can route it as a baseline defect.
+  const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+  const defect = !blocker && stage === 'validate' && profile.validate.includes('spec-check') &&
+    results.prepare?.outputs?.baseline_preflight === 'true' && results.tests?.result === 'failure' ?
+    baselineDefect(process.env.SDLC_SPEC_FAILURE, url) : undefined;
+  if (defect) blocker = defect.blocker;
   if (failed.length && !blocker) blocker = { category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
     constraint: 'Required deterministic checks have not completed successfully', diagnostics: failed.map(name => ({
       tool: 'platform' as const, message: `${name}: ${results[name]?.result ?? 'missing'}` })),
@@ -336,7 +374,6 @@ function checks(): void {
     try { baselineCoverage = coverageNumbersSchema.parse(JSON.parse(measured)); } catch { /* Malformed numbers add no context. */ }
   }
   const advisories = !failed.length && stage === 'scan' && profile.scan.includes('codeql') && results.codeql?.outputs?.advisories;
-  const url = `https://github.com/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
   const success = {
     scan: profile.scan.includes('codeql') ? 'CodeQL, dependency audit, and secret scanning passed.' : 'Secret scanning passed.',
     integrate: 'Approved baseline and retained feature trees were integrated without overlapping changes.',
@@ -345,7 +382,7 @@ function checks(): void {
   };
   const report = reportSchema.parse({ jobId, inputSha, kind: profile.kind,
     outcome: failed.length ? 'changes_requested' : 'pass',
-    summary: failed.length ? `Required checks failed or did not run: ${failed.join(', ')}. Inspect ${url}.${diagnostics}` : success[stage],
+    summary: defect?.summary ?? (failed.length ? `Required checks failed or did not run: ${failed.join(', ')}. Inspect ${url}.${diagnostics}` : success[stage]),
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
     ...(baselineCoverage ? { baselineCoverage } : {}),
     ...(advisories ? { advisories: advisoriesSchema.parse(JSON.parse(advisories)) } : {}),
@@ -464,9 +501,15 @@ if (import.meta.main) {
   else if (operation === 'source') await source();
   else if (operation === 'materialize') materializeSource();
   else if (operation === 'spec-check' || operation === 'spec-derive') {
-    for (const issue of specCommand(operation === 'spec-derive')) {
+    const issues = specCommand(operation === 'spec-derive');
+    for (const issue of issues) {
       console.error(`${issue.rule} ${issue.path}:${issue.line}`);
       process.exitCode = 1;
+    }
+    // The checks workflow names the failed rule and path from this file when a baseline preflight fails.
+    if (issues.length && process.env.SDLC_SPEC_FAILURE) {
+      writeFileSync(process.env.SDLC_SPEC_FAILURE, JSON.stringify(issues.slice(0, 20).map(({ rule, path, line }) =>
+        ({ rule, path, line: Math.min(Math.max(line, 1), 1_000_000) }))));
     }
   }
   else throw new Error('Expected prepare, collect, check, checks, integrate, dependencies, source, materialize, spec-check, or spec-derive');

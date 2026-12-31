@@ -110,6 +110,33 @@ test('first derivation needs no prior commit and never creates a partial record 
   execFileSync(process.execPath, ['src/worker.ts', 'spec-check', '--source', root]);
 });
 
+test('the spec check lists its failed rules for the checks workflow and leaves nothing for a valid snapshot', t => {
+  const root = mkdtempSync(join(tmpdir(), 'sdlc-spec-failure-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  cpSync('test/fixtures/spec/012-read-note', join(root, 'specs/012-read-note'), { recursive: true });
+  const git = (...args: string[]) => execFileSync('git', ['-C', root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args]);
+  git('init', '--quiet');
+  git('add', '.');
+  git('commit', '-qm', 'Published');
+  const failure = join(root, 'spec-failure.json');
+  const check = (record: string, ...args: string[]) => spawnSync(process.execPath, ['src/worker.ts', 'spec-check', '--source', root, ...args],
+    { encoding: 'utf8', env: { ...process.env, SDLC_SPEC_FAILURE: record } });
+  const invalid = check(failure);
+  assert.deepEqual([invalid.status, invalid.stderr], [1, 'missing-constitution .specify/memory/constitution.md:1\n']);
+  assert.deepEqual(JSON.parse(readFileSync(failure, 'utf8')), [{ rule: 'missing-constitution', path: '.specify/memory/constitution.md', line: 1 }]);
+  rmSync(failure);
+  // Without the variable, a failure still leaves only its stderr line and its exit code.
+  assert.deepEqual([check('').status, readdirSync(root).includes('spec-failure.json')], [1, false]);
+  mkdirSync(join(root, '.specify/memory'), { recursive: true });
+  writeFileSync(join(root, '.specify/memory/constitution.md'), 'Rules');
+  const valid = check(failure);
+  assert.equal(valid.status, 0, valid.stderr);
+  assert.equal(readdirSync(root).includes('spec-failure.json'), false);
+  // An unreadable input is listed too; the check result decides that it says nothing about the checked branch.
+  assert.equal(check(failure, '--level', 'typo').status, 1);
+  assert.deepEqual(JSON.parse(readFileSync(failure, 'utf8')), [{ rule: 'arguments', path: 'specs/', line: 1 }]);
+});
+
 test('workers accept only registered jobs at the exact trusted and source revisions', () => {
   const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40));
   const job = startJob(state, 'research', '2026-09-08T12:00:00Z');
@@ -127,7 +154,7 @@ test('registered check dispatch rejects the wrong kind and stale inputs locally 
       const state = createLifecycle(123, 'requester', 'Feature', 'a'.repeat(40), 'main', 'b'.repeat(40), target);
       state.kind = kind;
       enterPreflight(state, 'baseline', 'researching');
-      const job = startJob(state, 'scan', '2026-09-08T12:00:00Z');
+      const job = startJob(state, kind === 'spec_change' ? 'validate' : 'scan', '2026-09-08T12:00:00Z');
       const input = { issue: 123, job: job.id, sourceSha: job.inputSha, controlSha: job.controlSha, stage: job.stage, kind: kind ?? 'delivery' };
       prepareContext(state, input);
       for (const stale of [{ job: '123-2' }, { sourceSha: job.controlSha }, { controlSha: job.inputSha },
@@ -277,6 +304,19 @@ globalThis.fetch = async (input, init) => {
     const registered = execute('registered', preflightState, scanInput);
     assert.equal(registered.result.status, 0, registered.result.stderr);
     assert.match(readFileSync(registered.output, 'utf8'), /kind=delivery\nscanners=\["audit","secrets"\]\ncodeql=true\nvalidation=tests\n/);
+    // A spec change preflights with its own check stage, so it measures no coverage and marks the run for its result job.
+    const specState = createLifecycle(123, 'requester', 'Feature', sourceSha, 'main', sourceSha, undefined, 'spec_change');
+    enterPreflight(specState, 'baseline', 'researching');
+    const specProbe = startJob(specState, 'validate', '2026-09-08T12:00:00Z');
+    const specPreflight = execute('spec-preflight', specState,
+      { SDLC_JOB: specProbe.id, SDLC_STAGE: 'validate', SDLC_KIND: 'spec_change' });
+    assert.equal(specPreflight.result.status, 0, specPreflight.result.stderr);
+    assert.equal(readFileSync(specPreflight.output, 'utf8'),
+      `base_sha=${sourceSha}\nscan_sha=${specProbe.probeSha}\nmeasure_baseline=false\n` +
+      'kind=spec_change\nscanners=["secrets"]\ncodeql=false\nvalidation=spec-check\nbaseline_preflight=true\n');
+    const plain = execute('plain-kind', state, { SDLC_KIND: 'delivery' });
+    assert.equal(plain.result.status, 0, plain.result.stderr);
+    assert.match(readFileSync(plain.output, 'utf8'), /validation=tests\nbaseline_preflight=false\n$/);
     const wrong = execute('wrong-kind', preflightState, { ...scanInput, SDLC_KIND: 'spec_change' });
     assert.notEqual(wrong.result.status, 0);
     assert.match(wrong.result.stderr, /registered/);
@@ -711,6 +751,75 @@ test('a failed test check can request only a coding repair through its untrusted
     assert.deepEqual(cancelled.blocker.diagnostics, [{ tool: 'platform', message: 'tests: cancelled' }]);
     assert.doesNotMatch(cancelled.summary, /Test diagnostics/);
     assert.equal(execute({ result: 'success', outputs }).outcome, 'pass');
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('a failed baseline spec check names its rules and paths only from a validated artifact', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'sdlc-spec-defect-'));
+  const script = resolve('src/worker.ts');
+  const artifact = join(directory, 'spec-failure.json');
+  try {
+    const execute = (options: { baseline?: string; kind?: string; tests?: string } = {}) => {
+      const { baseline = 'true', kind = 'spec_change', tests = 'failure' } = options;
+      execFileSync(process.execPath, [script, 'checks'], { cwd: directory, env: {
+        ...process.env, SDLC_JOB: '123-1', SDLC_SOURCE_SHA: 'a'.repeat(40), SDLC_STAGE: 'validate', SDLC_KIND: kind,
+        SDLC_CHECK_RESULTS: JSON.stringify({ prepare: { result: 'success', outputs: { kind, baseline_preflight: baseline } },
+          tests: { result: tests } }),
+        SDLC_SPEC_FAILURE: artifact, GITHUB_REPOSITORY: 'owner/repo', GITHUB_RUN_ID: '1',
+      } });
+      return JSON.parse(readFileSync(join(directory, '.sdlc-output/result.json'), 'utf8'));
+    };
+    const constitution = '.specify/memory/constitution.md';
+    const requirements = 'specs/012-read-note/requirements.json';
+    const issues = [{ rule: 'missing-constitution', path: constitution, line: 1 }, { rule: 'stale-requirements', path: requirements, line: 3 }];
+    writeFileSync(artifact, JSON.stringify(issues));
+    const report = execute();
+    assert.deepEqual([report.outcome, report.kind], ['changes_requested', 'spec_change']);
+    assert.equal(report.summary, `The spec baseline check failed on the default branch: missing-constitution ${constitution}:1; ` +
+      `stale-requirements ${requirements}:3. Inspect https://github.com/owner/repo/actions/runs/1.`);
+    assert.deepEqual(report.blocker, {
+      category: 'spec_baseline_defect', scope: 'repository', paths: [constitution, requirements],
+      constraint: 'The default branch must pass the spec check before a spec change can start',
+      diagnostics: [
+        { tool: 'policy', ruleId: 'missing-constitution', line: 1, message: `missing-constitution ${constitution}:1`, path: constitution },
+        { tool: 'policy', ruleId: 'stale-requirements', line: 3, message: `stale-requirements ${requirements}:3`, path: requirements },
+      ],
+      remedies: ['Repair the named rule and file on the default branch', 'Repeat the baseline preflight after the repair'],
+    });
+
+    writeFileSync(artifact, JSON.stringify(Array.from({ length: 7 }, (_, index) => ({ rule: 'tombstone', path: `specs/${index}/x.md`, line: index + 1 }))));
+    const many = execute();
+    assert.match(many.summary, /tombstone specs\/4\/x\.md:5; 2 more\. Inspect /);
+    assert.equal(many.blocker.diagnostics.length, 7);
+
+    // Text outside the safe path alphabet is neutralized, and an unsafe path is named in text but never listed as a path.
+    writeFileSync(artifact, JSON.stringify([{ rule: 'tombstone', path: '../outside.md', line: 2 },
+      { rule: 'tombstone', path: 'specs/a b.md', line: 2 }, issues[0]]));
+    const unsafe = execute();
+    assert.deepEqual(unsafe.blocker.paths, [constitution]);
+    assert.deepEqual(unsafe.blocker.diagnostics.map((item: { path?: string }) => item.path), [undefined, undefined, constitution]);
+    assert.match(unsafe.summary, /tombstone specs\/a\?b\.md:2/);
+
+    // Anything else leaves the generic incomplete-work blocker, so an artifact can only add a named defect.
+    const generic = (result: { blocker: { category: string; diagnostics: unknown[] }; summary: string }) => {
+      assert.equal(result.blocker.category, 'incomplete_work');
+      assert.deepEqual(result.blocker.diagnostics, [{ tool: 'platform', message: 'tests: failure' }]);
+      assert.match(result.summary, /^Required checks failed or did not run: tests\./);
+    };
+    const valid = JSON.stringify(issues);
+    for (const content of ['{', '[]', JSON.stringify([{ ...issues[0], extra: 1 }]), JSON.stringify([{ ...issues[0], rule: 'Missing Constitution' }]),
+      JSON.stringify([{ ...issues[0], line: 0 }]), JSON.stringify([{ ...issues[0], path: 'x'.repeat(241) }]),
+      JSON.stringify(Array.from({ length: 21 }, () => issues[0])), valid.padEnd(16_001),
+      JSON.stringify([{ rule: 'read-error', path: 'specs/', line: 1 }, { rule: 'git-read', path: 'specs/', line: 1 }])]) {
+      writeFileSync(artifact, content);
+      generic(execute());
+    }
+    rmSync(artifact);
+    generic(execute());
+    writeFileSync(artifact, valid);
+    generic(execute({ baseline: 'false' }));
+    generic(execute({ kind: 'delivery' }));
+    assert.equal(execute({ tests: 'success' }).outcome, 'pass');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

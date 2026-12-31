@@ -63,6 +63,9 @@ export function requirementHash(text: string, scenarios: readonly Scenario[]): s
 
 interface Diagnostic { rule: string; line: number }
 export interface SpecIssue extends Diagnostic { path: string }
+// The spec check reports these rules when it cannot read its inputs, so they say nothing about the checked branch.
+export const specInputRules: ReadonlySet<string> = new Set(['arguments', 'policy', 'read-error', 'write-error', 'git-read',
+  'base-unavailable']);
 export function specIssue(rule: string, path: string, line = 1): SpecIssue {
   return { rule, path: path.slice(0, 240).replace(/[^\w./-]/g, '?'), line };
 }

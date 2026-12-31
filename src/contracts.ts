@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { intakeDecision, labelPresence } from './intake.ts';
 import { validBranch, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 import { isCheck, lifecycleKinds, stages, usagePersona } from './profiles.ts';
 
@@ -415,15 +416,31 @@ export interface Intake {
   body: string;
 }
 
-export function parseIntakeEvent(input: unknown, label: string): Intake | undefined {
+const eventLabelsSchema = z.array(z.object({ name: z.string() }).passthrough());
+
+// A policy and a spec-mode flag select intake through the shared label-to-kind mapping: the event label must be an
+// intake label, and the labels of the whole issue decide whether it starts, ignores, or refuses. A bare label name
+// keeps the earlier delivery-only behavior.
+export function parseIntakeEvent(input: unknown, label: string): Intake | undefined;
+export function parseIntakeEvent(input: unknown, policy: Policy, specMode: boolean): Intake | undefined;
+export function parseIntakeEvent(input: unknown, labels: string | Policy, specMode = false): Intake | undefined {
   const parsed = intakeEventSchema.safeParse(input);
-  if (!parsed.success || parsed.data.label.name !== label) return undefined;
+  if (!parsed.success) return undefined;
+  const { label, sender, issue } = parsed.data;
+  if (typeof labels === 'string') {
+    if (label.name !== labels) return undefined;
+  } else {
+    const others = eventLabelsSchema.safeParse(issue.labels);
+    const own = labelPresence([label.name], labels);
+    const present = labelPresence([label.name, ...others.success ? others.data.map(item => item.name) : []], labels);
+    if (!own.delivery && !own.build || intakeDecision(present, specMode).action === 'ignore') return undefined;
+  }
   return {
-    issueNumber: parsed.data.issue.number,
-    actor: parsed.data.sender.login,
-    requester: parsed.data.issue.user.login,
-    title: parsed.data.issue.title,
-    body: parsed.data.issue.body ?? '',
+    issueNumber: issue.number,
+    actor: sender.login,
+    requester: issue.user.login,
+    title: issue.title,
+    body: issue.body ?? '',
   };
 }
 

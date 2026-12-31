@@ -12,10 +12,16 @@ projects, not a production-ready guarantee of correct or secure AI output.
 
 ## Lifecycle
 
-Intake starts only the `delivery` profile shown below. The registered lifecycle
-selects the [pipeline profile](docs/spec-driven.md#pipeline-profiles), not a
-workflow input or a later policy change. The controller also defines profiles
-for `spec_change` and `build`. Neither is enabled at intake.
+One mapping turns the issue labels into a lifecycle kind at intake (see the
+[label table](docs/spec-driven.md#lifecycles)). The registered kind selects the
+[pipeline profile](docs/spec-driven.md#pipeline-profiles), not a workflow input
+or a later policy change. The committed policy has no `policy.spec` section, so
+intake starts only the `delivery` profile shown below. In spec mode, the same
+label starts a `spec_change` lifecycle. It always runs a baseline preflight with
+the spec check, even when `policy.preflight` is off or omitted. That preflight
+runs no code scan and no coverage measurement. The `build` profile
+exists, but build intake does not: the build label starts nothing yet. An issue
+with both labels gets one refusal comment and no lifecycle.
 
 ```mermaid
 flowchart TD
@@ -329,6 +335,7 @@ compiler upgrades require deliberate review and validation.
 | [Targets](src/targets.ts) | Foreign target registry, binding checks, and target-qualified run identity |
 | [Reconcile](src/reconcile.ts) | Issue and target selection, per-target failure isolation, stale-run rejection |
 | [Receipts](src/receipts.ts) | Authenticated intake receipts from registered targets and the scan cursor |
+| [Intake](src/intake.ts) | The one mapping from issue labels to a lifecycle kind, and the refusal text |
 | [Installation](src/installation.ts) | Per-target App tokens scoped by repository ID with exact permissions |
 | [Source](src/source.ts) | Target source fetched without execution into a digest-bound bundle, restored offline |
 | [Agent workflow](.github/workflows/sdlc-agent.md) | Fresh Copilot execution for each specialized role |
@@ -377,8 +384,12 @@ must be stopped before version-2 state is written.
 
 The optional `policy.spec` section defines separate limits for spec proposals
 and builds. The target registry accepts `spec: true`. An omitted target flag
-means `false`. These contracts do not start spec changes or builds. The
-committed policy still uses delivery mode.
+means `false`. Spec mode needs the policy section, and a target also needs its
+flag. In spec mode, the intake label starts a `spec_change` lifecycle, and the
+controller records that kind once: a later policy change cannot change it.
+Without the policy section, intake and delivery behave as before. The committed
+policy has no `policy.spec` section, so it still starts only delivery. The
+spec writing lifecycle and build intake are not available yet.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their

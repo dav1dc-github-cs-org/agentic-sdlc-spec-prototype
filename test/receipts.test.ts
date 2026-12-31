@@ -7,7 +7,7 @@ import test from 'node:test';
 import { Octokit } from '@octokit/rest';
 import { strToU8, zipSync } from 'fflate';
 import { parse } from 'yaml';
-import { policySchema, type Intake } from '../src/contracts.ts';
+import { policySchema, type Intake, type Policy } from '../src/contracts.ts';
 import { GitHub } from '../src/github.ts';
 import {
   decodeReceiptArchive, maxInspectedRuns, pollReceipts, receiptArtifact, receiptSchema, renderIntakeWorkflow,
@@ -70,6 +70,7 @@ interface Fixture {
   cursor?: unknown;
   compare?: string | 404;
   boundTo?: number;
+  policy?: Policy;
 }
 
 function fixture(options: Fixture) {
@@ -121,7 +122,7 @@ function fixture(options: Fixture) {
     if (method === 'GET' && download) return zip(options.archives?.[Number(download[1])] ?? archive(receipt()));
     throw new Error(`Unexpected target request: ${method} ${path}`);
   });
-  const github = new GitHub('owner/control', policy, 'sdlc[bot]', control, 'auto',
+  const github = new GitHub('owner/control', options.policy ?? policy, 'sdlc[bot]', control, 'auto',
     { id: options.boundTo ?? 42, repository: 'octo/app', api: targetApi });
   const ticks: { number: number; intake?: Intake }[] = [];
   const failing = new Set<number>();
@@ -265,6 +266,30 @@ test('forged, re-run, misattributed, or malformed receipts never start work', as
   assert.deepEqual(context.saved[0]!.content.processed, runs.filter(item => item.id !== 205).map(item => item.id));
   // The caller template is fetched once per commit rather than once per receipt.
   assert.equal(context.requests.filter(request => request.includes(`contents/${intakeWorkflow}`)).length, 2);
+});
+
+test('a receipt follows the label mapping: the build label needs spec mode in the policy and in the target entry', async () => {
+  const specPolicy = policySchema.parse({ ...policy, spec: {} });
+  const buildLabel = specPolicy.spec!.build.label;
+  const accepted = 'authenticated intake receipt';
+  const ignored = 'the build label needs spec mode, which this target has not enabled';
+  const rejected = 'the receipt is not an intake-label event for this target';
+  const rows: [string, Policy, Partial<Target>, string, string][] = [
+    [policy.label, policy, {}, 'accepted', accepted],
+    [policy.label, specPolicy, {}, 'accepted', accepted],
+    [policy.label, specPolicy, { spec: true }, 'accepted', accepted],
+    [buildLabel, specPolicy, { spec: true }, 'accepted', accepted],
+    [buildLabel, specPolicy, {}, 'ignored', ignored],
+    [buildLabel, specPolicy, { spec: false }, 'ignored', ignored],
+    [buildLabel, policy, { spec: true }, 'rejected', rejected],
+  ];
+  for (const [label, configured, entry, outcome, reason] of rows) {
+    const context = fixture({ runs: [run(401)], archives: { 401: archive(receipt({ label })) }, policy: configured });
+    const outcomes = await pollReceipts(context.github, context.controller, target(entry), template, now);
+    const name = `${label} with ${configured.spec ? 'spec policy' : 'no spec policy'} and ${JSON.stringify(entry)}`;
+    assert.deepEqual(outcomes.map(item => [item.outcome, item.reason]), [[outcome, reason]], name);
+    assert.equal(context.ticks.length, outcome === 'accepted' ? 1 : 0, name);
+  }
 });
 
 test('incomplete receipts and failed ticks hold the scan window for a retry', async () => {

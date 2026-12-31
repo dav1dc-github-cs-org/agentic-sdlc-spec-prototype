@@ -332,6 +332,43 @@ test('scheduled recovery can select an unlabelled holder past the Contents direc
   await assert.rejects(github.activeIssues(), /Incomplete/);
 });
 
+const specPolicy = policySchema.parse({ ...policy, spec: {} });
+
+test('issue reports the build label only when the policy configures spec mode', async () => {
+  const data = { number: 123, title: 'Feature', body: null, user: { login: 'requester' }, state: 'open',
+    labels: ['agentic-SDLC', { name: 'agentic-SDLC-build' }, { name: 'bug' }] };
+  const read = (configured: Policy, labels = data.labels) =>
+    new GitHub('owner/repo', configured, 'sdlc[bot]', api(() => ({ ...data, labels }))).issue(123);
+  assert.deepEqual(await read(policy), { number: 123, title: 'Feature', body: '', author: 'requester', open: true, labeled: true });
+  assert.deepEqual(await read(specPolicy), { number: 123, title: 'Feature', body: '', author: 'requester', open: true,
+    labeled: true, buildLabeled: true });
+  assert.deepEqual((await read(specPolicy, ['bug'])), { number: 123, title: 'Feature', body: '', author: 'requester', open: true,
+    labeled: false, buildLabeled: false });
+  assert.equal((await read(specPolicy, ['agentic-sdlc'])).labeled, false);
+});
+
+test('discovery lists a labeled issue once for each row of the label mapping and queries the build label only in spec mode', async () => {
+  const issues = [
+    { number: 1, labels: [{ name: 'agentic-SDLC' }] },
+    { number: 2, labels: [{ name: 'agentic-SDLC-build' }] },
+    { number: 3, labels: [{ name: 'agentic-SDLC' }, { name: 'agentic-SDLC-build' }] },
+    { number: 4, labels: [{ name: 'agentic-SDLC' }], pull_request: {} },
+  ];
+  const discover = async (configured: Policy) => {
+    const queries: string[] = [];
+    const github = new GitHub('owner/repo', configured, 'sdlc[bot]', api((_method, path, _body, query) => {
+      if (path.endsWith('/contents/issues')) return [];
+      assert.ok(path.endsWith('/issues'));
+      const label = query.get('labels')!;
+      queries.push(label);
+      return issues.filter(issue => issue.labels.some(item => item.name === label));
+    }));
+    return { found: await github.activeIssues(), queries };
+  };
+  assert.deepEqual(await discover(policy), { found: [1, 3], queries: ['agentic-SDLC'] });
+  assert.deepEqual(await discover(specPolicy), { found: [1, 2, 3], queries: ['agentic-SDLC', 'agentic-SDLC-build'] });
+});
+
 test('publication recovery requires one exact bot, kind, plan, branch, repository, base and head match', async () => {
   const state = publishable();
   state.kind = 'spec_change';
@@ -1589,6 +1626,24 @@ test('spec gate dispatch and publication reject a cumulative change outside the 
   assert.equal(dispatches, 1);
   extra = true;
   await assert.rejects(github.publish(state), /earlier\.js/);
+});
+
+test('a spec baseline preflight dispatches the spec check without reading a candidate tree', async () => {
+  const state = createLifecycle(123, 'requester', 'Spec change', baseSha, 'main', baseSha, undefined, 'spec_change');
+  state.phase = 'preflighting';
+  state.preflight = { kind: 'baseline', sourceSha: baseSha, resumePhase: 'researching' };
+  const job = startJob(state, 'validate', '2026-09-08T12:00:00Z');
+  assert.equal(job.purpose, 'baseline_preflight');
+  const inputs: Record<string, unknown>[] = [];
+  const github = new GitHub('owner/repo', specPolicy, 'sdlc[bot]', api((method, path, body) => {
+    // A candidate gate reads two trees first; the preflight sends only the dispatch.
+    assert.ok(method === 'POST' && path.endsWith('/dispatches'), `Unexpected request: ${method} ${path}`);
+    inputs.push(body.inputs as Record<string, unknown>);
+    return {};
+  }));
+  await github.dispatch(job, state);
+  assert.equal(inputs.length, 1);
+  assert.deepEqual([inputs[0]!.stage, inputs[0]!.kind, inputs[0]!.source_sha], ['validate', 'spec_change', baseSha]);
 });
 
 test('trusted path comparison fails closed on anything it cannot judge', async () => {
