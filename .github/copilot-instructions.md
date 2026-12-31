@@ -8,6 +8,13 @@
   Markdown source, generated lockfile, and action lock changes together.
 - Keep the controller deterministic. Agents propose changes and reports; they
   do not approve plans, publish branches, weaken gates, or merge PRs.
+- In spec mode, change the spec for a fix before rebuilding the code. Add or
+  change a scenario on an affected requirement, even for an implementation
+  defect. A build must not change its frozen spec. Only humans change the
+  constitution.
+- In automated changes, only the controller writes derived spec files and
+  the build manifest. For a human spec edit, run `npm run spec:derive` and
+  include the derived requirements in the same PR.
 - Bind every accepted result to its registered job, approved plan, trusted
   workflow revision, and source commit. New code invalidates older evidence.
 - Keep publishing credentials in the controller environment. Never execute

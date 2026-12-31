@@ -446,8 +446,11 @@ explicit human governance policy, never an automatic App bypass.
 
 Restrict creation and updates of `agentic/epic-*`, `agentic/spec-*` and
 `agentic/build-*` branches to the controller. An administrator must add the
-two new patterns to an existing ruleset. The controller does not change
-repository settings. All three patterns use `SDLC / Complete`.
+two new patterns wherever an existing ruleset lists the working branches
+explicitly. A rule that already matches all `agentic/*` branches does not
+need duplicate entries. The controller does not change repository settings.
+All three profiles require `SDLC / Complete` on the reviewed PR head; this
+is not a substitute for `CI / Spec` on human spec edits or merge groups.
 Changes made outside a registered job stop automatic integration. Changes after
 the final PR is published do not inherit evidence from its old head commit.
 
@@ -569,7 +572,8 @@ The same label starts a `spec_change` lifecycle instead of delivery only in
 spec mode: the policy has a `policy.spec` section and, for a target, the
 registry entry has `spec: true`. The committed policy has no `policy.spec`
 section, so every intake starts delivery. Do not add the section to the live
-policy until the separate build flow is complete.
+policy without explicit approval and the setup checks for the intended
+repository.
 The controller records the kind at intake. Later policy changes do not
 alter it. When the policy
 defines a build label, an issue that carries both labels gets one refusal
@@ -583,15 +587,21 @@ apply the configured label instead.
 In the spec-enabled control repository, a writer can instead post
 `/sdlc build [name]` in a new, unedited comment on an open issue with no
 lifecycle. Leave the build label off. The command sets the optional release
-name and requests the default build scope. The name follows the
+name and requests the default build scope. It ignores the form's feature
+list. Use the label route for a partial build. The name follows the
 [release name rule](spec-driven.md#layout-and-names). The controller rejects
-an invalid name with a fixed reply and writes no state. The controller records the writer,
-comment, and event's issue title and body before it acquires the build lock.
+an invalid name with a fixed reply and writes no state. If the first lock
+read finds another owner, the controller refuses without recording intake.
+When the lock is free, the writer can post a new comment on the same issue.
+Otherwise, the controller records the writer, comment, and event's issue
+title and body before it tries to create the lock.
 Closing the issue cancels the build; the absence of a build label does not.
 If another build takes the lock after this request is recorded, the
 controller cancels the recorded request. Use a new issue when the lock is free.
 
-If GitHub loses the comment event before the controller records the request,
+The controller's Actions concurrency group keeps at most one pending run.
+A later event can replace a pending build comment run. The controller then
+has no event to process and sends no reply. If no status or reply appears,
 post `/sdlc build` again in a new comment. Reconciliation does not scan for
 missed build commands. It finds labeled issues and polls authenticated target
 label receipts. For a missed local label event, have a writer reapply the label.
@@ -655,7 +665,8 @@ can use the actor's Copilot quota or AI credits. See
 [target setup](target-setup.md#copilot-code-review).
 
 With `autoRound: true`, the controller registers round 1 when it publishes
-the feature PR. It polls on the normal reconciliation schedule, not on a
+a delivery or spec PR. It never registers a build round automatically.
+It polls on the normal reconciliation schedule, not on a
 dedicated runner. A new review, push, or change from draft to ready cannot
 authorize another round. With `autoRound: false`, the first round also
 requires a command.
@@ -668,7 +679,8 @@ access can post this new, unedited comment:
 /sdlc address r2
 ```
 
-Use `r1` for a manual first round. The command requires `pr_open`, the next
+Use `r1` for a manual first round. A build requires a repository writer,
+even if the requester opened the issue. The command requires `pr_open`, the next
 number within the limit, no active round or job, and the controller's head
 commit. PR comments are not commands. In a spec PR, a repair can change
 prose and `plan.md`, but not approved blocks. To change a requirement,
@@ -700,14 +712,15 @@ outdated and other-commit threads. It does not process the review overview.
 
 No new findings means no jobs. Otherwise a read-only `review` job triages
 each finding. A round with no fixes costs one job and posts its summary on
-the issue. A typical repair costs eight jobs: triage, coding, `scan`,
-`security`, `test`, `validate`, `document`, and `review`. Changes from tests
+the issue. A delivery or build repair without repeats costs eight jobs: triage, coding, `scan`,
+`security`, `test`, `validate`, `document`, and `review`. A spec repair
+omits `security`, `test`, and `document`. Changes from tests
 or documentation and further repairs can add jobs. All count toward the
 same `maxJobs` limit (40 here). The initial feedback repair does not use
 `maxRepairs`. Further repairs requested by gates do.
 
 The controller makes the original PR a draft before pushing fixes. The
-new head needs all six gates, a new advisory review with the round summary,
+new head needs all gates for its profile, a new advisory review with the round summary,
 and `SDLC / Complete` before the controller marks the PR ready. It checks the
 head again immediately before the ready change. If a push lands during that
 change, the controller restores draft status. If the request fails or its
@@ -1255,8 +1268,10 @@ Drain older runs before you deploy the controller, workers, and workflows
 together. Older strict readers cannot read the optional version-2 fields
 `kind`, `intake`, `spec`, `build`, `locks` (including temporary `locks.retained`),
 `publishIntent`, `plan.specProposal`, `plan.changeType`, `plan.fix`,
-`spec.proposalRepair`, `spec.specHash`, `approval.specBinding`, `plan.buildHash`, `plan.policy.mutableTests`,
-`job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
+`spec.proposalRepair`, `spec.specHash`, `spec.superseding`, `spec.mergeSha`,
+`approval.specBinding`, `plan.buildHash`, `plan.policy.mutableTests`,
+`job.specSha`, `job.specHash`, `evidence[].specHash`, `buildOutput`, or
+`buildRelease`. Retain support for
 these records during rollback. Version 1 cannot contain these fields.
 An omitted `kind` means delivery. An omitted `intake` means label intake.
 The controller does not add either field to existing records.
@@ -1463,9 +1478,21 @@ and coverage measurement still depend on `policy.preflight`.
    link, scope, trace and `SDLC / Complete` on the same head. Merge the PR
    only after human review. Do not push commits to the build branch.
    The controller gives no build credit for a different head or manifest.
+   The build PR lists verified change records for the whole spec snapshot
+   since the previous manifest, not just for the selected features. If A and
+   B have new records and you build A and then B from the same spec, A lists
+   both records and B lists none. Use the scope and debt report to tell which
+   requirements the build covers.
 
-To show build debt, create a standing issue and set `policy.spec.build.statusIssue`
-to its number. The scheduled controller updates one comment on that issue.
+Build feedback never starts automatically. If feedback is enabled, a writer
+uses `/sdlc address rN` on the build issue. `autoRound` does not apply.
+
+To show build debt, have a human create a standing issue and set
+`policy.spec.build.statusIssue` to its number. The scheduled controller
+uses the same issue number in the control repository and each enabled spec
+target. Before you set this shared value, confirm that it selects the
+intended standing issue in each repository. The controller updates one
+comment per issue.
 It lists requirements and features that still need a build. It does not start
 a build, and it posts nothing when the field is absent.
 

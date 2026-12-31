@@ -362,6 +362,10 @@ false. For an existing target, drain active work before the change.
 8. Only with separate approval, merge the registry and policy changes, check
    the caller and labels, then verify again before enabling intake. The
    target needs both `spec: true` and `policy.spec` for new spec work.
+   The intake label starts a spec change. A separate Build issue with the
+   configured build label starts a build. See
+   [Upgrading the Intake Caller](#upgrading-the-intake-caller) if the target
+   still filters only the intake label.
    Keep the check pin's policy limits in sync with the active control policy.
    See [human spec edits](spec-driven.md#human-spec-edits) for local commands.
 
