@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
 import { assertSourceConstitution, baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath,
-  maintenanceForbidden, mergeSnapshots, validateChanges, validateSpecCandidate } from './changes.ts';
+  maintenanceForbidden, mergeSnapshots, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
 import { BuildRefusal, SpecBaselineDefect, type BuildBaseline } from './build.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
@@ -17,7 +17,7 @@ import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwn
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 import { checkJobs, isCheck, profileFor } from './profiles.ts';
 import { buildManifestPath, constitutionPath, maxSpecFiles, requirementsSchema, specFeature } from './spec.ts';
-import { ProposalError, type ProposalBase } from './spec-proposal.ts';
+import { ProposalError, type ProposalSnapshot } from './spec-proposal.ts';
 
 export function workerFile(job: Pick<Job, 'stage'>): string {
   return isCheck(job.stage) ? 'sdlc-checks.yml' : 'sdlc-agent.lock.yml';
@@ -270,7 +270,7 @@ export class GitHub implements Platform {
     return (await this.tree(sha)).files;
   }
 
-  async proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalBase> {
+  async proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalSnapshot> {
     const limits = this.policy.spec;
     if (!limits || features.length > limits.maxFeatures) throw new ProposalError('feature-count');
     const files = await this.sourceFiles(sha);
@@ -292,9 +292,9 @@ export class GitHub implements Platform {
       const bytes = Buffer.from(data.content, 'base64');
       if (data.encoding !== 'base64' || bytes.length !== file.size) throw new Error('Incomplete spec blob');
       remaining -= bytes.length;
-      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+      return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     };
-    const base: ProposalBase = { requirements: {}, specs: {}, featureCount: directories.size };
+    const base: ProposalSnapshot = { requirements: {}, specs: {}, featureCount: directories.size, documents: new Map() };
     for (const feature of features) {
       const directory = directories.get(feature);
       if (!directory) continue;
@@ -312,6 +312,8 @@ export class GitHub implements Platform {
         .some(id => !id.startsWith(`REQ-${feature}-`))) throw new ProposalError('base-requirements');
       base.requirements[feature] = result.data;
       base.specs[feature] = await read(`${directory}/spec.md`);
+      base.documents.set(`${directory}/spec.md`, base.specs[feature]);
+      base.documents.set(`${directory}/plan.md`, await read(`${directory}/plan.md`));
     }
     return base;
   }
@@ -735,10 +737,20 @@ export class GitHub implements Platform {
     validateSpecCandidate(base.files, head.files, this.policy, context);
   }
 
-  async applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string> {
-    validateChanges(changes, job.stage, this.policy, ...changeAuthority(state));
-    validateDependencyChanges(state, job, changes);
+  async applyChanges(state: Lifecycle, job: Job, agentChanges: Change[], beforePush?: (sha: string) => Promise<void>,
+    derived: Change[] = []): Promise<string> {
+    validateChanges(agentChanges, job.stage, this.policy, ...changeAuthority(state));
+    validateDependencyChanges(state, job, agentChanges);
     if (state.headSha !== job.inputSha) throw new Error('Source commit changed during publication');
+    const changes = [...agentChanges, ...derived];
+    if (state.kind === 'spec_change' || derived.length) {
+      if (state.kind !== 'spec_change' || job.stage !== 'code' || !derived.length) throw new Error('Invalid spec write');
+      validateControllerChanges(derived, this.policy, ...changeAuthority(state));
+      if (changes.length > this.policy.maxFiles ||
+          changes.reduce((sum, change) => sum + Buffer.byteLength(change.content ?? ''), 0) > this.policy.maxChangeBytes) {
+        throw new Error('Combined spec changes exceed the file or byte budget');
+      }
+    }
     const message = `SDLC ${job.id} ${digest(changes)}`;
     let head: string;
     try { head = await this.head(state.branch); }
@@ -758,7 +770,7 @@ export class GitHub implements Platform {
     const source = await this.tree(job.inputSha);
     const sourceTree = source.files;
     const baselineTree = state.baseSha === job.inputSha ? sourceTree : (await this.tree(state.baseSha)).files;
-    validateChanges(changes, job.stage, this.policy,
+    validateChanges(agentChanges, job.stage, this.policy,
       ...changeAuthority(state, baselineTestPaths(baselineTree, this.policy)));
     const caseFolded = new Map<string, string[]>();
     for (const path of sourceTree.keys()) {

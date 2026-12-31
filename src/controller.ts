@@ -5,10 +5,9 @@ import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, t
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
-import { changeAuthority, SourceConstitutionChanged, validateChanges } from './changes.ts';
-import { specFeature } from './spec.ts';
-import { allocate, assertProposalBlocks, checkFeatures, prepareSpecPlan, proposalFeatures, ProposalError, renderProposal,
-  staleSpec, type ProposalBase } from './spec-proposal.ts';
+import { changeAuthority, SourceConstitutionChanged, validateChanges, validateControllerChanges } from './changes.ts';
+import { allocate, checkFeatures, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
+  type ProposalSnapshot } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
   validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
@@ -17,7 +16,7 @@ import { activateVendorRepair, baselineRecheck, beginAmendment, decideAmendment,
 import {
   acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   branchFor, createTaskIssues, hasEvidence, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
-  recordUsageResult, requestRepair, settleCost, specBinding, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
+  recordUsageResult, requestRepair, resolvedRequirements, settleCost, specBinding, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
   type Task,
 } from './lifecycle.ts';
 import { afterGate, afterTasks, isCheck, profileFor, runsBaselinePreflight, stageForPhase } from './profiles.ts';
@@ -53,7 +52,7 @@ export interface Platform extends LockStore {
   comments(number: number): Promise<Comment[]>;
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
-  proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalBase>;
+  proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalSnapshot>;
   buildBaseline(base: Baseline, mode?: 'snapshot' | 'with-tests'): Promise<BuildBaseline>;
   baselineTests(state: Lifecycle): Promise<string[]>;
   integration(state: Lifecycle): Promise<string>;
@@ -67,7 +66,7 @@ export interface Platform extends LockStore {
   cancelRun(runId: number): Promise<void>;
   report(run: Run, job: Job, kind?: Lifecycle['kind']): Promise<Report>;
   cost(run: Run, job: JobIdentity): Promise<Cost & { runnerMs: number }>;
-  applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>): Promise<string>;
+  applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>, derived?: Change[]): Promise<string>;
   publish(state: Lifecycle): Promise<number>;
   findPublication(state: Lifecycle): Promise<number | undefined>;
   pullRequest(number: number): Promise<'open' | 'closed' | 'merged'>;
@@ -515,6 +514,18 @@ export class Controller {
       return;
     }
     state.retryAt = undefined;
+    if (state.phase === 'decomposing' && profileFor(state.kind).synthesized.includes('decompose')) {
+      assertApproved(state);
+      const requirementIds = resolvedRequirements(state, state.plan!.specProposal!.map(entry => entry.id));
+      const tasks = [{ id: 'update-specs', title: 'Update specifications', dependsOn: [], completed: false, requirementIds,
+        description: 'Update the affected spec.md prose and plan.md using the approved requirement blocks.',
+        acceptance: ['Preserve all approved blocks exactly and apply only the approved requirement changes.'] }];
+      validateTasks(tasks, this.policy.maxTasks);
+      validateRequirementCoverage(tasks, state);
+      state.tasks = tasks;
+      state.phase = 'coding';
+      await this.platform.save(record);
+    }
     if (state.tasks.length && createTaskIssues(state.kind)) {
       for (const task of state.tasks) {
         if (!task.issueNumber) {
@@ -851,6 +862,7 @@ export class Controller {
     }
     let report: Report;
     let proposed: ReturnType<typeof prepareSpecPlan> | undefined;
+    let derived: Change[] | undefined;
     let baselineTests: string[] | undefined;
     let researchPlan: Lifecycle['plan'];
     if (state.kind === 'build' && !await this.checkFreeze(record, await this.platform.baseline())) return;
@@ -861,11 +873,19 @@ export class Controller {
       if (state.kind === 'build' && report.changes.length) baselineTests = await this.platform.baselineTests(state);
       validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state, baselineTests));
       if (state.kind === 'spec_change' && job.stage === 'code' && report.outcome === 'pass') {
-        const blocks = renderProposal(state.plan!.specProposal!, state.spec!.allocation);
-        const documents = report.changes.filter(change => /^specs\/[^/]+\/spec\.md$/.test(change.path));
-        for (const change of documents) assertProposalBlocks(change.content ?? '', specFeature(change.path)!, blocks);
-        if (state.headSha === state.baseSha && state.spec!.features.some(feature =>
-          !documents.some(change => specFeature(change.path) === feature))) throw new ProposalError('missing-spec');
+        const { features, allocation } = state.spec!;
+        const base = await this.platform.proposalBase(state.baseSha, features);
+        const current = job.inputSha === state.baseSha ? base :
+          await this.platform.proposalBase(job.inputSha, features, state.baseSha);
+        const documents = new Map(current.documents);
+        for (const { path, content } of report.changes) {
+          if (content === null || !/^specs\/[^/]+\/(spec|plan)\.md$/.test(path)) {
+            throw new ProposalError('The spec writer can only update spec.md and plan.md');
+          }
+          documents.set(path, content);
+        }
+        derived = verifySpecWrite(base, documents, state.plan!.specProposal!, allocation, this.policy.spec!);
+        validateControllerChanges(derived, this.policy, ...changeAuthority(state));
       }
       if (report.advisories && (job.stage !== 'scan' || !profileFor(state.kind).scan.includes('codeql') || report.outcome !== 'pass')) {
         throw new Error('Only a passing scan can report CodeQL advisories');
@@ -1079,7 +1099,7 @@ export class Controller {
         const sha = await this.platform.applyChanges(state, job, report.changes, round ? async sha => {
           round.pendingPush = { jobId: job.id, sha };
           await this.platform.save(record);
-        } : undefined);
+        } : undefined, derived);
         if (round) {
           if (sha === job.inputSha) throw new Error('A feedback change must produce a new commit');
           round.pendingPush = undefined;

@@ -231,13 +231,25 @@ test('prepare entry point loads and validates the registered job before writing 
   job.executionHash = executionHash(state);
   const decisions = structuredClone(state.decisionHistory);
   writeFileSync(preload, `
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+const read = fs.readFileSync;
+fs.readFileSync = (path, ...args) => {
+  const result = read(path, ...args);
+  return String(path).endsWith('/.github/sdlc/policy.json') && JSON.parse(process.env.MOCK_STATE).kind === 'spec_change'
+    ? JSON.stringify({ ...JSON.parse(result), spec: {} }) : result;
+};
+syncBuiltinESMExports();
 globalThis.fetch = async (input, init) => {
   const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
   const method = input instanceof Request ? input.method : init?.method || 'GET';
   if (method !== 'GET') throw new Error('Unexpected method: ' + method);
   const path = decodeURIComponent(url.pathname);
+  if (path.endsWith('/git/ref/heads/main')) return Response.json({ object: { sha: '${sourceSha}' } });
   if (path.includes('/git/commits/')) return Response.json({ tree: { sha: '${'c'.repeat(40)}' } });
   if (path.includes('/git/trees/')) return Response.json({ truncated: false, tree: [
+    { path: '.specify/memory/constitution.md', mode: '100644', type: 'blob', sha: '${'e'.repeat(40)}' },
+    { path: 'specs/012-read-note/spec.md', mode: '100644', type: 'blob', sha: '${'f'.repeat(40)}' },
     { path: 'test/existing.test.ts', mode: '100644', type: 'blob', sha: '${'d'.repeat(40)}' }
   ] });
   if (!decodeURIComponent(url.pathname).endsWith('/repos/owner/repo/contents/issues/123.json')) throw new Error('Unexpected request: ' + url);
@@ -344,7 +356,11 @@ globalThis.fetch = async (input, init) => {
     startJob(writer, 'code', job.createdAt);
     const write = execute('spec-write', writer);
     assert.equal(write.result.status, 0, write.result.stderr);
-    assert.deepEqual(JSON.parse(readFileSync(join(write.workspace, '.sdlc-context.json'), 'utf8')).requirementBlocks,
+    const specContext = JSON.parse(readFileSync(join(write.workspace, '.sdlc-context.json'), 'utf8'));
+    assert.deepEqual(specContext.sourceSpec.specPaths, ['specs/012-read-note/spec.md']);
+    assert.deepEqual(specContext.sourceSpec.constitutionPaths, ['.specify/memory/constitution.md']);
+    assert.match(specContext.sourceSpec.constitutionHash, /^[a-f0-9]{64}$/);
+    assert.deepEqual(specContext.requirementBlocks,
       [{ feature: '123', id: 'REQ-123-001', op: 'add',
         block: '#### REQ-123-001\n\nSee REQ-123-001.\n\n- Given a note, When I open it, Then I see it\n\n' }]);
     const plain = execute('plain-kind', state, { SDLC_KIND: 'delivery' });

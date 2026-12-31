@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { reportSchema, specPolicySchema, type Report } from '../src/contracts.ts';
-import { allocate, assertProposalBlocks, prepareSpecPlan, renderProposal } from '../src/spec-proposal.ts';
+import { allocate, assertProposalBlocks, prepareSpecPlan, renderProposal, verifySpecWrite } from '../src/spec-proposal.ts';
 import { buildScope } from '../src/build.ts';
 import { buildManifestPath, changeRecordSchema, checkSpecSnapshot, computeDelta, constitutionPath, deriveRequirements,
   isSpecArtifact, parseSpec, requirementHash, requirementsSchema, scanAnnotations, specHash, validateSpecSet,
@@ -72,7 +72,22 @@ test('exact blocks include whitespace, scenarios and the final blank line, but n
   const removed = renderProposal(retired, allocate(base, retired));
   assertProposalBlocks(spec.replace(block, ''), '012', removed);
   assert.throws(() => assertProposalBlocks(spec, '012', removed), /differs/);
+  assert.throws(() => assertProposalBlocks(candidate, '012', [...blocks, ...renderProposal(preview([addition]),
+    { 'NEW-1': 'REQ-012-003' })]), /differs from approval: REQ-012-003/);
   assert.throws(() => allocate({ '012': { ...published, active: {} } }, retired), /spec changed/);
+});
+
+test('matching block bytes cannot turn a modification into an addition or authorize a stale base hash', () => {
+  const proposal = preview([{ ...original, op: 'modify', text: 'Read the note.' }]);
+  const documents = files(spec.replace(text, 'Read the note.'));
+  const wrongOp = preview([{ ...addition, text: 'Read the note.' }]);
+  const allocation = { 'NEW-1': id };
+  assertProposalBlocks(documents.get(prefix + 'spec.md')!, '012', renderProposal(wrongOp, allocation));
+  assert.throws(() => verifySpecWrite(source, documents, wrongOp, allocation, policy), /delta differs/);
+  const stale = [{ ...proposal[0]!, baseHash: '0'.repeat(64) }];
+  assert.throws(() => verifySpecWrite(source, documents, stale, {}, policy), /delta differs/);
+  const maxSpecBytes = Buffer.byteLength([...documents.values()].join(''));
+  assert.throws(() => verifySpecWrite(source, documents, proposal, {}, { ...policy, maxSpecBytes }), /spec-bytes/);
 });
 
 test('the preview rejects malformed, ambiguous, oversized and conflicting proposals before approval', () => {

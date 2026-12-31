@@ -1,6 +1,7 @@
-import { specProposalSchema, withinSpecBudget, type Report, type SpecPolicy, type SpecProposal, type SpecState } from './contracts.ts';
+import { specProposalSchema, withinSpecBudget, type Change, type Report, type SpecPolicy, type SpecProposal, type SpecState } from './contracts.ts';
 import { makePlan, resolveRequirement } from './domain.ts';
-import { parseSpec, requirementBlocks, requirementHash, validateSpecSet, type RequirementsByFeature } from './spec.ts';
+import { computeDelta, deriveRequirements, parseSpec, requirementBlocks, requirementHash, specFeature, validateSpecSet,
+  type RequirementsByFeature } from './spec.ts';
 
 type Delta = NonNullable<Report['specDelta']>;
 type Allocation = SpecState['allocation'];
@@ -8,6 +9,10 @@ export interface ProposalBase {
   requirements: RequirementsByFeature;
   specs: Record<string, string>;
   featureCount: number;
+}
+
+export interface ProposalSnapshot extends ProposalBase {
+  documents: Map<string, string>;
 }
 
 export class ProposalError extends Error {}
@@ -84,13 +89,58 @@ export function renderProposal(proposal: SpecProposal, allocation: Allocation) {
   });
 }
 
-export function assertProposalBlocks(markdown: string, feature: string, blocks: ReturnType<typeof renderProposal>): void {
+export function assertProposalBlocks(markdown: string, feature: string, blocks: ReturnType<typeof renderProposal>): Map<string, string> {
   const actual = requirementBlocks(markdown);
   for (const entry of blocks) {
     if (entry.feature === feature && (actual.get(entry.id) ?? null) !== entry.block) {
       throw new ProposalError(`Requirement block differs from approval: ${entry.id}`);
     }
   }
+  return actual;
+}
+
+// Compare with the approved baseline, never with the last repair's requirements.json.
+export function verifySpecWrite(base: ProposalBase, documents: ReadonlyMap<string, string>, proposal: SpecProposal,
+  allocation: Allocation, limits: SpecPolicy): Change[] {
+  const [problem] = validateSpecSet(documents, limits, { level: 'publication' });
+  if (problem) throw new ProposalError(`${problem.rule} ${problem.path}:${problem.line}`);
+  const blocks = renderProposal(proposal, allocation);
+  const approvedIds = new Set(blocks.map(entry => entry.id));
+  const features = proposalFeatures(proposal);
+  const paths = new Map<string, string>();
+  for (const [path, markdown] of documents) {
+    if (!path.endsWith('/spec.md')) continue;
+    const feature = specFeature(path)!;
+    if (!features.includes(feature)) throw new ProposalError('unexpected-feature');
+    paths.set(feature, path);
+    const actual = assertProposalBlocks(markdown, feature, blocks);
+    const previous = base.specs[feature];
+    if (previous) {
+      for (const [id, bytes] of requirementBlocks(previous)) {
+        if (!approvedIds.has(id) && actual.get(id) !== bytes) {
+          throw new ProposalError(`Unapproved requirement change: ${id}`);
+        }
+      }
+    }
+  }
+  if (paths.size !== features.length) throw new ProposalError('missing-spec');
+  const { added, modified, retired } = computeDelta(base.requirements, documents);
+  const operations = { add: added, modify: modified, retire: retired };
+  if (approvedIds.size !== proposal.length ||
+      Object.keys(added).length + Object.keys(modified).length + Object.keys(retired).length !== proposal.length ||
+      blocks.some(({ id, feature, op }, index) => {
+        const { baseHash, contentHash } = proposal[index]!;
+        return (base.requirements[feature]?.active[id] ?? null) !== baseHash ||
+          operations[op][id] !== (op === 'retire' ? baseHash : contentHash);
+      })) throw new ProposalError('Requirement delta differs from approval');
+  const records = deriveRequirements(documents, base.requirements);
+  const derived = features.map(feature => ({ path: paths.get(feature)!.replace(/spec\.md$/, 'requirements.json'),
+    content: JSON.stringify(records[feature], null, 2) + '\n' }));
+  const candidate = new Map(documents);
+  for (const { path, content } of derived) candidate.set(path, content);
+  const [error] = validateSpecSet(candidate, limits, { level: 'publication' });
+  if (error) throw new ProposalError(`${error.rule} ${error.path}:${error.line}`);
+  return derived;
 }
 
 export function checkFeatures(base: ProposalBase, features: string[], issue: number, limits: SpecPolicy): void {

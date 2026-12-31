@@ -15,8 +15,9 @@ import { acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCu
 import type { LockOwner } from '../src/locks.ts';
 import { approvePlan, makePlan, planHash } from '../src/domain.ts';
 import { fileDigest } from '../src/dependencies.ts';
-import { buildManifestPath, checkSpecSnapshot, constitutionPath, requirementHash, requirementsSchema, type BuildManifest } from '../src/spec.ts';
-import type { ProposalBase } from '../src/spec-proposal.ts';
+import { buildManifestPath, checkSpecSnapshot, computeDelta, constitutionPath, parseSpec, requirementBlocks,
+  requirementHash, requirementsSchema, type BuildManifest } from '../src/spec.ts';
+import { renderProposal, type ProposalSnapshot } from '../src/spec-proposal.ts';
 import { validateRequirementCoverage } from '../src/recovery.ts';
 import { SourceConstitutionChanged } from '../src/changes.ts';
 
@@ -87,10 +88,19 @@ class FakePlatform implements Platform {
     return this.builds.get(base.sha)!;
   }
   async baselineTests() { return this.immutableTests; }
-  async proposalBase(_sha: string, _features: string[], _frozenSha?: string): Promise<ProposalBase> {
-    return { featureCount: 2, requirements: { '012': requirementsSchema.parse(JSON.parse(readNote('requirements.json'))),
-      '013': requirementsSchema.parse(JSON.parse(readNote('requirements.json').replaceAll('REQ-012-', 'REQ-013-'))) },
-    specs: { '012': readNote('spec.md'), '013': readNote('spec.md').replaceAll('REQ-012-', 'REQ-013-') } };
+  specFiles = new Map<string, string>();
+  async proposalBase(sha: string, features: string[], _frozenSha?: string): Promise<ProposalSnapshot> {
+    const snapshot: ProposalSnapshot = { featureCount: 2, requirements: {}, specs: {}, documents: new Map() };
+    for (const feature of features) {
+      const prefix = `specs/${feature}-read-note/`;
+      const read = (file: string) => sha !== this.baselineSha && this.specFiles.has(prefix + file) ?
+        this.specFiles.get(prefix + file)! : readNote(file).replaceAll('REQ-012-', `REQ-${feature}-`);
+      if (!['012', '013'].includes(feature) && !this.specFiles.has(prefix + 'spec.md')) continue;
+      snapshot.requirements[feature] = requirementsSchema.parse(JSON.parse(read('requirements.json')));
+      snapshot.specs[feature] = read('spec.md');
+      snapshot.documents.set(prefix + 'spec.md', read('spec.md')).set(prefix + 'plan.md', read('plan.md'));
+    }
+    return snapshot;
   }
   async integration() { return 'e'.repeat(64); }
   integrations = 0;
@@ -168,8 +178,11 @@ class FakePlatform implements Platform {
     if (this.costFailure) throw this.costFailure;
     return this.costs.shift() ?? { runnerMs: 60_000, credits: 10, preempted: false };
   }
-  async applyChanges(state: Lifecycle, _job: Job, _changes: Change[], beforePush?: (sha: string) => Promise<void>) {
+  async applyChanges(state: Lifecycle, _job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>, derived: Change[] = []) {
     if (state.prFeedback?.pendingPush?.sha && this.head === state.prFeedback.pendingPush.sha) return this.head;
+    if (state.kind === 'spec_change') {
+      for (const { path, content } of [...changes, ...derived]) this.specFiles.set(path, content!);
+    }
     this.changed += 1;
     const sha = this.changed.toString(16).padStart(40, '0');
     if (state.prFeedback) {
@@ -4579,13 +4592,11 @@ test('a fix approval binds immutable text and classification, resolved grants, t
   assert.equal(state.approval!.planHash, plan.hash);
   assert.match(platform.outputs.get('status')!, /NEW-1.*REQ-012-003/);
   assertApproved(state);
-  state.phase = 'coding';
-  state.tasks = [{ id: 'update-specs', title: 'Update', description: 'Notes', completed: false, dependsOn: [],
-    requirementIds: resolvedRequirements(state, ['NEW-1']), acceptance: ['Updated'] }];
+  assert.deepEqual(state.tasks[0]!.requirementIds, ['REQ-012-003']);
   validateRequirementCoverage(state.tasks, state);
   assert.throws(() => validateRequirementCoverage([{ ...state.tasks[0]!, requirementIds: ['NEW-1'] }], state), /exactly/);
   assert.throws(() => resolvedRequirements(state, ['NEW-2']), /Unmapped/);
-  const job = startJob(state, 'code', '2026-09-08T12:00:00Z');
+  const job = state.job!;
   job.runId = 444;
   for (const edit of [(s: Lifecycle) => { s.spec!.allocation['NEW-1'] = 'REQ-012-004'; },
     (s: Lifecycle) => { s.spec!.features = ['013']; }, (s: Lifecycle) => { s.baseSha = 'b'.repeat(40); },
@@ -4642,7 +4653,7 @@ test('a competing owner prevents allocation and a feature created after preview 
   assert.match(platform.outputs.get('comment:1')!, /busy: spec_change #99/);
   assert.deepEqual(platform.stored!.state.spec!.allocation, {});
   const other = await plannedSpecChange(specPolicy, specResearch('123'));
-  const base = await other.platform.proposalBase(baseSha, []);
+  const base = await other.platform.proposalBase(baseSha, ['012']);
   base.requirements['123'] = { ...base.requirements['012']!, active: {}, retired: {} };
   other.platform.proposalBase = async () => base;
   other.platform.reply('/sdlc approve v1');
@@ -4664,7 +4675,7 @@ test('a rejected revision keeps the original lock but not the previous allocatio
   await controller.tick(123);
   platform.proposalBase = async () => {
     assert.equal(platform.locks.size, 2);
-    return { requirements: {}, specs: {}, featureCount: 0 };
+    return { requirements: {}, specs: {}, featureCount: 0, documents: new Map() };
   };
   platform.reply('/sdlc approve v2');
   await controller.tick(123);
@@ -4678,12 +4689,6 @@ test('one extra space in an approved block prevents the controller from writing 
   const { platform, controller } = await specPlan();
   platform.reply('/sdlc approve v1');
   await controller.tick(123);
-  platform.patch(state => {
-    state.phase = 'coding';
-    state.tasks = [{ id: 'update-specs', title: 'Write', description: 'Notes', acceptance: ['Updated'],
-      requirementIds: ['REQ-012-003'], completed: false, dependsOn: [] }];
-  });
-  await controller.tick(123);
   const path = 'specs/012-read-note/spec.md';
   const content = readNote('spec.md').replace('## Success Criteria',
     '#### REQ-012-003\n\nThe reader must show a title.\n\n- Given a note, When I read it, Then I see a title\n\n## Success Criteria');
@@ -4695,6 +4700,138 @@ test('one extra space in an approved block prevents the controller from writing 
   await controller.tick(123);
   assert.equal(platform.changed, 1);
   assert.equal(platform.stored!.state.phase, 'scanning');
+});
+
+test('a fix synthesizes one authorized task and derives the complete delta again after a plan-only repair', async () => {
+  const specPath = 'specs/012-read-note/spec.md';
+  const existing = parseSpec(readNote('spec.md')).requirements[0]!;
+  const retired = { feature: '012', op: 'retire' as const, id: existing.id, text: existing.text, scenarios: existing.scenarios };
+  const modified = { ...retired, feature: '013', op: 'modify' as const, id: 'REQ-013-001',
+    scenarios: [...existing.scenarios, { given: 'a title', when: 'I open the note', then: 'I see the title' }] };
+  const fix = { symptom: 'Missing title', classification: 'implementation_defect' as const, requirementIds: [modified.id] };
+  const { platform, controller } = await plannedSpecChange(specPolicy, { ...specResearch(), changeType: 'fix', fix,
+    specDelta: [retired, modified, addNote] });
+  const approved = platform.stored!.state.plan!;
+  platform.reply('/sdlc approve v1', 'visitor');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.approval, undefined);
+  assert.equal(platform.locks.size, 0);
+  platform.task = async () => assert.fail('No task issue for a spec change');
+  platform.reply('/sdlc approve v1', 'maintainer');
+  const save = platform.save.bind(platform);
+  platform.save = async record => {
+    if (record.state.phase === 'coding') throw new Error('Interrupted task save');
+    await save(record);
+  };
+  await assert.rejects(controller.tick(123), /Interrupted task save/);
+  assert.equal(platform.stored!.state.phase, 'decomposing');
+  platform.save = save;
+  const restart = new Controller(platform, specPolicy);
+  await restart.tick(123);
+  const state = platform.stored!.state;
+  assert.deepEqual(platform.dispatched.map(job => job.stage), ['validate', 'research', 'code']);
+  assert.equal(platform.linked, 0);
+  assert.equal(state.tasks.length, 1);
+  assert.equal(state.job!.taskId, 'update-specs');
+  assert.deepEqual(state.tasks[0]!.requirementIds, [existing.id, modified.id, 'REQ-012-003']);
+  const blocks = renderProposal(approved.specProposal!, state.spec!.allocation);
+  assert.equal(blocks[0]!.block, null);
+  const old = requirementBlocks(readNote('spec.md')).get(existing.id)!;
+  const prose = readNote('spec.md').replace(old, blocks[2]!.block!).replace('A note can be empty.', 'A title can be empty.');
+  platform.finish({ changes: [
+    { path: specPath, content: prose },
+    { path: 'specs/012-read-note/plan.md', content: readNote('plan.md').replace(existing.id, 'REQ-012-003') },
+    { path: 'specs/013-read-note/spec.md', content: readNote('spec.md').replace(old, blocks[1]!.block!) },
+  ] });
+  await restart.tick(123);
+  assert.equal(platform.stored!.state.job?.stage, 'scan');
+  assert.equal(platform.stored!.state.tasks[0]!.completed, true);
+  const base = await platform.proposalBase(baseSha, ['012', '013']);
+  const record = (feature: string) => requirementsSchema.parse(JSON.parse(platform.specFiles.get(`specs/${feature}-read-note/requirements.json`)!));
+  const first = record('012');
+  assert.equal(first.bodyHash, parseSpec(prose).bodyHash);
+  assert.notEqual(first.bodyHash, base.requirements['012']!.bodyHash);
+  assert.deepEqual(first.retired, { ...base.requirements['012']!.retired, [existing.id]: existing.contentHash });
+  assert.deepEqual(first.active, { 'REQ-012-003': approved.specProposal![2]!.contentHash });
+  const second = record('013');
+  assert.deepEqual(second.active, { [modified.id]: approved.specProposal![1]!.contentHash });
+  platform.finish({ kind: 'spec_change', outcome: 'changes_requested', summary: 'Clarify the plan.' });
+  await restart.tick(123);
+  assert.equal(platform.stored!.state.job?.stage, 'code');
+  platform.finish({ changes: [{ path: 'specs/013-read-note/plan.md', content: readNote('plan.md').replace(existing.id, modified.id) + '\nClarified.\n' }] });
+  await restart.tick(123);
+  assert.equal(platform.changed, 2);
+  assert.deepEqual(record('012'), first);
+  assert.notEqual(record('013').planHash, second.planHash);
+  const current = await platform.proposalBase(platform.stored!.state.headSha, ['012', '013']);
+  const delta = computeDelta(base.requirements, current.documents);
+  assert.deepEqual([delta.added, delta.modified, delta.retired], [first.active, second.active, { [existing.id]: existing.contentHash }]);
+  assert.deepEqual(platform.stored!.state.plan, approved);
+});
+
+test('the writer cannot add, omit, retire, or rewrite requirements outside the approved operation', async () => {
+  const path = 'specs/012-read-note/spec.md';
+  const block = '#### REQ-012-003\n\nThe reader must show a title.\n\n- Given a note, When I read it, Then I see a title\n\n';
+  const content = readNote('spec.md').replace('## Success Criteria', block + '## Success Criteria');
+  const previous = requirementBlocks(content).get('REQ-012-001')!;
+  for (const [reason, changes] of [
+    ['extra ID', [{ path, content: content.replace(block, block + block.replace('003', '004')) }]],
+    ['missing ID', [{ path, content: readNote('spec.md') }]],
+    ['no changes', []],
+    ['modify instead of add', [{ path, content: content.replace(previous, '').replace('003', '001') }]],
+    ['unapproved modification', [{ path, content: content.replace('saved note.', 'private note.') }]],
+    ['changed text', [{ path, content: content.replace('show a title', 'hide a title') }]],
+    ['changed scenario', [{ path, content: content.replace('I see a title', 'I see no title') }]],
+    ['application', [{ path, content }, { path: 'apps/reader.js', content: 'code' }]],
+    ['other feature', [{ path, content }, { path: 'specs/013-read-note/spec.md', content }]],
+    ['second directory', [{ path: 'specs/012-other/spec.md', content }]],
+    ['deleted plan', [{ path, content }, { path: 'specs/012-read-note/plan.md', content: null }]],
+    ['derived file', [{ path, content }, { path: 'specs/012-read-note/requirements.json', content: '{}' }]],
+  ] as const) {
+    const { platform, controller } = await specPlan();
+    platform.reply('/sdlc approve v1');
+    await controller.tick(123);
+    platform.finish({ changes: [...changes] });
+    await controller.tick(123);
+    assert.equal(platform.changed, 0, reason);
+    assert.match(platform.stored!.state.error!, /Worker output rejected/, reason);
+    assert.equal(platform.stored!.state.tasks[0]!.completed, false, reason);
+  }
+});
+
+test('a new feature rejects a stale plan and paused result before accepting a fresh writer', async () => {
+  const { platform, controller } = await plannedSpecChange(specPolicy, specResearch('123'));
+  platform.reply('/sdlc approve v1');
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  const block = renderProposal(state.plan!.specProposal!, state.spec!.allocation)[0]!.block!;
+  const changes = [{ path: 'specs/123-read-note/spec.md',
+    content: readNote('spec.md').replace(requirementBlocks(readNote('spec.md')).get('REQ-012-001')!, block) },
+  { path: 'specs/123-read-note/plan.md', content: readNote('plan.md').replace('REQ-012-001', 'REQ-123-001') }];
+  platform.patch(value => { value.job!.planHash = '0'.repeat(64); });
+  platform.finish({ changes });
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Stale or unrecognized/);
+  assert.equal(platform.changed, 0);
+  const paused = platform.stored!.state.job!;
+  platform.finish({ changes });
+  platform.reply('/sdlc pause');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'paused');
+  assert.equal(platform.changed, 0);
+  platform.reply('/sdlc resume');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'paused');
+  platform.reply('/sdlc resume', 'maintainer');
+  await controller.tick(123);
+  assert.notEqual(platform.stored!.state.job!.id, paused.id);
+  assert.equal(platform.changed, 0);
+  platform.finish({ changes });
+  await controller.tick(123);
+  assert.equal(platform.changed, 1);
+  assert.equal(platform.stored!.state.phase, 'scanning');
+  assert.deepEqual(JSON.parse(platform.specFiles.get('specs/123-read-note/requirements.json')!).active,
+    { 'REQ-123-001': state.plan!.specProposal![0]!.contentHash });
 });
 
 for (const [setting, controllerPolicy] of specSwitches) {
@@ -4718,7 +4855,7 @@ for (const [setting, controllerPolicy] of specSwitches) {
     const unchanged = await plannedSpecChange(controllerPolicy);
     unchanged.platform.reply('/sdlc approve v1');
     await unchanged.controller.tick(123);
-    assert.deepEqual([unchanged.platform.stored!.state.phase, unchanged.platform.stored!.state.preflight], ['decomposing', undefined]);
+    assert.deepEqual([unchanged.platform.stored!.state.phase, unchanged.platform.stored!.state.preflight], ['coding', undefined]);
 
     const { platform, controller } = await plannedSpecChange(controllerPolicy);
     const moved = 'e'.repeat(40);
@@ -4732,7 +4869,7 @@ for (const [setting, controllerPolicy] of specSwitches) {
     platform.finish({ kind: 'spec_change' });
     await controller.tick(123);
     state = platform.stored!.state;
-    assert.deepEqual([state.phase, state.preflight, state.job], ['decomposing', undefined, undefined]);
+    assert.deepEqual([state.phase, state.preflight, state.job?.stage], ['coding', undefined, 'code']);
   });
 }
 

@@ -194,6 +194,10 @@ approval. The controller validates a preview first. It assigns final IDs only
 after it takes the existing feature locks and checks the current source.
 The status comment shows the ID mapping. Use `/sdlc revise <feedback>` if
 the source changed or the approved text needs correction.
+After approval, the controller creates one `update-specs` task. It does not
+call a decomposition agent or create sub-issues. The writer supplies prose
+and `plan.md`. The controller checks every requirement block and the complete
+delta before it commits the changes with the derived `requirements.json` files.
 
 | Command | Who | Effect |
 | --- | --- | --- |
@@ -411,8 +415,9 @@ means `false`. Spec mode needs the policy section, and a target also needs its
 flag. In spec mode, the intake label starts a `spec_change` lifecycle, and the
 controller records that kind once: a later policy change cannot change it.
 Without the policy section, intake and delivery behave as before. The committed
-policy has no `policy.spec` section, so it still starts only delivery. The
-spec writing lifecycle and build execution are not available yet.
+policy has no `policy.spec` section, so it still starts only delivery.
+Spec writing and build approval are available for local tests. Independent
+spec review, spec publication and build execution are not complete.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their
