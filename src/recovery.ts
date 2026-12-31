@@ -1,11 +1,7 @@
 import { isProtectedPath, isSafePath, isTestPath, validateChanges } from './changes.ts';
 import type { Amendment, Blocker, Change, Policy, Recovery, Report } from './contracts.ts';
 import { approvePlan, digest, type Approval, type Plan } from './domain.ts';
-import { assertApproved, nextTask, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
-
-export function previousPlanVersion(state: Lifecycle): number {
-  return Math.max(state.planVersion ?? 0, state.plan?.version ?? 0, ...(state.amendmentHistory ?? []).map(item => item.version));
-}
+import { assertApproved, branchFor, nextTask, previousPlanVersion, type Job, type Lifecycle, type Revision, type Task } from './lifecycle.ts';
 
 export function enterPreflight(state: Lifecycle, kind: NonNullable<Lifecycle['preflight']>['kind'],
   resumePhase: NonNullable<Lifecycle['preflight']>['resumePhase'], sourceSha = state.headSha): void {
@@ -104,7 +100,7 @@ export function decideAmendment(state: Lifecycle, version: number, actor: string
   state.plan = amendment.plan;
   state.approval = approval;
   state.request = amendment.request;
-  state.branch = `agentic/epic-${state.issueNumber}-v${version}`;
+  state.branch = branchFor(state.kind, state.issueNumber, version);
   state.phase = 'integrating';
   state.error = undefined;
 }
@@ -123,11 +119,20 @@ const listed = (ids: string[]) => ids.length > 10 ? `${ids.slice(0, 10).join(', 
 const code = (id: string) => `\`${id}\``;
 type Dropped = NonNullable<Lifecycle['retention']>['dropped'];
 
-// Why the work of a completed task cannot count under the current plan, or undefined when it can. A task keeps its
-// work while each requirement that it names keeps its text; a task that names none needs the same requirement set.
+function requirementContents(plan: Plan | undefined): Map<string, string> {
+  const contents = new Map<string, string>();
+  for (const item of plan?.policy?.requirements ?? []) {
+    if ('text' in item) contents.set(item.id, item.text);
+    if ('hash' in item) contents.set(item.id, item.hash);
+  }
+  for (const item of plan?.specProposal ?? []) contents.set(item.id, item.contentHash ?? 'retired');
+  return contents;
+}
+
+// The controller's content hash covers both text and ordered scenarios. Legacy plans have text only.
 export function requirementChange(task: Task, previous: Plan | undefined, current: Plan | undefined): string | undefined {
-  const before = new Map((previous?.policy?.requirements ?? []).map(item => [item.id, item.text]));
-  const after = new Map((current?.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  const before = requirementContents(previous);
+  const after = requirementContents(current);
   if (!before.size || !after.size) return 'no structured requirements to compare';
   const ids = task.requirementIds?.length ? task.requirementIds : [...new Set([...before.keys(), ...after.keys()])].sort();
   const changed = ids.filter(id => !before.has(id) || before.get(id) !== after.get(id));
@@ -188,8 +193,8 @@ const quoted = (value: string) => JSON.stringify(value).replace(/[\p{C}\p{Z}\p{D
 export function describeAmendment(amendment: Amendment): string {
   const previous = amendment.previousPlan;
   const plan = amendment.plan!;
-  const before = new Map((previous.policy?.requirements ?? []).map(item => [item.id, item.text]));
-  const after = new Map((plan.policy?.requirements ?? []).map(item => [item.id, item.text]));
+  const before = requirementContents(previous);
+  const after = requirementContents(plan);
   const ids = [...new Set([...before.keys(), ...after.keys()])].sort();
   const differs = ids.filter(id => before.get(id) !== after.get(id));
   const sections = [`### Changes from approved plan v${previous.version}`];
@@ -293,7 +298,7 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
   baselineTests: readonly string[], at: string): Recovery {
   if (!report.blocker) throw new Error('Structured recovery requires a blocker');
   const blocker = resolveBlocker(report.blocker, policy, baselineTests);
-  if (job.purpose === 'baseline_preflight' &&
+  if (job.purpose === 'baseline_preflight' && !blocker.category.startsWith('spec_') &&
       !['unsafe_output', 'transient', 'incomplete_work', 'capability_gap'].includes(blocker.category)) {
     blocker.category = 'baseline_defect';
     blocker.scope = 'repository';
@@ -310,11 +315,12 @@ export function routeRecovery(state: Lifecycle, job: Job, report: Report, policy
     state.recoveries.push(recovery);
   }
   recovery.blocker = blocker;
-  recovery.action = {
+  recovery.action = ({
     transient: 'retry', candidate_defect: 'repair', incomplete_work: 'continue',
     approval_conflict: 'amend', decision_required: 'amend', capability_gap: 'prerequisite',
     baseline_defect: 'maintain', unsafe_output: 'reject',
-  }[blocker.category] as Recovery['action'];
+    spec_defect: 'reject', spec_conflict: 'reject', spec_baseline_defect: 'reject',
+  } as const)[blocker.category];
   if (report.split && blocker.category === 'incomplete_work') {
     splitTask(state, job, report.split);
     recovery.action = 'split';

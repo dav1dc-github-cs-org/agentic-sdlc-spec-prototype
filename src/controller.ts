@@ -1,14 +1,14 @@
 import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
-import { reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Recovery, type Report } from './contracts.ts';
+import { assertReportFor, reportSchema, type Change, type Cost, type FeedbackThread, type Intake, type Policy, type Recovery, type Report } from './contracts.ts';
 import { validateChanges } from './changes.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackRefusal, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
   validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
-import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight, previousPlanVersion,
+import { activateVendorRepair, beginAmendment, decideAmendment, describeAmendment, describeRetention, enterPreflight,
   recordRevision, resolveTaskRecoveries, retainCompletedTasks, routeRecovery, validateMaintenance, validateRequirementCoverage } from './recovery.ts';
 import {
   acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
-  nextPublicationPhase, nextTask, observeCost, recordChange,
+  branchFor, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
   recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost, type Stage,
   type TargetRef, type Task,
 } from './lifecycle.ts';
@@ -278,7 +278,7 @@ export class Controller {
           state.headSha = baseline.sha;
           state.baseBranch = baseline.branch;
           const version = previousPlanVersion(state) + 1;
-          state.branch = `agentic/epic-${number}-v${version}`;
+          state.branch = branchFor(state.kind, number, version);
           state.tasks = [];
           state.tasksLinked = undefined;
           state.evidence = [];
@@ -690,6 +690,7 @@ export class Controller {
     try {
       report = reportSchema.parse(await this.platform.report(run, job));
       assertCurrentResult(state, report.jobId, report.inputSha, run.id);
+      assertReportFor(state.kind, job.stage, report, this.policy.spec);
       validateChanges(report.changes, job.stage, this.policy);
       if (report.advisories && (job.stage !== 'scan' || report.outcome !== 'pass')) {
         throw new Error('Only a passing scan can report CodeQL advisories');
@@ -986,6 +987,7 @@ export class Controller {
       try {
         const report = reportSchema.parse(await this.platform.report(run, job));
         assertCurrentResult(state, report.jobId, report.inputSha, run.id);
+        assertReportFor(state.kind, job.stage, report, this.policy.spec);
         validateChanges(report.changes, job.stage, this.policy);
         checkpoint = `\n\nLast Security checkpoint/result (untrusted diagnostic only, not accepted evidence):\n\n${report.summary.slice(0, 6000)}`;
       } catch {
@@ -1014,6 +1016,7 @@ export class Controller {
       report = reportSchema.parse(await this.platform.report(run, job));
       if (report.outcome !== 'blocked' || report.blocker?.category !== 'incomplete_work') return false;
       assertCurrentResult(record.state, report.jobId, report.inputSha, run.id);
+      assertReportFor(record.state.kind, job.stage, report, this.policy.spec);
       baseline = await this.platform.baselineTests(record.state);
       validateChanges(report.changes, job.stage, this.policy, baseline);
       validateDependencyChanges(record.state, job, report.changes);
