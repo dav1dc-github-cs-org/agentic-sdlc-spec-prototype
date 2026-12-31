@@ -533,8 +533,9 @@ and [drain old runs before deployment](operations.md#state-upgrades).
 
 ## Lifecycles
 
-Use the same intake rules for local events, discovery, and authenticated
-target receipts. Only a human writer can start a lifecycle by label.
+Use the same label mapping for local events, discovery, and authenticated
+target receipts. One function holds it: [`src/intake.ts`](../src/intake.ts).
+Only a human writer can start a lifecycle by label.
 For an open issue without state, use this table:
 
 | Label | Spec mode off | Spec mode on |
@@ -543,11 +544,35 @@ For an open issue without state, use this table:
 | Configured build label alone | Ignore | `build` |
 | Both | Refuse once, no state | Refuse once, no state |
 
+Spec mode applies to one repository. The control repository is in spec mode
+when `policy.spec` exists. A registered target is in spec mode when
+`policy.spec` exists and its registry entry has `spec: true`. A missing flag
+means `false`. Without `policy.spec`, the policy defines no build label, so a
+label of that name is an ordinary label and the intake label starts `delivery`.
+Build intake is not implemented. A lifecycle for the `build` row does not
+start yet.
+
 Register the kind at intake. A later policy change or a worker input cannot
-change it. An absent `intake` means `label`. Closing the issue cancels either
-intake route. Removing the matching label cancels only a label-started run.
-Discovery can recover a missed label event. It cannot recover a missed build
-comment. Post `/sdlc build` again if the first comment did not start a build.
+change it. A delivery record keeps its absent `kind`. An absent `intake`
+means `label`. Closing the issue cancels either intake route. Removing the
+matching label cancels only a label-started run. The plan comment and the
+status comment name the kind of a spec change.
+
+A refusal is one controller comment that names both labels. The controller
+posts it only for an authorized intake: an open issue, a requester who wrote
+the issue, and an actor with write access, taken from a live label event or an
+authenticated receipt. A refusal writes no state, and a second event posts no
+second comment. After one label is removed, a repository writer applies the
+label of the wanted lifecycle again. A receipt carries one label, so the
+controller finds the other label when it reads the live issue. A receipt for
+the build label from a target without `spec: true` is ignored.
+
+Discovery lists open issues that have the intake label or, when `policy.spec`
+exists, the build label. This keeps lifecycles moving, but it cannot start one,
+because only a live event or an authenticated receipt shows who applied the
+label. After a missed label event, remove the label and apply it again.
+Discovery also cannot recover a missed build comment. Post `/sdlc build` again
+if the first comment did not start a build.
 
 ### Spec change
 
@@ -580,6 +605,19 @@ flowchart TD
   Revise --> Propose
   Publish -->|Human review and merge| Merge["Verify merge and release locks; not yet built"]
 ```
+
+**Baseline.** When `policy.preflight` is on, intake registers a `validate` job
+with the purpose `baseline_preflight`. The job runs the deterministic
+`spec-check` on the default branch head. It runs no agent, no code scan, and no
+coverage measurement. A pass starts `research`. A failure blocks the lifecycle
+with a `spec_baseline_defect` and keeps `resumePhase` at `preflighting`. The
+recovery comment names the first five failed rules and paths, for example
+`missing-constitution .specify/memory/constitution.md:1`. The artifact
+`sdlc-spec-failure` lists up to 20. A failure with no named rule, such as an
+unreadable base commit, keeps the generic failed-check blocker. A human repairs
+the default branch in a reviewed change. Then `/sdlc revise` checks the
+repaired branch. When `policy.preflight` is off, research starts at once, as for
+delivery.
 
 **Proposal.** `research` supplies the feature, `op` (`add`, `modify`, or
 `retire`), ID or placeholder, text, and ordered scenarios. Reject agent-supplied
@@ -721,13 +759,14 @@ merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
 ### Pipeline profiles
 
 [Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
-preflight, synthesized work and publication gates. Only `delivery` starts at
-intake today. The other columns describe the profiles for later intake,
-spec checks and build work. A missing implementation cannot satisfy a gate.
+preflight, synthesized work and publication gates. Intake starts `delivery`,
+and it starts `spec_change` in spec mode. The `build` column describes the
+profile for later build intake and work. A missing implementation cannot
+satisfy a gate.
 
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |
-| Preflight | Code scan and coverage | Deterministic spec baseline check | Snapshot, test conflicts, code scan and coverage |
+| Preflight | Code scan and coverage | Deterministic spec baseline check, stage `validate` | Snapshot, test conflicts, code scan and coverage |
 | `research` | Delivery plan | Requirements and plan | Approach, dependencies and grants |
 | Approval | Requester or writer | Requester or writer | Writer |
 | `decompose` | Agent | One controller task, no sub-issue | Agent, exact scope coverage |
@@ -751,7 +790,9 @@ The worker resolves a role from the trusted control checkout. It reads
 it reads `control/.github/agents/<stage>.agent.md`. It writes the selected
 instructions to `.sdlc-persona.md` in the workspace. A missing kind means
 `delivery`. Analyze and convergence use `review`, not new stages. A spec
-change uses `validate` for the `spec-check` command, not the test suite.
+change uses `validate` for the `spec-check` command, not the test suite. Its
+baseline preflight is also a `validate` job, with the purpose
+`baseline_preflight`. It never starts the `scan` jobs or the `coverage` job.
 
 The checks workflow verifies its `kind` input against registered state before
 selecting jobs. For `scan`, the worker selects individual audit and secret

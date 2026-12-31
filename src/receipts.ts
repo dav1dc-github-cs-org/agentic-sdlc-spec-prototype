@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { repositorySchema, shaSchema, type Intake } from './contracts.ts';
 import type { Controller } from './controller.ts';
 import type { GitHub } from './github.ts';
-import { intakeWorkflow, receiptWorkflow, type Target } from './targets.ts';
+import { intakeDecision, labelPresence, resolveSpecMode } from './intake.ts';
+import { intakeWorkflow, receiptWorkflow, targetSpecEnabled, type Target } from './targets.ts';
 
 export const receiptArtifact = 'sdlc-intake';
 // Receipts older than the lookback are never accepted, which bounds both the scan window and replay exposure.
@@ -178,11 +179,17 @@ async function inspect(github: GitHub, target: Target, run: ReceiptRun, callers:
   let receipt: Receipt;
   try { receipt = decodeReceiptArchive(new Uint8Array(response.data as ArrayBuffer)); }
   catch { return reject('the receipt artifact is malformed'); }
-  if (receipt.repository.id !== target.id || receipt.action !== 'labeled' || receipt.label !== github.policy.label) {
+  const present = labelPresence([receipt.label], github.policy);
+  if (receipt.repository.id !== target.id || receipt.action !== 'labeled' || !present.delivery && !present.build) {
     return reject('the receipt is not an intake-label event for this target');
   }
   if (receipt.sender.type !== 'User' || receipt.sender.login.toLowerCase() !== run.actor!.login.toLowerCase()) {
     return reject('the receipt sender is not the human who triggered the run');
+  }
+  // The same label mapping as local events. A receipt carries one label, so a conflict with the other label is found
+  // when the controller reads the live issue.
+  if (intakeDecision(present, resolveSpecMode(github.policy, targetSpecEnabled(target))).action === 'ignore') {
+    return { kind: 'ignore', reason: 'the build label needs spec mode, which this target has not enabled' };
   }
   return { kind: 'accept', intake: { issueNumber: receipt.issue.number, actor: receipt.sender.login,
     requester: receipt.issue.author, title: receipt.issue.title, body: receipt.issue.body } };

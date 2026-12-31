@@ -163,6 +163,26 @@ test('checks cannot pass by silently skipping a required stage', () => {
   assert.equal(result.env.SDLC_CHECK_RESULTS, '${{ toJSON(needs) }}');
 });
 
+test('a spec baseline preflight runs the spec check alone and passes its failed rules through a bounded artifact', () => {
+  const workflow = read('sdlc-checks.yml');
+  // The preflight of a spec change uses the validate stage, so no code scan and no coverage run ever starts for it.
+  for (const name of ['codeql', 'security', 'coverage']) assert.match(workflow.jobs[name].if, /inputs\.stage == 'scan'/, name);
+  assert.match(workflow.jobs.tests.if, /inputs\.stage == 'validate'/);
+  assert.equal(workflow.jobs.prepare.outputs.baseline_preflight, '${{ steps.context.outputs.baseline_preflight }}');
+  const spec = workflow.jobs.tests.steps.find((step: { id?: string }) => step.id === 'spec');
+  assert.equal(spec.env.SDLC_SPEC_FAILURE, '${{ runner.temp }}/spec-failure.json');
+  const upload = workflow.jobs.tests.steps.find((step: { with?: { name?: string } }) => step.with?.name === 'sdlc-spec-failure');
+  assert.equal(upload.if, "failure() && steps.spec.outcome == 'failure' && needs.prepare.outputs.baseline_preflight == 'true'");
+  assert.deepEqual(upload.with, { name: 'sdlc-spec-failure', path: '${{ runner.temp }}/spec-failure.json',
+    'if-no-files-found': 'ignore', 'retention-days': 14 });
+  const download = workflow.jobs.result.steps.find((step: { with?: { pattern?: string } }) => step.with?.pattern === 'sdlc-spec-failure');
+  for (const condition of ["needs.tests.result == 'failure'", "needs.prepare.outputs.validation == 'spec-check'",
+    "needs.prepare.outputs.baseline_preflight == 'true'"]) assert.ok(download.if.includes(condition), condition);
+  assert.equal(download.with.path, '${{ runner.temp }}/sdlc-spec');
+  const result = workflow.jobs.result.steps.find((step: { env?: Record<string, string> }) => step.env?.SDLC_CHECK_RESULTS);
+  assert.equal(result.env.SDLC_SPEC_FAILURE, '${{ runner.temp }}/sdlc-spec/spec-failure.json');
+});
+
 test('preflight and integration workflows retain read-only credentials and the required scanner policy', () => {
   const checks = read('sdlc-checks.yml');
   assert.equal(checks.jobs.prepare.outputs.scan_sha, '${{ steps.context.outputs.scan_sha }}');

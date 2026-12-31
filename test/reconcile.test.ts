@@ -18,7 +18,7 @@ const entry = (id: number, repository: string, enabled = true): Target =>
   ({ id, repository, enabled, activatedAt: '2026-09-01T00:00:00Z', intake: { workflow: intakeWorkflow, receiptRef } });
 const registry = { schemaVersion: 1 as const, targets: [entry(42, 'octo/app'), entry(43, 'octo/web', false), entry(44, 'octo/api')] };
 
-type Handler = (method: string, path: string, query: URLSearchParams) => unknown;
+type Handler = (method: string, path: string, query: URLSearchParams, body: Record<string, unknown>) => unknown;
 const quiet = { debug() {}, info() {}, warn() {}, error() {} };
 
 function api(scope: string, requests: string[], handler: Handler) {
@@ -27,7 +27,7 @@ function api(scope: string, requests: string[], handler: Handler) {
     const method = init?.method ?? 'GET';
     const path = decodeURIComponent(url.pathname);
     requests.push(`${scope} ${method} ${path}`);
-    const result = handler(method, path, url.searchParams);
+    const result = handler(method, path, url.searchParams, init?.body ? JSON.parse(String(init.body)) : {});
     if (result === undefined) throw new Error(`Unexpected ${scope} request: ${method} ${path}`);
     const response = result instanceof Response ? result :
       new Response(JSON.stringify(result), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -48,6 +48,7 @@ interface Fixture {
   brokenTargets?: number[];
   controlVisibility?: string;
   targetIdentity?: Record<number, Record<string, unknown>>;
+  openTargetIssues?: boolean;
 }
 
 function fixture(options: Fixture = {}) {
@@ -55,8 +56,9 @@ function fixture(options: Fixture = {}) {
   const logs: string[] = [];
   const errors: string[] = [];
   const minted: number[] = [];
+  const states: Record<string, unknown>[] = [];
   const listing = (numbers: number[]) => numbers.length ? numbers.map(number => ({ name: `${number}.json`, type: 'file' })) : status(404);
-  const control = api('control', requests, (method, path) => {
+  const control = api('control', requests, (method, path, _query, body) => {
     if (path === '/repos/owner/control') {
       return { id: 1, full_name: 'owner/control', default_branch: 'main', visibility: options.controlVisibility ?? 'private' };
     }
@@ -67,10 +69,15 @@ function fixture(options: Fixture = {}) {
     if (path === '/repos/owner/control/issues') return [];
     const active = /^\/repos\/owner\/control\/contents\/targets\/(\d+)\/issues$/.exec(path);
     if (active) return listing(options.targetActive?.[Number(active[1])] ?? []);
-    if (/^\/repos\/owner\/control\/contents\/(targets\/\d+\/)?issues\/\d+\.json$/.test(path)) return status(404);
+    if (/^\/repos\/owner\/control\/contents\/(targets\/\d+\/)?issues\/\d+\.json$/.test(path)) {
+      if (method !== 'PUT') return status(404);
+      states.push(JSON.parse(Buffer.from(String(body.content), 'base64').toString('utf8')));
+      return { content: { sha: 'state-version' } };
+    }
     if (/^\/repos\/owner\/control\/contents\/targets\/\d+\/intake\.json$/.test(path)) {
       return method === 'PUT' ? { content: { sha: 'cursor' } } : status(404);
     }
+    if (/^\/repos\/owner\/control\/collaborators\/[^/]+\/permission$/.test(path)) return { permission: 'write' };
     const self = /^\/repos\/owner\/control\/issues\/(\d+)$/.exec(path);
     if (self) return issue(Number(self[1]));
     return undefined;
@@ -86,8 +93,10 @@ function fixture(options: Fixture = {}) {
       const found = new RegExp(`^/repos/${repository}/issues/(\\d+)$`).exec(path);
       if (found) {
         if (options.issueFailures?.includes(`${repository}#${found[1]}`)) return status(502);
-        return issue(Number(found[1]), 'closed');
+        return issue(Number(found[1]), options.openTargetIssues ? 'open' : 'closed');
       }
+      if (new RegExp(`^/repos/${repository}/collaborators/[^/]+/permission$`).test(path)) return { permission: 'write' };
+      if (path === `/repos/${repository}/git/ref/heads/main`) return { object: { sha: 'a'.repeat(40) } };
       if (path === `/repos/${repository}/actions/workflows/sdlc-intake.yml/runs`) {
         const runs = options.runs?.[target.id] ?? [];
         return runs instanceof Response ? runs : { total_count: runs.length, workflow_runs: runs };
@@ -114,7 +123,7 @@ function fixture(options: Fixture = {}) {
     event: {}, targetApi, template: () => template, clock: () => now,
     log: line => logs.push(line), error: line => errors.push(line), ...options,
   });
-  return { run, requests, logs, errors, minted };
+  return { run, requests, logs, errors, minted, states };
 }
 
 const receiptRun = (id: number, overrides: Record<string, unknown> = {}) => ({
@@ -221,6 +230,29 @@ test('a control-repository event reconciles only the selected control issue', as
   assert.equal(await context.run({ event: { issue: { number: 3 } } }), true);
   assert.deepEqual(context.logs, ['Reconciled issue #3']);
   assert.deepEqual(context.minted, []);
+});
+
+test('intake starts the kind that the policy and the target entry select', async () => {
+  const specPolicy = policySchema.parse({ ...policy, spec: {} });
+  const event = { action: 'labeled', label: { name: policy.label }, sender: { login: 'maintainer', type: 'User' },
+    issue: { number: 3, title: 'Feature', body: '', user: { login: 'requester' }, labels: [{ name: policy.label }] } };
+  for (const [configured, kind] of [[policy, undefined], [specPolicy, 'spec_change']] as const) {
+    const context = fixture();
+    await context.run({ policy: configured, event });
+    assert.equal(context.states[0]?.kind, kind);
+    assert.equal(context.states[0]?.issueNumber, 3);
+  }
+  // One policy serves every target, so only the entry's own flag changes a target's kind; a missing flag is off.
+  for (const [flag, kind] of [[undefined, undefined], [false, undefined], [true, 'spec_change']] as const) {
+    const context = fixture({ openTargetIssues: true, runs: { 42: [receiptRun(907)] } });
+    const registered = { ...entry(42, 'octo/app'), ...flag === undefined ? {} : { spec: flag } };
+    await context.run({ policy: specPolicy, target: '42', registry: { schemaVersion: 1, targets: [registered] } });
+    assert.equal(context.states[0]?.kind, kind, `target flag ${flag}`);
+    assert.deepEqual(context.states[0]?.target, { id: 42, repository: 'octo/app' });
+  }
+  const unconfigured = fixture({ openTargetIssues: true, runs: { 42: [receiptRun(907)] } });
+  await unconfigured.run({ policy, target: '42', registry: { schemaVersion: 1, targets: [{ ...entry(42, 'octo/app'), spec: true }] } });
+  assert.equal(unconfigured.states[0]?.kind, undefined);
 });
 
 test('a target whose identity drifted or whose content would widen its audience is never read', async () => {

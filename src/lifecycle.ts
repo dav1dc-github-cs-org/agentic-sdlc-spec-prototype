@@ -178,15 +178,19 @@ export function validBranch(state: Lifecycle, checkVersion = true): boolean {
 }
 
 export function createLifecycle(issueNumber: number, requester: string, request: string, baseSha: string, baseBranch = 'main',
-  controlSha = baseSha, target?: TargetRef): Lifecycle {
+  controlSha = baseSha, target?: TargetRef, kind: 'delivery' | 'spec_change' = 'delivery'): Lifecycle {
   if (!Number.isSafeInteger(issueNumber) || issueNumber < 1 || !/^[a-f0-9]{40}$/.test(baseSha) ||
       !/^[a-f0-9]{40}$/.test(controlSha)) {
     throw new Error('Lifecycle requires an issue number and immutable commit SHA');
   }
   return {
-    schemaVersion: 2, issueNumber, ...(target ? { target: { id: target.id, repository: target.repository } } : {}),
+    schemaVersion: 2,
+    // The kind is fixed here; a later policy or label change never rewrites it. The spec state is a placeholder that
+    // the spec-change research stage replaces with the real classification.
+    ...(kind === 'spec_change' ? { kind, spec: { changeType: 'feature' as const, features: [], allocation: {} } } : {}),
+    issueNumber, ...(target ? { target: { id: target.id, repository: target.repository } } : {}),
     requester, request, phase: 'researching',
-    baseSha, headSha: baseSha, baseBranch, controlSha, branch: branchFor('delivery', issueNumber, 1),
+    baseSha, headSha: baseSha, baseBranch, controlSha, branch: branchFor(kind, issueNumber, 1),
     tasks: [], retiredTasks: [], evidence: [], processedEvents: [], sequence: 0, repairs: 0, failures: 0, feedback: '',
     spend: { runs: 0, runnerMs: 0, credits: 0, nearLimit: 0, preempted: 0, historyComplete: true },
   };

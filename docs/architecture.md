@@ -142,10 +142,13 @@ separate Actions jobs, not additional Copilot agents.
 
 ## Detailed Process Flow
 
-This diagram shows `delivery`, the only profile that intake starts. The
-[profile table](spec-driven.md#pipeline-profiles) also defines `spec_change`
-and `build`. The registered lifecycle selects the profile. An omitted kind
-means `delivery`. Changing the policy cannot change an existing profile.
+This diagram shows `delivery`, the profile that the committed policy starts. In
+spec mode, intake starts `spec_change` instead, and its baseline preflight is
+the spec check, not the scan (see [Security and Testing](#security-and-testing)).
+The [profile table](spec-driven.md#pipeline-profiles) also defines `build`,
+which has no intake yet. The registered lifecycle selects the profile. An
+omitted kind means `delivery`. Changing the policy cannot change an existing
+profile.
 
 The labels `researching`, `awaiting_approval`, and so on are persisted lifecycle
 phases. Transitions below assume the worker result has passed the acceptance
@@ -392,10 +395,10 @@ sequenceDiagram
 
   ApHuman->>ApIssue: Describe the feature and have a writer apply the label
   ApIssue-)ApControl: Issue event
-  ApControl->>ApControl: Verify label-event sender and bind its issue snapshot
-  ApControl->>ApState: Persist baseline preflight and registered scan job
-  ApControl-)ApChecks: Scan the bound baseline and measure its coverage before inference
-  ApChecks-->>ApControl: Current registered scan result
+  ApControl->>ApControl: Verify label-event sender, map the labels to one kind, and bind its issue snapshot
+  ApControl->>ApState: Persist the kind, the baseline preflight and its registered job
+  ApControl-)ApChecks: A delivery preflight scans the bound baseline and measures its coverage, and a spec change runs the spec check on it, before inference
+  ApChecks-->>ApControl: Current registered preflight result
   ApControl->>ApState: On success store any baseline coverage and register research
   ApControl-)ApWorker: Dispatch the registered job
   ApWorker-->>ApControl: Artifact and completion event through GitHub
@@ -519,9 +522,11 @@ from lifecycle state, not from the report. The worker lists `writablePaths`,
 feedback fixes, dependency files and integration resolutions.
 
 For `spec_change`, the GitHub adapter compares the complete source trees at
-`baseSha` and `headSha` before dispatch of `scan`, `validate` or `review` and
-again before PR publication. It checks both sides of each change, including
-deletions and mode changes. The reduced gates require only approved feature
+`baseSha` and `headSha` before it dispatches a candidate `scan`, `validate` or
+`review` job and again before PR publication. The comparison checks both sides
+of each change, including deletions and mode changes. A baseline preflight
+checks the default branch and has no candidate, so the adapter skips the
+comparison for it. The reduced gates require only approved feature
 artifacts and permitted controller records in the diff. The separate
 `validateControllerChanges` entry point does not give agents write access
 to these records or the build manifest.
@@ -739,7 +744,7 @@ measured by executing tests, not by accepting a model's estimated percentage.
 flowchart TD
     GateSource["Target jobs only: Reader-zone source job binds registered commits"]
     GatePrepare["Validate dispatch and registered lifecycle"]
-    GateStage["Select the registered delivery checks"]
+    GateStage["Select the checks of the registered kind"]
     GateDependencies["Hash-check installed pins or stage declared preflight bytes"]
     subgraph GateScan["scan stage: three required parallel jobs"]
         GateCodeQL["CodeQL extended security queries"]
@@ -748,6 +753,7 @@ flowchart TD
         GateSecrets["Checksum-pinned Gitleaks with trusted config"]
     end
     GateMeasure["Optional job: measure probed baseline coverage for agents in the test sandbox"]
+    GateSpec["Spec change: run the deterministic spec check on the bound snapshot and, in a baseline preflight, list each failed rule and path in a bounded artifact"]
     subgraph GateTests["validate stage: one required test job"]
         GateInstall["Install dependencies with scripts disabled"]
         GateHints["Compare coverage-ignore hints with baseline and record file digests before any code runs"]
@@ -766,7 +772,7 @@ flowchart TD
     GateSource -->|"Manifest and bundle, restored offline in each job"| GatePrepare
     GateSource -->|"Target integrate: tree hash or conflict blocker"| GateResult
     GatePrepare --> GateStage
-    GateStage -->|"scan including preflight"| GateDependencies
+    GateStage -->|"delivery scan, including its preflight"| GateDependencies
     GateDependencies --> GateCodeQL --> GateSarif
     GateDependencies --> GateAudit
     GateDependencies --> GateSecrets
@@ -774,9 +780,11 @@ flowchart TD
     GateSarif -->|"Conclusion, failure diagnostics or optional passing advisory receipt"| GateResult
     GateSecrets -->|"Conclusion and any redacted credential locations"| GateResult
     GateAudit -->|"Conclusion and any advisory diagnostics"| GateResult
-    GateStage -->|"Baseline preflight only"| GateMeasure
+    GateStage -->|"Delivery baseline preflight only"| GateMeasure
     GateMeasure -->|"Numbers kept only when every required scan job passed"| GateResult
-    GateStage -->|"validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
+    GateStage -->|"delivery validate"| GateInstall --> GateHints --> GateProbe --> GateBaseline
+    GateStage -->|"Spec change validate, including its baseline preflight"| GateSpec
+    GateSpec -->|"Conclusion and any failed rules"| GateResult
     GateHints -->|"Failure with each new or moved hidden line"| GateResult
     GateProbe -->|"Probe failure with no structured cause"| GateResult
     GateBaseline --> GateCandidate --> GateSources --> GateCoverage
@@ -793,17 +801,21 @@ flowchart TD
 
 `scan` requires `prepare`, `codeql`, and `security`. `validate` requires
 `prepare` and `tests`. `integrate` requires `prepare`, `integration`, and a valid
-tree-hash receipt; unrelated jobs are intentionally not required. A baseline
-preflight also runs the `coverage` job, which is never required.
+tree-hash receipt; unrelated jobs are intentionally not required. A delivery
+baseline preflight also runs the `coverage` job, which is never required. A
+spec baseline preflight runs neither the scan jobs nor the `coverage` job.
 If preparation fails, the result job cannot produce an accepted report.
 For a registered target, every stage also requires `source`. A target's
 `integrate` tree hash comes only from `source`, which holds the read access
 needed to compare target trees; the `integration` job does not run, and its
 output cannot vouch for a target.
 
-Preflight is a registered `scan` with a separate purpose and probe SHA, not a
-final candidate gate. Baseline scans precede research; declared dependency bytes
-are checked before implementation. Alternatives are bounded and explicit patch
+A delivery preflight is a registered `scan` with a separate purpose and probe
+SHA, not a final candidate gate. A spec change preflights with a registered
+`validate` that has the same purpose and probe SHA. Its `tests` job runs the
+`spec-check` command, not the test suite. Baseline checks precede research;
+declared dependency bytes are checked before implementation. Alternatives are
+bounded and explicit patch
 permissions require human approval before any vendor-only repair. The repaired
 installed bytes must pass preflight before feature tasks proceed. Ordinary
 `CI / CodeQL` applies the same findings policy to PRs, merge groups, and
@@ -914,6 +926,20 @@ repairable paths. The result job labels the text as untrusted check data. Other
 output keeps the generic failed-job blocker. The `sdlc-coverage` artifact keeps
 each suite's `lcov.info` and `tests.tap` reports and the collected raw coverage
 data.
+
+The spec check of a baseline preflight reports a failure in the same way, but
+from a bounded file. The `spec` step of the `tests` job writes up to 20 failed
+rules, paths, and lines to `SDLC_SPEC_FAILURE`, and the workflow uploads that
+file as `sdlc-spec-failure`. Only a baseline preflight uploads it. The result
+job reads it only when `prepare` marked the run as a baseline preflight and the
+`tests` job failed. It rebuilds the blocker from validated fields and takes no
+other text from the file: a rule name, a safe path, and a line. It drops the
+rules that describe the check's own input, such as an unreadable base commit,
+and it rejects a file of more than 16,000 characters. The result is a
+repository-wide `spec_baseline_defect` with one `policy` diagnostic for each
+failure and a summary that names the first five. A missing or invalid file
+keeps the generic failed-check blocker. The recovery comment shows the summary,
+so the rule and the path stay visible.
 
 Before the test validator runs any code, it compares coverage-ignore hints. It
 reads each file that `policy.sourcePaths` selects in the candidate and in the
@@ -1208,6 +1234,7 @@ flowchart TD
     RecoveryFindings -->|"Feedback requires new scope or baseline changes"| RecoveryBlocked
     RecoveryFindings -->|"Unsafe output or exhausted budget"| RecoveryBlocked
     RecoveryFindings -->|"Decision needed but no eligible automatic proposal"| RecoveryBlocked
+    RecoveryFindings -->|"Spec baseline defect: a human repairs the default branch"| RecoveryBlocked
     RecoveryMaintain -->|"Proposal ready but not applied"| RecoveryBlocked
     RecoveryBlocked -->|"Exact maintainer patch-hash command"| RecoveryMaintenancePR
     RecoveryMaintenancePR -->|"Reviewed and merged, approved plan: request amendment"| RecoveryAmend
@@ -1328,6 +1355,15 @@ flowchart TD
   amendment. Before approval, or when starting over is intended, use full revision.
   A failed dependency audit uses this route, because the policy protects
   lockfiles.
+- **Spec baseline defect:** a failed spec baseline preflight of a `spec_change`
+  lifecycle is a `spec_baseline_defect`. Its recovery is rejected, so the
+  lifecycle blocks with `resumePhase` set to `preflighting`, and the status
+  comment shows the failed rule and path. The controller proposes no
+  maintenance and starts no automatic rerun, because a human must repair the
+  spec set on the default branch. Then a writer uses `/sdlc retry` to run the
+  check again on the repaired default branch before approval; the retry
+  adopts that branch as the new base. After approval a changed base needs
+  `/sdlc revise`. A full revision always starts again from the same check.
 - **Manual controls:** before PR publication a requester or writer may pause, revise, or cancel
   a delivery or spec change. A build requires a writer for all three.
   Only a writer may resume or retry. Scoped amendments additionally support
@@ -1403,6 +1439,7 @@ flowchart LR
         ComponentFeedback["feedback.ts"]
         ComponentLifecycle["lifecycle.ts"]
         ComponentProfiles["profiles.ts"]
+        ComponentIntakeRules["intake.ts"]
         ComponentContracts["contracts.ts"]
         ComponentChanges["changes.ts"]
         ComponentRecovery["recovery.ts"]
@@ -1436,6 +1473,10 @@ flowchart LR
     ComponentFeedback -->|"Fingerprint findings"| ComponentDomain
     ComponentController -->|"Jobs, cost observations, revision adoption, and publication prerequisites"| ComponentLifecycle
     ComponentController -->|"Phase and stage selection"| ComponentProfiles
+    ComponentController -->|"Map the labels of an intake to a kind and render a refusal"| ComponentIntakeRules
+    ComponentReceipts -->|"Map a receipt label with the same rules"| ComponentIntakeRules
+    ComponentGitHub -->|"Read issue labels and list labeled issues with the same rules"| ComponentIntakeRules
+    ComponentContracts -->|"Accept a label event with the same rules"| ComponentIntakeRules
     ComponentLifecycle -->|"Job eligibility and publication gates"| ComponentProfiles
     ComponentContracts -->|"Stage names and usage roles"| ComponentProfiles
     ComponentRecovery -->|"Deterministic retries"| ComponentProfiles
@@ -1481,6 +1522,7 @@ flowchart LR
 | [Feedback](../src/feedback.ts) | Domain | Rules | Authorize rounds, bound and deduplicate findings, validate verdicts and prepare replies |
 | [Lifecycle](../src/lifecycle.ts) | Domain | Ledger | Jobs, tasks, evidence, cost observations |
 | [Profiles](../src/profiles.ts) | Domain | Rules | Stage order, worker types and required gates by registered kind |
+| [Intake](../src/intake.ts) | Domain | Rules | Map issue labels to a lifecycle kind or a refusal, and decide spec mode from the policy and the repository |
 | [Contracts](../src/contracts.ts) | Validation | Schemas | Parse untrusted data |
 | [Spec](../src/spec.ts) | Validation | Rules | Derive and check requirement hashes, retired IDs, and the build manifest schema |
 | [Spec input](../src/spec-io.ts) | Execution | Adapter | Read candidate files and local Git records for the worker |
@@ -1522,9 +1564,9 @@ A lifecycle for a registered foreign target is stored as
 `targets/<repository-id>/issues/<number>.json` and records its target binding; the
 adapter rejects a record loaded from, saved to, or dispatched under another target's
 path. That branch is initialized with an isolated root commit, separate from feature
-history. Delivery uses `agentic/epic-<number>-v<version>`. The state contract
-reserves `agentic/spec-<number>-v<version>` for `spec_change` and
-`agentic/build-<number>-v<version>` for `build`. The controller checks the
+history. Delivery uses `agentic/epic-<number>-v<version>`. A `spec_change`
+lifecycle uses `agentic/spec-<number>-v<version>` from intake, and the state
+contract reserves `agentic/build-<number>-v<version>` for `build`. The controller checks the
 kind and issue number even during a revision. A revision can select the next
 version before the new plan exists. An amendment keeps the current branch
 until approval. The controller creates a branch only when it publishes an
@@ -1985,13 +2027,21 @@ receipt is accepted only when every check below holds:
 - `receiptRef` is an ancestor of, or equal to, the control default branch. A
   commit reachable only through a fork network cannot be registered as the pin.
 - Exactly one unexpired `sdlc-intake` artifact exists, within the size limit, and
-  its strict snapshot names this repository ID, a `labeled` action, the exact
-  policy label, and a `User` sender equal to the run actor.
+  its strict snapshot names this repository ID, a `labeled` action, an intake
+  label that the policy defines (the intake label, or the build label when the
+  policy has a `policy.spec` section), and a `User` sender equal to the run actor.
 
 An accepted receipt is only an intake request. It passes through the same
 `tick` as a local label: the controller rereads the target issue, and starts a
 lifecycle only when the issue is open, still labeled, authored by the snapshot's
-requester, and the sender currently has write access to the target.
+requester, and the sender currently has write access to the target. The kind
+comes from the same label mapping as a local event. For the intake label, the
+`spec` flag of the registry entry (missing means `false`) selects `spec_change`
+or `delivery`. A receipt carries one label, so the controller finds a second
+label when it rereads the issue. An issue with both labels gets one refusal
+comment in the target and no lifecycle. A receipt for the build label from a
+target without the flag is ignored. The rendered caller starts only for the
+intake label, so no build receipt exists yet.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -2015,8 +2065,12 @@ sequenceDiagram
       CriControl->>CriTarget: Download and validate the receipt artifact
       end
       opt Receipt authenticated
-      CriControl->>CriTarget: Recheck issue state, author, label, and writer access
-      CriControl->>CriState: Create the target lifecycle under targets/ID/issues
+      CriControl->>CriTarget: Recheck issue state, author, labels, and writer access
+        alt Both intake labels are present
+        CriControl->>CriTarget: Post one refusal comment and create no lifecycle
+        else One label maps to a kind
+        CriControl->>CriState: Create the target lifecycle of that kind under targets/ID/issues
+        end
       end
     end
   CriControl->>CriState: Record decided runs by compare-and-swap

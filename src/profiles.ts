@@ -87,7 +87,8 @@ export function checkJobs(profile: Profile, stage: CheckStage, target: boolean) 
 }
 
 export function stageForPhase(profile: Profile, phase: Phase): Stage | undefined {
-  if (phase === 'preflighting') return 'scan';
+  // The spec baseline check is the deterministic spec validation, so it never runs the code baseline scan.
+  if (phase === 'preflighting') return profile.preflight === 'spec' ? 'validate' : 'scan';
   if (phase === 'triaging') return 'review';
   if (profile.amendments) {
     if (phase === 'amending') return 'research';

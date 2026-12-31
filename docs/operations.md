@@ -560,6 +560,16 @@ write access. Schedules and manual dispatches reconcile durable state but do not
 create a lifecycle from a pre-existing label. If an issue was labeled while the
 controller was disabled, remove the label and have a writer reapply it.
 
+The same label starts a `spec_change` lifecycle instead of delivery only in
+spec mode: the policy has a `policy.spec` section and, for a target, the
+registry entry has `spec: true`. The committed policy has no `policy.spec`
+section, so every intake starts delivery. Do not add the section to the live
+policy until the spec writing lifecycle exists. The controller records the kind
+once, at intake, and later policy changes do not alter it. When the policy
+defines a build label, an issue that carries both labels gets one refusal
+comment and no lifecycle. Remove one label, and then have a writer apply the
+wanted label again. The build label alone starts nothing.
+
 ## 5. Run a Bounded Pilot
 
 Use a small change with explicit acceptance criteria in an allowed application
@@ -1063,7 +1073,8 @@ controller keeps them when it adopts a trusted revision that changes no
 protected path, at approval or between jobs. A new base commit, such as after
 an amendment integration, and the new trusted revision of `/sdlc amend` remove
 them. Intake, approval against a moved base, and `/sdlc revise` run a baseline
-preflight that measures them again.
+preflight that measures them again. A spec baseline preflight measures no
+coverage.
 
 ## Documentation Edits
 
@@ -1156,8 +1167,11 @@ The controller does not add either field to existing records.
 The optional `policy.spec` section does not change the delivery limits.
 Build limits cannot exceed 100 requirements in scope, 12 tasks, 100 jobs,
 60 files, or 1,000,000 bytes of changes. The build label must differ from
-`agentic-SDLC`. A target without `spec: true` does not opt in. These settings
-do not enable new intake events in this release.
+`agentic-SDLC`. A target without `spec: true` does not opt in. Spec mode
+changes only what a new intake starts: with `policy.spec`, the intake label of
+the control repository starts a `spec_change` lifecycle, and a target needs its
+flag as well. The controller keeps the kind of every existing record. The build
+label starts no lifecycle in this release.
 
 The controller writes `schemaVersion: 2`. Its shared loader accepts valid
 version-1 records with or without `spend`, validates their complete structure,
@@ -1604,7 +1618,10 @@ through a reviewed maintainer decision that records that tradeoff.
 `policy.preflight` is enabled in this repository. New intake and full revisions
 scan the current baseline before research. A baseline preflight also measures
 the baseline's coverage for agents; see
-[Test Design and Coverage](#test-design-and-coverage). Newly declared vendored dependencies
+[Test Design and Coverage](#test-design-and-coverage). For a `spec_change`
+lifecycle, the same switch runs the spec baseline check instead, with no code
+scan and no coverage measurement; see [Blocked Spec Baseline](#blocked-spec-baseline).
+Newly declared vendored dependencies
 are staged in disposable scanner workspaces before feature implementation.
 Only exact public npm package versions and `package/` archive members are
 supported. Each file has an approved path, SHA-256 and runtime/types/license
@@ -1850,3 +1867,27 @@ every gate runs again.
   the generic failed-check blocker.
 7. Repair the code or add tests. Do not lower thresholds, change the coverage
   policy, add coverage-ignore hints, or remove existing tests.
+
+### Blocked Spec Baseline
+
+A `spec_change` lifecycle checks the default branch before research when
+`policy.preflight` is on. The check is the deterministic `spec-check` in a
+`validate` job with the purpose `baseline_preflight`. It runs no agent, no code
+scan, and no coverage measurement. A failure blocks the lifecycle with a
+`spec_baseline_defect`, and the state keeps `resumePhase` at `preflighting`.
+
+1. Read the recovery comment. Its summary names the first five failed rules and
+  paths, for example `missing-constitution .specify/memory/constitution.md:1`,
+  and the number of other failures. The `sdlc-spec-failure` artifact of the
+  linked run lists up to 20 rules, paths, and lines. The result job rebuilds the
+  blocker from these fields and takes no other text from the file.
+2. Repair the named rule on the default branch through a reviewed change. The
+  policy protects the `.specify/` paths, so an agent cannot repair them. Do not
+  skip the check or weaken its rules.
+3. After the merge, post a new standalone `/sdlc revise <feedback>` comment. The
+  full revision snapshots the repaired default branch and runs the spec
+  baseline check again before research.
+4. A failure with no named rule keeps the generic failed-check blocker, which
+  follows the normal recovery rules. This includes a base commit that the check
+  cannot read, and an artifact that is missing, invalid, or larger than 16,000
+  characters. Inspect the `spec` step of the linked run.

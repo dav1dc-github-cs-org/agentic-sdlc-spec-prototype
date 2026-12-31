@@ -3,7 +3,7 @@ import { Controller } from './controller.ts';
 import { parseIntakeEvent, type Intake, type Policy } from './contracts.ts';
 import { GitHub } from './github.ts';
 import { pollReceipts } from './receipts.ts';
-import { parseRunTitle, type Registry, type Target } from './targets.ts';
+import { parseRunTitle, targetSpecEnabled, type Registry, type Target } from './targets.ts';
 
 export interface ReconcileOptions {
   repository: string;
@@ -68,7 +68,8 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
         { id: target.id, repository: target.repository, api });
       // Receipts persist target issue text into control-plane state, so identity and exposure are proven first.
       await github.verifyTarget();
-      const controller = new Controller(github, policy, options.clock);
+      // A target starts spec lifecycles only when its registry entry opts in; a missing flag is off.
+      const controller = new Controller(github, policy, options.clock, targetSpecEnabled(target));
       const ticked = new Set<number>();
       // Issue numbers repeat across repositories, so only this target's receipts and records select its issues.
       if (!issues) {
@@ -104,9 +105,9 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
     return reconcileTarget(target, issue ? [issue] : undefined);
   }
 
-  const intake = parseIntakeEvent(event, policy.label);
-  const selected = options.issue || intake?.issueNumber || event.issue?.number || run?.issue;
   const controller = new Controller(self, policy, options.clock);
+  const intake = parseIntakeEvent(event, policy, controller.specMode);
+  const selected = options.issue || intake?.issueNumber || event.issue?.number || run?.issue;
   let ok = true;
   for (const number of selected ? [selection(selected, 'issue number')] : await self.activeIssues()) {
     ok = await tick(controller, number, undefined, intake?.issueNumber === number ? intake : undefined) && ok;

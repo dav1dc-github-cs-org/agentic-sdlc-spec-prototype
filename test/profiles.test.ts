@@ -7,7 +7,7 @@ import { parse } from 'yaml';
 import { phaseSchema, stageSchema } from '../src/contracts.ts';
 import { approvePlan, makePlan, type Phase } from '../src/domain.ts';
 import { assertPublishable, createLifecycle, nextPublicationPhase, startJob, type Evidence } from '../src/lifecycle.ts';
-import { afterGate, afterTasks, lifecycleKinds, profileFor, stageForPhase, stagePhases, type Stage } from '../src/profiles.ts';
+import { afterGate, afterTasks, checkJobs, lifecycleKinds, profileFor, stageForPhase, stagePhases, type Stage } from '../src/profiles.ts';
 import { readPersona } from '../src/worker.ts';
 
 const delivery = profileFor();
@@ -88,6 +88,25 @@ test('registered profiles select the ordered work, synthesized steps, and exact 
       assert.throws(() => startJob(state, stage, state.approval!.at), /phase/);
     }
   }
+});
+
+test('the preflight stage follows the profile: the spec profile checks the spec and never scans code', () => {
+  for (const [kind, stage] of [['delivery', 'scan'], ['spec_change', 'validate'], ['build', 'scan']] as const) {
+    const profile = profileFor(kind);
+    assert.equal(stageForPhase(profile, 'preflighting'), stage);
+    assert.ok(profile.deterministic.includes(stage));
+  }
+  const spec = profileFor('spec_change');
+  // The preflight reuses the registered jobs of its stage, so it needs the spec check and neither CodeQL nor the scanners.
+  assert.deepEqual(checkJobs(spec, 'validate', false), { required: ['prepare', 'tests'], jobs: ['prepare', 'spec-check'] });
+  assert.deepEqual(checkJobs(spec, 'validate', true).required, ['source', 'prepare', 'tests']);
+  assert.ok(checkJobs(delivery, 'scan', false).required.includes('codeql'));
+  const state = createLifecycle(123, 'writer', 'Request', 'a'.repeat(40), 'main', 'a'.repeat(40), undefined, 'spec_change');
+  state.phase = 'preflighting';
+  state.preflight = { kind: 'baseline', sourceSha: state.headSha, resumePhase: 'researching' };
+  assert.throws(() => startJob(state, 'scan', '2026-09-08T12:00:00Z'), /Stage does not match lifecycle phase/);
+  const job = startJob(state, 'validate', '2026-09-08T12:00:00Z');
+  assert.deepEqual([job.purpose, job.stage, job.probeSha, job.inputSha], ['baseline_preflight', 'validate', state.headSha, state.headSha]);
 });
 
 test('workflow choices cover the profiles and check jobs use the registered selection', () => {

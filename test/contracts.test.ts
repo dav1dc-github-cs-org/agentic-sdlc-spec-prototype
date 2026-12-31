@@ -162,7 +162,7 @@ test('worker proposals cannot supply hashes, and report extensions require the r
       branch: branchFor('spec_change', 12, 1) };
     enterPreflight(state, 'baseline', 'researching');
     const at = '2026-09-08T12:00:00Z';
-    const job = startJob(state, 'scan', at);
+    const job = startJob(state, 'validate', at);
     assert.equal(routeRecovery(state, job, report, policy, [], at).action, 'reject');
     assert.equal(state.phase, 'blocked');
   }

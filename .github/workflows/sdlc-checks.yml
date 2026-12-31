@@ -90,6 +90,7 @@ jobs:
       base_sha: ${{ steps.context.outputs.base_sha }}
       scan_sha: ${{ steps.context.outputs.scan_sha }}
       measure_baseline: ${{ steps.context.outputs.measure_baseline }}
+      baseline_preflight: ${{ steps.context.outputs.baseline_preflight }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -395,11 +396,20 @@ jobs:
         run: node control/src/worker.ts spec-check --source source --baseline baseline --base "$BASE_SHA"
         env:
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+          SDLC_SPEC_FAILURE: ${{ runner.temp }}/spec-failure.json
       - name: Require the selected validator to have run
         if: >-
           success() && !(needs.prepare.outputs.validation == 'tests' && steps.suite.outcome == 'success' ||
           needs.prepare.outputs.validation == 'spec-check' && steps.spec.outcome == 'success')
         run: exit 1
+      # Only a baseline preflight reports the rule and path of a failed check as a defect of the default branch.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        if: failure() && steps.spec.outcome == 'failure' && needs.prepare.outputs.baseline_preflight == 'true'
+        with:
+          name: sdlc-spec-failure
+          path: ${{ runner.temp }}/spec-failure.json
+          if-no-files-found: ignore
+          retention-days: 14
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         if: always() && needs.prepare.outputs.validation == 'tests'
         with:
@@ -454,6 +464,14 @@ jobs:
           pattern: sdlc-audit-failure
           path: ${{ runner.temp }}/sdlc-audit
           merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        if: >-
+          !cancelled() && needs.tests.result == 'failure' && needs.prepare.outputs.validation == 'spec-check' &&
+          needs.prepare.outputs.baseline_preflight == 'true'
+        with:
+          pattern: sdlc-spec-failure
+          path: ${{ runner.temp }}/sdlc-spec
+          merge-multiple: true
       - name: Produce the machine-verified result
         run: node src/worker.ts checks
         env:
@@ -464,6 +482,7 @@ jobs:
           SDLC_TARGET_ID: ${{ inputs.target_id }}
           SDLC_CHECK_RESULTS: ${{ toJSON(needs) }}
           SDLC_AUDIT_OUTPUTS: ${{ runner.temp }}/sdlc-audit/audit-outputs.json
+          SDLC_SPEC_FAILURE: ${{ runner.temp }}/sdlc-spec/spec-failure.json
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: sdlc-result

@@ -9,6 +9,7 @@ import { validateDependencyChanges } from './dependencies.ts';
 import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
   type FeedbackThread, type Policy, type Report } from './contracts.ts';
 import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
+import { intakeDecision, labelPresence, resolveSpecMode } from './intake.ts';
 import { activeDecisions, assertPublishable, formatObservedModels, validBranch, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
 import { RetryablePlatformError, type Baseline, type Comment, type Issue, type Platform, type RecordState, type Run } from './controller.ts';
 import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
@@ -139,9 +140,9 @@ export class GitHub implements Platform {
     const { data } = await this.api.issues.get({ ...this.scope, issue_number: number });
     if (data.pull_request) throw new Error('Pull request comments are not issue commands');
     if (!data.user?.login) throw new Error('Issue author is unavailable');
+    const present = labelPresence(data.labels.map(label => typeof label === 'string' ? label : label.name ?? ''), this.policy);
     return { number, title: data.title, body: data.body ?? '', author: data.user.login,
-      open: data.state === 'open', labeled: data.labels.some(label =>
-        typeof label === 'string' ? label === this.policy.label : label.name === this.policy.label) };
+      open: data.state === 'open', labeled: present.delivery, ...this.policy.spec ? { buildLabeled: present.build } : {} };
   }
 
   private async fetchComments(number: number) {
@@ -451,10 +452,22 @@ export class GitHub implements Platform {
     }
     // Foreign intake arrives only through authenticated receipts, so a label alone never starts work there.
     if (this.target) return [...numbers].sort((first, second) => first - second);
-    const labeled = await this.api.paginate(this.api.issues.listForRepo, {
-      ...this.scope, state: 'open', labels: this.policy.label, per_page: 100,
-    });
-    for (const issue of labeled) if (!issue.pull_request) numbers.add(issue.number);
+    // Discovery only keeps lifecycles moving: the shared label mapping decides which labeled issues are listed, and
+    // a listed issue still starts nothing without an authorized intake event.
+    const specMode = resolveSpecMode(this.policy, true);
+    const queried = this.policy.spec ? [this.policy.label, this.policy.spec.build.label] : [this.policy.label];
+    for (const label of queried) {
+      const labeled = await this.api.paginate(this.api.issues.listForRepo, {
+        ...this.scope, state: 'open', labels: label, per_page: 100,
+      });
+      for (const issue of labeled) {
+        // The query proves its own label; the listed labels add the other one.
+        const names = [label, ...(issue.labels ?? []).map(item => typeof item === 'string' ? item : item.name ?? '')];
+        if (!issue.pull_request && intakeDecision(labelPresence(names, this.policy), specMode).action !== 'ignore') {
+          numbers.add(issue.number);
+        }
+      }
+    }
     return [...numbers].sort((first, second) => first - second);
   }
 
@@ -516,7 +529,9 @@ export class GitHub implements Platform {
   async dispatch(job: Job, state: Lifecycle): Promise<void> {
     if (!this.ownsState(state)) throw new Error('State identity mismatch');
     const profile = profileFor(state.kind);
-    if (profile.kind === 'spec_change' && profile.publication.some(stage => stage === job.stage)) {
+    // The spec baseline preflight checks the default branch, not a candidate, so only a candidate gate checks the tree diff.
+    if (profile.kind === 'spec_change' && job.purpose !== 'baseline_preflight' &&
+        profile.publication.some(stage => stage === job.stage)) {
       if (job.inputSha !== state.headSha) throw new Error('Spec gate source changed');
       await this.checkSpecCandidate(state);
     }

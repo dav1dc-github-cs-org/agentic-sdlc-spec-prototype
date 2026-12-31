@@ -267,6 +267,12 @@ entry to `.github/sdlc/targets.json` in your checkout:
 The entry records the numeric repository ID, so a renamed or recreated
 repository cannot inherit the registration.
 
+The script adds no `spec` field. A missing flag means `false`, so the target
+starts only delivery lifecycles. A reviewed registry change can add
+`"spec": true`. The target then starts `spec_change` lifecycles, but only while
+the policy has a `policy.spec` section. The committed policy has none. Existing
+lifecycles keep their kind when the flag changes.
+
 ## 5. Merge Both Changes
 
 1. **Target pull request.** Review and merge it in the target without editing

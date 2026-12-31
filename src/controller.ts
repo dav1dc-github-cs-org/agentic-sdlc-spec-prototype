@@ -15,6 +15,7 @@ import {
   type Task,
 } from './lifecycle.ts';
 import { afterGate, afterTasks, isCheck, profileFor, stageForPhase } from './profiles.ts';
+import { intakeDecision, refusalText, resolveSpecMode } from './intake.ts';
 
 export interface Issue {
   number: number;
@@ -22,7 +23,10 @@ export interface Issue {
   body: string;
   author: string;
   open: boolean;
+  // The delivery label, which keeps a delivery or spec-change lifecycle alive.
   labeled: boolean;
+  // The build label; set only when the policy configures spec mode.
+  buildLabeled?: boolean;
 }
 export interface Comment { id: number; body: string; actor: string; human: boolean; createdAt: string }
 export interface Run { id: number; status: string; conclusion: string | null; url: string }
@@ -103,11 +107,16 @@ export class Controller {
   readonly platform: Platform;
   readonly policy: Policy;
   readonly clock: () => Date;
+  // Whether new intakes in this repository start spec lifecycles. It never changes the kind of an existing record.
+  readonly specMode: boolean;
 
-  constructor(platform: Platform, policy: Policy, clock = () => new Date()) {
+  // `specRepository` says that this repository qualifies for spec mode: the control repository, or a registered target
+  // whose entry has `spec: true`. A target controller built without it never starts spec lifecycles.
+  constructor(platform: Platform, policy: Policy, clock = () => new Date(), specRepository = !platform.target) {
     this.platform = platform;
     this.policy = policy;
     this.clock = clock;
+    this.specMode = resolveSpecMode(policy, specRepository);
   }
 
   async tick(number: number, intake?: Intake): Promise<void> {
@@ -117,11 +126,21 @@ export class Controller {
     if (record && quiescent(record.state)) return;
     const issue = await this.platform.issue(number);
     if (!record) {
-      if (!intake || intake.issueNumber !== number || !issue.open || !issue.labeled ||
+      if (!intake || intake.issueNumber !== number || !issue.open) return;
+      const decision = intakeDecision({ delivery: issue.labeled, build: this.policy.spec !== undefined && issue.buildLabeled === true },
+        this.specMode);
+      // The build lifecycle is started by its own intake task, so the build label creates no state here.
+      if (decision.action === 'ignore' || decision.action === 'build' ||
           issue.author.toLowerCase() !== intake.requester.toLowerCase() || !await this.platform.canWrite(intake.actor)) return;
+      if (decision.action === 'refuse') {
+        // One idempotent comment names the conflict; no state exists, so a later single label starts normally.
+        await this.platform.comment(number, 'intake-refused', refusalText(this.policy.label, this.policy.spec!.build.label));
+        return;
+      }
       const baseline = await this.platform.baseline();
       record = { state: createLifecycle(number, intake.requester,
-        this.requestText(intake.title, intake.body), baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target) };
+        this.requestText(intake.title, intake.body), baseline.sha, baseline.branch, controlRevision(baseline), this.platform.target,
+        decision.kind) };
       if (this.policy.preflight) enterPreflight(record.state, 'baseline', 'researching');
       await this.platform.save(record);
     }
@@ -1160,6 +1179,8 @@ export class Controller {
       `\n\nProposed repair permissions and pinned dependencies (included in the plan hash):\n\n\`\`\`json\n${JSON.stringify(plan.policy, null, 2)}\n\`\`\`` : '';
     const profile = profileFor(state.kind);
     const amendment = profile.amendments ? state.amendment : undefined;
+    // A delivery lifecycle keeps its original text; every other kind is named.
+    const kindLine = state.kind ? `Kind: **${state.kind}**\n\n` : '';
     for (const recovery of state.recoveries ?? []) if (profile.amendments && recovery.maintenance) {
       await this.platform.comment(state.issueNumber, `maintenance:${recovery.id}`,
         `## Proposed baseline repair ${recovery.id}\n\n${recovery.maintenance.summary}\n\n` +
@@ -1181,12 +1202,12 @@ export class Controller {
     }
     if (state.phase === 'awaiting_approval' && state.plan) {
       await this.platform.comment(state.issueNumber, `plan:${state.plan.hash}`,
-        `## Proposed plan v${state.plan.version}\n\n${state.plan.body}${permissionText(state.plan)}\n\nPlan hash: \`${state.plan.hash}\`\n\n` +
+        `## Proposed plan v${state.plan.version}\n\n${kindLine}${state.plan.body}${permissionText(state.plan)}\n\nPlan hash: \`${state.plan.hash}\`\n\n` +
         `${profile.writerOnly ? `Repository writers (requested by @${state.build!.requestedBy})` : `@${state.requester}`}: ` +
         `approve with \`/sdlc approve v${state.plan.version}\` or request changes with \`/sdlc revise <feedback>\`.`);
     }
     await this.platform.comment(state.issueNumber, 'status',
-      `## Agentic SDLC\n\nState: **${state.phase}**\n\n` +
+      `## Agentic SDLC\n\nState: **${state.phase}**\n\n${kindLine}` +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
       (state.retention && state.retention.version === state.plan?.version
