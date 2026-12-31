@@ -79,7 +79,7 @@ jobs:
           repositories: ${{ inputs.target_name }}
           permission-contents: read
       - id: source
-        name: Fetch the registered commits without executing target code
+        name: Bind registered commits, test paths and any target spec snapshot without executing target code
         run: node src/worker.ts source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,7 +96,9 @@ jobs:
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: sdlc-source
-          path: .sdlc-source/
+          path: |
+            .sdlc-source/manifest.json
+            .sdlc-source/source.bundle
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 1

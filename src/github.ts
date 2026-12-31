@@ -2,7 +2,7 @@ import { Octokit } from '@octokit/rest';
 import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
 import { digest } from './domain.ts';
-import { changeAuthority, isBuildManifest, isProtectedPath, isTestPath, maintenanceForbidden, mergeSnapshots,
+import { baselineTestPaths, changeAuthority, isBuildManifest, isProtectedPath, isTestPath, maintenanceForbidden, mergeSnapshots,
   validateChanges, validateSpecCandidate } from './changes.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
@@ -260,7 +260,11 @@ export class GitHub implements Platform {
   }
 
   async baselineTests(state: Lifecycle): Promise<string[]> {
-    return [...(await this.tree(state.baseSha)).files.keys()].filter(path => isTestPath(path, this.policy)).sort();
+    return baselineTestPaths(await this.sourceFiles(state.baseSha), this.policy);
+  }
+
+  async sourceFiles(sha: string) {
+    return (await this.tree(sha)).files;
   }
 
   private async integrationTree(state: Lifecycle) {
@@ -657,7 +661,7 @@ export class GitHub implements Platform {
     const sourceTree = source.files;
     const baselineTree = state.baseSha === job.inputSha ? sourceTree : (await this.tree(state.baseSha)).files;
     validateChanges(changes, job.stage, this.policy,
-      ...changeAuthority(state, [...baselineTree.keys()].filter(path => isTestPath(path, this.policy))));
+      ...changeAuthority(state, baselineTestPaths(baselineTree, this.policy)));
     const caseFolded = new Map<string, string[]>();
     for (const path of sourceTree.keys()) {
       const folded = path.toLowerCase();

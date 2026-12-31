@@ -572,7 +572,7 @@ sequenceDiagram
     HwActions->>HwActions: Validate and snapshot SDLC_AIC_CREDIT_LIMIT after activation
     end
     opt Registered target job
-    HwActions->>HwActions: Reader-zone source job checks target identity and exposure
+    HwActions->>HwActions: Reader checks target identity, exposure and any bound spec constitution
     HwActions->>HwArtifacts: Upload a bound manifest and bundle, or emit the integrate tree hash
     end
   HwActions-)HwWorker: Start expected workflow revision
@@ -838,6 +838,11 @@ with the base commit's worker and policy. It compares derived records with
 the published IDs and hashes from Git. It does not run candidate code,
 write files, or produce lifecycle gate evidence. See
 [Human spec edits](spec-driven.md#human-spec-edits).
+
+The [target check](../.github/sdlc/templates/sdlc-spec.yml) always checks
+the snapshot. It uses the control action at the registered receipt pin and
+the target PR or merge group base for published records. It needs only
+Contents read. It does not install or run target packages.
 
 The current checks include:
 
@@ -1788,7 +1793,9 @@ control-repository revision. Trusted-path comparisons use only control revisions
 and target default-branch movement is handled as baseline drift by approval,
 amendment, and maintenance checks. A target job's source manifest binds the
 target repository ID and name, issue, job, `controlSha`, the `source`, `base`,
-and `scan` commits, the bundle digest, and the baseline test paths. Each consumer
+and `scan` commits, the bundle digest, and the baseline test paths. Spec and
+build jobs also carry `specPaths`, `constitutionPaths` and `constitutionHash`.
+The three fields occur together. Delivery keeps the original manifest. Each consumer
 rejects a manifest that differs from its own registered job, so a bundle cannot
 be replayed into another job or target.
 
@@ -2020,7 +2027,7 @@ separate billing controls.
 
 ## Cross-Repository Intake
 
-A registered target repository holds no controller credentials. Its only SDLC
+A registered target repository holds no controller credentials. Its intake
 file is `.github/workflows/sdlc-intake.yml`, rendered from
 [the caller template](../.github/sdlc/templates/sdlc-intake.yml). On an
 `issues: labeled` event for either configured label, that caller runs the
@@ -2150,6 +2157,10 @@ sequenceDiagram
     alt Identity drifted or target less visible than this repository
     TeSource->>TeSource: Fail the job before reading any content
     else Target verified
+      opt Spec change or build
+      TeSource->>TeTarget: Read registered source and base trees and recheck the approved constitution against the current base
+      TeSource->>TeSource: Bind sorted paths and constitution hash or stop on drift
+      end
       alt Integrate stage
       TeSource->>TeTarget: Read the approved three-way trees through the API
       TeSource-->>TeWorker: Tree hash or conflict blocker for the result job
@@ -2176,6 +2187,15 @@ or system configuration, hooks, submodules, LFS smudging, or credential helper;
 the token travels as a per-URL header in the environment, never in arguments.
 Objects are checked during the fetch, and nothing is checked out. A repository
 over the 256 MiB limit fails instead of falling back to a shallow history.
+
+The Reader lists files at the registered source commit. It computes
+`constitutionHash` from target Git paths, types, modes and object IDs,
+including hidden `.specify/` entries and configured constitution paths.
+It compares source and base, then rechecks the target branch after approval
+or build freeze. A different constitution stops the job and requires
+`/sdlc revise`. A missing constitution at baseline preflight reaches the
+spec check so it can report `missing-constitution`. Preparation exposes
+verified metadata as `sourceSpec` in the worker context, not as write grants.
 
 Consumers verify the manifest against their own registered job and the bundle
 against its size and SHA-256 digest, then restore the commit they need into

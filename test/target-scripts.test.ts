@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import test, { beforeEach } from 'node:test';
+import { parse } from 'yaml';
+import lock from '../.specify/spec-kit.lock.json' with { type: 'json' };
 import { renderIntakeWorkflow } from '../src/receipts.ts';
 import { intakeTemplate, parseRegistry, registryPath, type Registry } from '../src/targets.ts';
 
@@ -123,6 +126,11 @@ function routes(published: Registry = registry()): Routes {
 function ready(published: Registry = registry(entry())): Routes {
   return {
     ...routes(published),
+    ...(published.targets.some(item => item.id === 2 && item.spec) ? specTrees({
+      ...Object.fromEntries(assets.map(path => [path, readFileSync(path, 'utf8')])),
+      [memory]: 'Human rules', [workflow]: specWorkflow, 'specs/.gitkeep': '', '.sdlc/.gitkeep': '',
+      [owners]: '/.specify/ @maintainer\n/specs/ @maintainer\n/.sdlc/ @maintainer\n',
+    }) : {}),
     [`GET repos/${control}/actions/permissions/access`]: { body: { access_level: 'organization' } },
     'GET user/installations/11/repositories': { body: { repositories: [{ id: 2 }] } },
     [`GET repos/${target}/labels/${label}`]: { body: { name: label } },
@@ -171,6 +179,128 @@ function run(script: string, args: string[], routeTable: Routes, initial: Regist
 function writeKeys(calls: Call[]): string[] {
   return calls.map(call => `${call.method} ${call.path}`);
 }
+
+const memory = '.specify/memory/constitution.md';
+const workflow = '.github/workflows/sdlc-spec.yml';
+const owners = '.github/CODEOWNERS';
+const specRegistry = registry(entry({ spec: true }));
+const specBase = 'c'.repeat(40);
+const treeSha = 'd'.repeat(40);
+const specBranch = `sdlc/spec-setup-${treeSha.slice(0, 12)}`;
+const assets = ['.specify/NOTICE.md', '.specify/spec-kit.lock.json', ...Object.keys(lock.files).map(path => `.specify/${path}`)];
+const specWorkflow = readFileSync('.github/sdlc/templates/sdlc-spec.yml', 'utf8')
+  .replace('__CONTROL_REPOSITORY__', control).replace('__RECEIPT_REF__', head);
+
+function specTrees(files: Record<string, string>): Routes {
+  const blob = (path: string, text: string) => {
+    const size = Buffer.byteLength(text);
+    return { path, type: 'blob', mode: '100644', size,
+      sha: createHash('sha1').update(`blob ${size}\0${text}`).digest('hex') };
+  };
+  const tree = (entries: object[]) => ({ body: { sha: older, truncated: false, tree: entries } });
+  const directories = [...new Set(Object.keys(files).map(path => path.split('/')[0]!))];
+  return {
+    [`GET repos/${control}/git/trees/${head}?recursive=1`]: tree([...assets,
+      '.github/actions/spec-check/action.yml', '.github/sdlc/templates/sdlc-spec.yml'].map(path => blob(path, readFileSync(path, 'utf8')))),
+    [`GET repos/${target}/git/trees/${specBase}?recursive=1`]: tree([
+      ...directories.map(path => ({ path, type: 'tree' })), ...Object.entries(files).map(([path, text]) => blob(path, text)),
+    ]),
+    [`GET repos/${target}/contents/${owners}?ref=${specBase}`]: content(files[owners] ?? ''),
+    [`POST repos/${target}/git/trees`]: { body: { sha: treeSha } },
+    [`POST repos/${target}/git/commits`]: { body: { sha: head } },
+    [`GET repos/${target}/pulls?state=open&head=${encodeURIComponent(`ctl-org:${specBranch}`)}&base=main`]: { body: [] },
+  };
+}
+
+function specRoutes(files: Record<string, string>): Routes {
+  return { ...ready(specRegistry), ...specTrees(files) };
+}
+
+test('spec setup proposes the complete pinned target tree once and preserves human files on retry', { skip }, t => {
+  const root = mkdtempSync(join(tmpdir(), 'sdlc-spec-setup-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = join(root, 'constitution.md');
+  writeFileSync(first, 'Rules for this application\n');
+  const args = ['--target', target, '--constitution', first, '--spec-owner', '@ctl-org/reviewers', '--apply'];
+  const table = specRoutes({ [owners]: '* @maintainer\n' });
+  const result = run(setupScript, args, table, specRegistry);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(result.before, result.after);
+  assert.match(result.stdout, /Human: write or approve/);
+  assert.match(result.stdout, /Administrator:.*require CI \/ Spec and code owner review/);
+  assert.deepEqual(writeKeys(result.writes), ['git/trees', 'git/commits', 'git/refs', 'pulls'].map(path => `POST repos/${target}/${path}`));
+  const [tree, commit, ref, pull] = result.writes.map(call => call.body);
+  assert.equal(tree?.base_tree, older);
+  assert.deepEqual(commit?.parents, [specBase]);
+  assert.equal(commit?.tree, treeSha);
+  assert.deepEqual(ref, { ref: `refs/heads/${specBranch}`, sha: head });
+  assert.equal(pull?.head, specBranch);
+  const files = Object.fromEntries((tree?.tree as { path: string; content: string }[]).map(file => [file.path, file.content]));
+  for (const path of assets) assert.equal(files[path], readFileSync(path, 'utf8'));
+  assert.equal(files[memory], 'Rules for this application\n');
+  assert.equal(files[owners], '* @maintainer\n\n/.specify/ @ctl-org/reviewers\n\n/specs/ @ctl-org/reviewers\n\n/.sdlc/ @ctl-org/reviewers\n');
+  assert.equal(files[workflow], specWorkflow);
+  assert.equal(files['specs/.gitkeep'], '');
+  assert.equal(files['.sdlc/.gitkeep'], '');
+  const job = parse(files[workflow]!);
+  assert.deepEqual(job.permissions, { contents: 'read' });
+  assert.deepEqual(Object.keys(job.on), ['pull_request', 'merge_group']);
+  assert.equal(job.jobs.spec.name, 'CI / Spec');
+  assert.equal(job.jobs.spec.steps[1].uses, `${control}/.github/actions/spec-check@${head}`);
+  assert.doesNotMatch(files[workflow]!, /secrets|token:|run:/);
+
+  // An interrupted attempt can leave a branch without its review PR.
+  table[`GET repos/${target}/git/ref/heads/${specBranch}`] = { body: { object: { sha: head } } };
+  table[`GET repos/${target}/git/commits/${head}`] = { body: { tree: { sha: treeSha }, parents: [{ sha: specBase }] } };
+  const retry = run(setupScript, args, table, specRegistry);
+  assert.equal(retry.status, 0, retry.stdout + retry.stderr);
+  assert.deepEqual(writeKeys(retry.writes), [`POST repos/${target}/git/trees`, `POST repos/${target}/pulls`]);
+  table[`GET repos/${target}/git/commits/${head}`] = { body: { tree: { sha: older }, parents: [{ sha: specBase }] } };
+  const stale = run(setupScript, args, table, specRegistry);
+  assert.equal(stale.status, 1);
+  assert.match(stale.stdout, /changed; review it manually/);
+  assert.deepEqual(writeKeys(stale.writes), [`POST repos/${target}/git/trees`]);
+  files[memory] = 'New human policy\n';
+  const merged = run(setupScript, args, specRoutes(files), specRegistry);
+  assert.equal(merged.status, 0, merged.stdout + merged.stderr);
+  assert.deepEqual(merged.writes, []);
+  assert.match(merged.stdout, /Keep the human-owned/);
+  const verified = run(verifyScript, ['--target', target], specRoutes(files), specRegistry);
+  assert.equal(verified.status, 0, verified.stdout + verified.stderr);
+  assert.deepEqual(verified.writes, []);
+  delete files[memory];
+  const missing = run(verifyScript, ['--target', target], specRoutes(files), specRegistry);
+  assert.equal(missing.status, 1, missing.stdout + missing.stderr);
+  assert.match(missing.stdout, /Missing \.specify\/memory\/constitution.md/);
+  assert.deepEqual(missing.writes, []);
+});
+
+test('spec setup fails closed for administration, missing human input and drift, and ignores opt-outs', { skip }, () => {
+  const args = ['--target', target, '--apply'];
+  const unregistered = run(setupScript, [...args, '--spec-owner', '@maintainer'], routes());
+  assert.equal(unregistered.status, 1);
+  assert.match(unregistered.stdout, /requires a registered target with spec: true/);
+  assert.deepEqual(unregistered.writes, []);
+  assert.equal(unregistered.after, unregistered.before);
+  const admin = run(setupScript, args, routes(specRegistry), specRegistry);
+  assert.equal(admin.status, 1);
+  assert.match(admin.stdout, /Administrator: set the Actions access/);
+  assert.match(admin.stdout, /Administrator: add .*Controller App/);
+  assert.deepEqual(admin.writes, []);
+  const drift = run(setupScript, args, specRoutes({ [workflow]: 'name: untrusted' }), specRegistry);
+  assert.equal(drift.status, 1, drift.stdout + drift.stderr);
+  assert.match(drift.stdout, /human must supply --constitution/);
+  assert.match(drift.stdout, /Supply --spec-owner/);
+  assert.match(drift.stdout, /sdlc-spec.yml differs/);
+  assert.deepEqual(drift.writes, []);
+  for (const script of [setupScript, verifyScript]) {
+    const off = registry(entry({ spec: false }));
+    const result = run(script, ['--target', target], ready(off), off);
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+    assert.equal(result.calls.some(call => call.path.includes('/git/trees/')), false);
+    assert.deepEqual(result.writes, []);
+  }
+});
 
 test('setup dry run only reads from GitHub and leaves the registry unchanged', { skip }, () => {
   const result = run(setupScript, ['--target', target], routes());
@@ -382,6 +512,7 @@ test('scripts reject invalid usage before calling GitHub', { skip }, () => {
 });
 
 test('setup scripts pass shellcheck', { skip: spawnSync('shellcheck', ['--version']).error ? 'shellcheck is not installed' : false }, () => {
-  const result = spawnSync('shellcheck', ['-x', setupScript, verifyScript, resolve('scripts/lib/sdlc-target.sh')], { encoding: 'utf8' });
+  const result = spawnSync('shellcheck', ['-x', setupScript, verifyScript, resolve('scripts/lib/sdlc-target.sh'),
+    resolve('scripts/lib/sdlc-target-spec.sh')], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stdout);
 });

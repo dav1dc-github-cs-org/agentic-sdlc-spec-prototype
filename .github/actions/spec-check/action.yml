@@ -1,0 +1,17 @@
+name: Check target specs
+description: Check the target snapshot with this pinned control revision and the event base
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      with:
+        node-version: '24'
+        package-manager-cache: false
+    - shell: bash
+      env:
+        BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+      run: |
+        [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] || exit 1
+        cd "$GITHUB_ACTION_PATH/../../.."
+        npm ci --ignore-scripts
+        npm run spec:check -- --source "$GITHUB_WORKSPACE/source" --base "$BASE"

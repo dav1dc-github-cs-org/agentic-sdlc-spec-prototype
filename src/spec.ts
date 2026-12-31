@@ -247,6 +247,8 @@ export function validateSpecSet(files: SpecFiles, policy: SpecPolicy,
       const at = text.search(marker);
       if (at >= 0) report(path, 'clarification', text.slice(0, at).split(/\r\n?|\n/).length);
     }
+    // Git cannot retain the empty directory before the first target feature.
+    if (path === 'specs/.gitkeep' && text === '') continue;
     if (/^specs\/changes\/issue-[1-9]\d*\.md$/.test(path)) continue;
     const match = featurePath.exec(path);
     if (!match) {

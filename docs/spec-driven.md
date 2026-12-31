@@ -130,6 +130,9 @@ are required. Only `research.md`, `data-model.md`, `quickstart.md`, and
 `contracts/**` are optional. Only `.md`, `.json`, `.yaml`, and `.yml` text
 files are permitted under `contracts/`. No other files, executable modes,
 or symbolic links are permitted. Use regular UTF-8 text files (mode `100644`).
+For [target setup](target-setup.md#prepare-a-target-for-spec-mode), Git keeps
+the empty directories with `specs/.gitkeep` and `.sdlc/.gitkeep`. The
+`specs/.gitkeep` file must be empty. It is not a feature artifact.
 There is no `tasks.md` and no global index. Changes to different features
 write different files.
 
@@ -954,12 +957,16 @@ separately. The default level is `publication` for checks and `draft` for
 derivation. `npm run spec:check -- --level draft` permits clarification
 markers during editing. Publication rejects them.
 
-`CI / Spec` uses the event base commit's tools and policy for changes to
+In the control repository, `CI / Spec` uses the event base commit's tools and policy for changes to
 `specs/**`, `.specify/**`, or `.sdlc/**`. It checks the proposed PR merge
 or merge group against that base. This catches conflicts between otherwise
 valid changes. A missing base commit fails the job. Check the whole
 snapshot again before each new spec change or build. See
 [branch protection](operations.md#3-protect-branches).
+
+In an opted-in target, `CI / Spec` checks every PR and merge group. It uses
+the pinned control action and the target event base for published records.
+See [target spec files](operations.md#target-spec-files).
 
 Jobs with separate checkouts use the same read-only check:
 

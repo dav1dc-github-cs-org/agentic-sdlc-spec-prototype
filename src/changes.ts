@@ -17,7 +17,7 @@ function matches(path: string, patterns: readonly string[]): boolean {
   return patterns.some(pattern => posix.matchesGlob(path.toLowerCase(), pattern.toLowerCase()));
 }
 
-function isConstitutionPath(path: string, policy: Policy): boolean {
+export function isConstitutionPath(path: string, policy: Policy): boolean {
   return /^\.specify(?:\/|$)/i.test(path) || matches(path, policy.spec?.constitutionPaths ?? []);
 }
 
@@ -134,6 +134,10 @@ export function assessChanges(changes: ProposedChange[], stage: Stage, policy: P
 
 export interface SnapshotEntry { sha?: string; mode?: string; type?: string }
 type Snapshot = ReadonlyMap<string, SnapshotEntry>;
+
+export function baselineTestPaths(files: Snapshot, policy: Policy): string[] {
+  return [...files.keys()].filter(path => isTestPath(path, policy)).sort();
+}
 
 export function constitutionHash(files: Snapshot, policy: Policy): string {
   const entries = [...files.keys()].filter(path => isConstitutionPath(path, policy)).sort().map(path => {

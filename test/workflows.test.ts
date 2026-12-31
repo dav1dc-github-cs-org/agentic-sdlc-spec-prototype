@@ -278,6 +278,38 @@ test('CI / Spec filters PR and merge group paths and checks the candidate with t
   assert.match(invalid.stderr, /clarification specs\/changes\/issue-1.md:1/);
 });
 
+test('the target CI / Spec action uses the pinned checker and rejects a missing constitution', t => {
+  const action = parse(readFileSync('.github/actions/spec-check/action.yml', 'utf8'));
+  const [setup, check] = action.runs.steps;
+  assert.match(setup.uses, /^actions\/setup-node@[a-f0-9]{40}$/);
+  assert.equal(check.env.BASE, read('ci.yml').jobs.spec.env.BASE);
+  const workspace = mkdtempSync(join(tmpdir(), 'sdlc-target-spec-ci-'));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const source = join(workspace, 'source');
+  const git = (...args: string[]) => execFileSync('git', ['-C', source, ...args], { encoding: 'utf8' }).trim();
+  mkdirSync(join(source, 'specs'), { recursive: true });
+  git('init', '--quiet');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Base', '--allow-empty');
+  writeFileSync(join(source, 'specs/.gitkeep'), '');
+  writeFileSync(join(source, 'package.json'), '{"scripts":{"spec:check":"exit 0"}}');
+  // Use the already installed dependencies. Do not install packages in the test.
+  assert.match(check.run, /\nnpm ci --ignore-scripts\n/);
+  const run = (base: string) => spawnSync('bash', ['-ec', check.run.replace('npm ci --ignore-scripts', ':')], {
+    cwd: workspace, encoding: 'utf8', env: { ...process.env, BASE: base, GITHUB_WORKSPACE: workspace,
+      GITHUB_ACTION_PATH: resolve('.github/actions/spec-check') },
+  });
+  const base = git('rev-parse', 'HEAD');
+  const missing = run(base);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /missing-constitution \.specify\/memory\/constitution.md:1/);
+  mkdirSync(join(source, '.specify/memory'), { recursive: true });
+  writeFileSync(join(source, '.specify/memory/constitution.md'), 'Rules');
+  assert.equal(run(base).status, 0);
+  assert.equal(run('').status, 1);
+  writeFileSync(join(source, 'specs/.gitkeep'), 'not empty');
+  assert.match(run(base).stderr, /layout specs\/\.gitkeep:1/);
+});
+
 test('manual workflows pin actions to immutable commits and never persist git credentials', () => {
   for (const name of ['ci.yml', 'sdlc-controller.yml', 'sdlc-checks.yml', 'sdlc-intake-receipt.yml', 'sdlc-source.yml']) {
     for (const job of Object.values(read(name).jobs) as { uses?: string; steps?: { uses?: string; with?: Record<string, unknown> }[] }[]) {
@@ -315,6 +347,7 @@ test('target read access stays in the Reader-zone source job and never reaches c
   assert.equal(worker.env!.SDLC_READER_TOKEN, '${{ steps.reader.outputs.token }}');
   assert.ok(steps.indexOf(token) < steps.indexOf(worker));
   assert.equal(steps.at(-1)!.with!.name, 'sdlc-source');
+  assert.equal(steps.at(-1)!.with!.path, '.sdlc-source/manifest.json\n.sdlc-source/source.bundle\n');
   // Declared once for callers and read once, by the token action.
   assert.equal((sourceText.match(/SDLC_READER_PRIVATE_KEY/g) ?? []).length, 2);
   assert.equal(sourceText.includes('SDLC_APP_PRIVATE_KEY'), false);

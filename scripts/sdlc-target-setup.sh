@@ -7,6 +7,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 # shellcheck source-path=SCRIPTDIR source=lib/sdlc-target.sh
 . "$ROOT/scripts/lib/sdlc-target.sh"
+# shellcheck source-path=SCRIPTDIR source=lib/sdlc-target-spec.sh
+. "$ROOT/scripts/lib/sdlc-target-spec.sh"
 
 usage() {
   cat <<'EOF'
@@ -25,6 +27,8 @@ Options:
   --enable              enable a registered target after verifying it end to end
   --disable             disable a registered target in the local registry, without calling GitHub
   --skip-apps           skip the App installation checks, for tokens that cannot list installations
+  --spec-owner @OWNER   target user or @ORG/TEAM for missing CODEOWNERS rules (spec: true only)
+  --constitution FILE   human-written first constitution for the target PR (never replaces one)
   --apply               make the changes
   -h, --help            show this help
 
@@ -32,6 +36,8 @@ Changes made with --apply: the Actions access level of a private or internal con
 target's App installation selection, the intake labels (build only in spec mode), a branch and pull request with the
 rendered intake caller, and the local registry file. Registry edits take effect only when merged into the
 control repository's default branch.
+For spec: true, an administrator sets access and selects App installations manually.
+Setup proposes missing spec files in a separate target pull request. It never sets the spec flag.
 
 Exit status: 0 when ready, 1 when a check failed, 2 on a usage error.
 EOF
@@ -48,6 +54,10 @@ while [ $# -gt 0 ]; do
     --enable) ENABLE=1 ;;
     --disable) DISABLE=1 ;;
     --skip-apps) SKIP_APPS=1 ;;
+    --spec-owner | --constitution)
+      [ $# -ge 2 ] && [ -n "$2" ] || die "$1 needs a value"
+      if [ "$1" = --spec-owner ]; then SPEC_OWNER=$2; else CONSTITUTION=$2; fi
+      shift ;;
     --receipt-ref)
       [ $# -ge 2 ] || die "$1 needs a value"
       REF_ARG=$2
@@ -62,6 +72,9 @@ while [ $# -gt 0 ]; do
 done
 
 [ $((ENABLE + DISABLE)) -le 1 ] || die '--enable and --disable are exclusive'
+if [ -n "$SPEC_OWNER$CONSTITUTION" ]; then
+  [ $((ENABLE + DISABLE)) -eq 0 ] || die 'spec files cannot be installed with --enable or --disable'
+fi
 if [ -n "$REF_ARG" ]; then
   [ $((ENABLE + DISABLE)) -eq 0 ] || die '--receipt-ref cannot be combined with --enable or --disable'
   [ "$REF_ARG" = default ] || [[ $REF_ARG =~ $SHA_PATTERN ]] || die '--receipt-ref must be a full lowercase commit SHA or "default"'
@@ -94,6 +107,7 @@ validate_common "$ROOT"
 load_control "$CONTROL_ARG"
 load_target "$TARGET_ARG"
 registry_lookup
+[ "$SPEC" = 1 ] || [ -z "$SPEC_OWNER$CONSTITUTION" ] || abort 'Spec setup requires a registered target with spec: true'
 print_header
 
 if [ "$REF_ARG" = default ]; then
@@ -111,6 +125,7 @@ if [ "$ENABLE" = 1 ]; then
   [ -n "$ENTRY" ] || abort "$TARGET is not in $REGISTRY; run this script without --enable first and merge the registry change"
   SDLC_MODE=verify
   run_checks "$REF"
+  check_spec "$REF"
   section 'Registry'
   check_published_entry
   if [ "$FAILS" -gt 0 ]; then
@@ -174,11 +189,18 @@ run_pass() { # MODE
   WARNS=0
   CHANGES=0
   run_checks "$REF"
+  check_spec "$REF"
   check_registry
 }
 
 next_steps() {
   section 'Next steps'
+  if [ "$SPEC" = 1 ]; then
+    say "  1. Review and merge any caller and spec setup pull requests in $TARGET. A human must approve the constitution."
+    say '  2. Confirm owner access and administrator settings. Verify the target before merging any registry change.'
+    say "  3. Run scripts/sdlc-target-verify.sh --target $TARGET again after merge. Obtain separate approval before enablement."
+    return
+  fi
   say "  1. Review and merge the intake caller pull request in $TARGET${CALLER_PR:+ ($CALLER_PR)} without editing the file."
   say "  2. Commit $REGISTRY_FILE in a pull request to $CONTROL and merge it after review."
   say "  3. Run scripts/sdlc-target-verify.sh --target $TARGET once both have merged."

@@ -4,10 +4,13 @@ import { closeSync, constants, fstatSync, mkdirSync, mkdtempSync, openSync, read
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { z } from 'zod';
-import { isTestPath } from './changes.ts';
-import { shaSchema, targetRefSchema, type Policy } from './contracts.ts';
+import { assertSourceConstitution, baselineTestPaths, constitutionHash, isConstitutionPath, isReservedForSpec, isSafePath, isTestPath,
+  type SnapshotEntry } from './changes.ts';
+import { shaSchema, sortedUnique, targetRefSchema, type Policy } from './contracts.ts';
+import { resolveSpecMode } from './intake.ts';
 import type { Lifecycle, TargetRef } from './lifecycle.ts';
-import { loadRegistry, sameRepository } from './targets.ts';
+import { constitutionPath } from './spec.ts';
+import { loadRegistry, sameRepository, targetSpecEnabled } from './targets.ts';
 
 // A foreign target's code reaches candidate jobs only as a digest-pinned bundle, never through a token-bearing checkout.
 export const sourceDirectory = '.sdlc-source';
@@ -20,7 +23,9 @@ const commitNames = ['source', 'base', 'scan'] as const;
 const commitsSchema = z.object({ source: shaSchema, base: shaSchema, scan: shaSchema }).strict();
 export type Commits = z.infer<typeof commitsSchema>;
 
-export const manifestSchema = z.object({
+const paths = z.array(z.string().min(1).max(4096)).max(100_000);
+const sourcePaths = paths.refine(sortedUnique).refine(list => list.every(isSafePath));
+const legacyManifest = z.object({
   schemaVersion: z.literal(1),
   target: targetRefSchema,
   issue: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
@@ -28,9 +33,39 @@ export const manifestSchema = z.object({
   controlSha: shaSchema,
   commits: commitsSchema,
   bundle: z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/), bytes: z.number().int().positive().max(maxBundleBytes) }).strict().nullable(),
-  baselineTests: z.array(z.string().min(1).max(4096)).max(100_000),
+  baselineTests: paths,
 }).strict();
+export const manifestSchema = z.union([legacyManifest, legacyManifest.extend({
+  specPaths: sourcePaths, constitutionPaths: sourcePaths, constitutionHash: z.string().regex(/^[a-f0-9]{64}$/),
+})]);
 export type Manifest = z.infer<typeof manifestSchema>;
+
+type Tree = ReadonlyMap<string, SnapshotEntry>;
+
+export async function sourceMetadata(state: Lifecycle, policy: Policy, specEnabled: boolean, reader: {
+  sourceFiles(sha: string): Promise<Tree>; head(branch: string): Promise<string>;
+}) {
+  if (state.kind && !resolveSpecMode(policy, specEnabled)) throw new Error('Target spec mode is not enabled');
+  const base = await reader.sourceFiles(state.baseSha);
+  const baselineTests = baselineTestPaths(base, policy);
+  if (!state.kind) return { baselineTests };
+  const source = state.headSha === state.baseSha ? base : await reader.sourceFiles(state.headSha);
+  if (base !== source) assertSourceConstitution(base, source, policy);
+  if (state.approval || state.build) {
+    const current = await reader.head(state.baseBranch);
+    if (current !== state.baseSha) assertSourceConstitution(base, await reader.sourceFiles(current), policy);
+  }
+  const hash = constitutionHash(source, policy);
+  if (state.build && state.build.constitutionHash !== hash) throw new Error('The frozen constitution changed; use /sdlc revise');
+  // Let baseline preflight report the precise missing-constitution defect through the spec check.
+  if (state.job?.purpose !== 'baseline_preflight' && source.get(constitutionPath)?.mode !== '100644') {
+    throw new Error('Missing or invalid target constitution');
+  }
+  const files = [...source].filter(([, entry]) => entry.type !== 'tree').map(([path]) => path).sort();
+  return { baselineTests, constitutionHash: hash,
+    specPaths: files.filter(path => isReservedForSpec(path, policy) && !isConstitutionPath(path, policy)),
+    constitutionPaths: files.filter(path => isConstitutionPath(path, policy)) };
+}
 
 export function sourceCommits(state: Lifecycle): Commits {
   const job = state.job;
@@ -129,6 +164,7 @@ export function readManifest(directory: string): Manifest {
 
 export function verifyManifest(manifest: Manifest, expected: {
   target: TargetRef; issue: number; job: string; controlSha: string; commits: Commits;
+  kind?: Lifecycle['kind']; constitutionHash?: string; preflight?: boolean;
 }, policy: Policy): string[] {
   if (manifest.target.id !== expected.target.id || !sameRepository(manifest.target.repository, expected.target.repository) ||
       manifest.issue !== expected.issue || manifest.job !== expected.job || manifest.controlSha !== expected.controlSha ||
@@ -139,6 +175,14 @@ export function verifyManifest(manifest: Manifest, expected: {
   if (tests.some((path, index) => !isTestPath(path, policy) || index > 0 && tests[index - 1]! >= path)) {
     throw new Error('Source manifest baseline tests are invalid');
   }
+  if ('constitutionHash' in manifest) {
+    if (!expected.kind || !policy.spec || expected.constitutionHash && expected.constitutionHash !== manifest.constitutionHash ||
+        !expected.preflight && !manifest.constitutionPaths.includes(constitutionPath) ||
+        manifest.constitutionPaths.some(path => !isConstitutionPath(path, policy)) ||
+        manifest.specPaths.some(path => !isReservedForSpec(path, policy) || isConstitutionPath(path, policy))) {
+      throw new Error('Source manifest spec metadata does not match this job');
+    }
+  } else if (expected.kind) throw new Error('Source manifest lacks spec metadata');
   return tests;
 }
 
@@ -166,7 +210,7 @@ export function materialize(options: { directory: string; destination: string; s
   git([...repository, 'remote', 'add', 'origin', bundle], env);
 }
 
-export function workerTarget(env: NodeJS.ProcessEnv, registry: string): TargetRef | undefined {
+export function workerTarget(env: NodeJS.ProcessEnv, registry: string): (TargetRef & { spec?: true }) | undefined {
   const id = env.SDLC_TARGET_ID ?? '';
   const owner = env.SDLC_TARGET_OWNER ?? '';
   const name = env.SDLC_TARGET_NAME ?? '';
@@ -178,5 +222,5 @@ export function workerTarget(env: NodeJS.ProcessEnv, registry: string): TargetRe
   if (!entry?.enabled || !sameRepository(entry.repository, requested.repository)) {
     throw new Error('The dispatched target is not an enabled registered target');
   }
-  return { id: entry.id, repository: entry.repository };
+  return { id: entry.id, repository: entry.repository, ...(targetSpecEnabled(entry) ? { spec: true } : {}) };
 }
