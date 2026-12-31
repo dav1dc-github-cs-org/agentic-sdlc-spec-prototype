@@ -52,9 +52,6 @@ The alternatives in the third column are not part of this release.
 The layout is compatible with [GitHub Spec Kit](https://github.com/github/spec-kit).
 The controller does not run the `specify` CLI or the upstream branch and
 numbering scripts. It uses the protected templates and prompts as references.
-`.specify/spec-kit.lock.json` records the release, source commit, upstream
-and adapted SHA-256 hashes, and adaptation notes. Retain the license and
-the upgrade procedure in `.specify/NOTICE.md` with the snapshot.
 
 | Spec Kit command or artifact | Controller equivalent |
 | --- | --- |
@@ -74,6 +71,30 @@ Here the analyze review covers the spec and plan only, against the constitution.
 Build `decompose` and build review check consistency between spec, tasks,
 and code. The [living spec](https://github.github.io/spec-kit/how-to/persisting-specs.html)
 can lose rationale during rewriting. Keep the plan and change records for that reason.
+
+### Templates and prompts
+
+The [spec template](../.specify/templates/spec-template.md) puts each
+[acceptance scenario under its requirement](#requirement-block). The
+[plan template](../.specify/templates/plan-template.md) records the design
+and explains the [test annotations](#test-annotations). Replace the example
+ID in both files with the same controller-assigned ID.
+
+Use the [requirements checklist](../.specify/templates/requirements-checklist.md)
+for review only. It comes from the upstream `specify` prompt. Do not add a
+checklist file to a feature. The [five prompts](../.specify/prompts/) are
+reference text for research, planning and review, not commands to execute.
+
+The [constitution template](../.specify/templates/constitution-template.md)
+is part of the snapshot. The [project constitution](../.specify/memory/constitution.md)
+requires separate human review. A template upgrade must not replace it.
+
+The [lock file](../.specify/spec-kit.lock.json) pins Spec Kit v1.5.1 and its
+source commit. It records the upstream and adapted SHA-256 hashes and the
+changes to each file. These hashes cover exact bytes, not normalized spec
+text. The [offline test](../test/spec-kit.test.ts) checks the local files.
+For upgrades, follow the [notice](../.specify/NOTICE.md) and retain the
+[MIT license](../.specify/LICENSE).
 
 ## Formats
 
