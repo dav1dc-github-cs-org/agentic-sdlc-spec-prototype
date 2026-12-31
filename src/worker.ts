@@ -15,8 +15,8 @@ import { GitHub } from './github.ts';
 import { activeDecisions, assertJobAuthorization, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
   type TargetRef } from './lifecycle.ts';
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
-import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, sourceCommits, sourceDirectory, sourceMetadata,
-  verifyManifest, workerTarget } from './source.ts';
+import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, requireFrozenBuild,
+  sourceCommits, sourceDirectory, sourceMetadata, verifyManifest, workerTarget } from './source.ts';
 import { checkSpecSnapshot, specInputRules, specIssue, type SpecIssue } from './spec.ts';
 import { renderProposal } from './spec-proposal.ts';
 import { readSpecBase, readSpecFiles, SpecInputError } from './spec-io.ts';
@@ -35,6 +35,7 @@ export function prepareContext(state: Lifecycle, input: {
       ['paused', 'cancelled', 'blocked', 'merged', 'pr_open'].includes(state.phase)) {
     throw new Error('Dispatch does not match a runnable registered job');
   }
+  if (state.kind === 'build') requireFrozenBuild(state);
   if (job.executionHash !== undefined && job.executionHash !== executionHash(state)) throw new Error('Execution breakdown changed');
   assertJobAuthorization(state, job);
 }
@@ -151,7 +152,8 @@ function sourceManifest(state: Lifecycle, target: TargetRef, input: ReturnType<t
   const directory = resolve(process.env.GITHUB_WORKSPACE ?? process.cwd(), process.env.SDLC_SOURCE_DIR ?? sourceDirectory);
   const manifest = readManifest(directory);
   verifyManifest(manifest, { target, issue: input.issue, job: input.job, kind: state.kind,
-    constitutionHash: state.build?.constitutionHash, preflight: state.job?.purpose === 'baseline_preflight',
+    constitutionHash: state.kind === 'build' ? requireFrozenBuild(state).constitutionHash : undefined,
+    preflight: state.job?.purpose === 'baseline_preflight',
     controlSha: input.controlSha, commits: sourceCommits(state) }, policy);
   return manifest;
 }

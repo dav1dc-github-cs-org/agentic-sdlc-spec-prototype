@@ -42,21 +42,27 @@ export type Manifest = z.infer<typeof manifestSchema>;
 
 type Tree = ReadonlyMap<string, SnapshotEntry>;
 
+export function requireFrozenBuild(state: Lifecycle) {
+  if (!state.build || !('scope' in state.build)) throw new Error('Build jobs require a frozen snapshot');
+  return state.build;
+}
+
 export async function sourceMetadata(state: Lifecycle, policy: Policy, specEnabled: boolean, reader: {
   sourceFiles(sha: string): Promise<Tree>; head(branch: string): Promise<string>;
 }) {
   if (state.kind && !resolveSpecMode(policy, specEnabled)) throw new Error('Target spec mode is not enabled');
+  const frozen = state.kind === 'build' ? requireFrozenBuild(state) : undefined;
   const base = await reader.sourceFiles(state.baseSha);
   const baselineTests = baselineTestPaths(base, policy);
   if (!state.kind) return { baselineTests };
   const source = state.headSha === state.baseSha ? base : await reader.sourceFiles(state.headSha);
   if (base !== source) assertSourceConstitution(base, source, policy);
-  if (state.approval || state.build) {
+  if (state.approval || frozen) {
     const current = await reader.head(state.baseBranch);
     if (current !== state.baseSha) assertSourceConstitution(base, await reader.sourceFiles(current), policy);
   }
   const hash = constitutionHash(source, policy);
-  if (state.build && state.build.constitutionHash !== hash) throw new Error('The frozen constitution changed; use /sdlc revise');
+  if (frozen && frozen.constitutionHash !== hash) throw new Error('The frozen constitution changed; use /sdlc revise');
   // Let baseline preflight report the precise missing-constitution defect through the spec check.
   if (state.job?.purpose !== 'baseline_preflight' && source.get(constitutionPath)?.mode !== '100644') {
     throw new Error('Missing or invalid target constitution');
@@ -176,7 +182,8 @@ export function verifyManifest(manifest: Manifest, expected: {
     throw new Error('Source manifest baseline tests are invalid');
   }
   if ('constitutionHash' in manifest) {
-    if (!expected.kind || !policy.spec || expected.constitutionHash && expected.constitutionHash !== manifest.constitutionHash ||
+    const checkHash = expected.kind === 'build' || expected.constitutionHash !== undefined;
+    if (!expected.kind || !policy.spec || checkHash && expected.constitutionHash !== manifest.constitutionHash ||
         !expected.preflight && !manifest.constitutionPaths.includes(constitutionPath) ||
         manifest.constitutionPaths.some(path => !isConstitutionPath(path, policy)) ||
         manifest.specPaths.some(path => !isReservedForSpec(path, policy) || isConstitutionPath(path, policy))) {

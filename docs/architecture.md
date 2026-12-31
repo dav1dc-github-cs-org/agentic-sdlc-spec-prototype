@@ -2219,8 +2219,12 @@ The Reader lists files at the registered source commit. It computes
 `constitutionHash` from target Git paths, types, modes and object IDs,
 including hidden `.specify/` entries and configured constitution paths.
 It compares source and base, then rechecks the target branch after approval
-or build freeze. A different constitution stops the job and requires
-`/sdlc revise`. A missing constitution at baseline preflight reaches the
+or build freeze. A build request without a frozen snapshot cannot run a
+worker or read a source tree. The Reader compares the frozen constitution
+hash with the hash it computes from the source tree. The worker compares
+the frozen value with `constitutionHash` in the source manifest.
+A different constitution stops the job and requires `/sdlc revise`.
+A missing constitution at baseline preflight reaches the
 spec check so it can report `missing-constitution`. Preparation exposes
 verified metadata as `sourceSpec` in the worker context, not as write grants.
 

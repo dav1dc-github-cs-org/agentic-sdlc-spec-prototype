@@ -158,6 +158,13 @@ test('registered check dispatch rejects the wrong kind and stale inputs locally 
       enterPreflight(state, 'baseline', 'researching');
       const job = startJob(state, kind === 'spec_change' ? 'validate' : 'scan', '2026-09-08T12:00:00Z');
       const input = { issue: 123, job: job.id, sourceSha: job.inputSha, controlSha: job.controlSha, stage: job.stage, kind: kind ?? 'delivery' };
+      if (kind === 'build') {
+        assert.throws(() => prepareContext(state, input), /require a frozen snapshot/);
+        state.build = { requestedBy: 'requester', grants: [] };
+        assert.throws(() => prepareContext(state, input), /require a frozen snapshot/);
+        state.build = { requestedBy: 'requester', grants: [], specSha: state.baseSha, specHash: digest('spec'),
+          manifestHash: null, constitutionHash: digest('constitution'), scope: { added: [], modified: [], retired: [], rework: [] } };
+      }
       prepareContext(state, input);
       for (const stale of [{ job: '123-2' }, { sourceSha: job.controlSha }, { controlSha: job.inputSha },
         { kind: kind === 'spec_change' ? 'delivery' : 'spec_change' }]) {
