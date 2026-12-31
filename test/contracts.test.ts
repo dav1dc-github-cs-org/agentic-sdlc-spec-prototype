@@ -34,7 +34,7 @@ test('spec policy defaults are opt-in, and build limits use the global schema ce
     constitutionPaths: ['.specify/**'], maxFeatures: 50, maxRequirements: 400, maxSpecBytes: 400000,
     maxRequirementChars: 2000, maxProposalChars: 48000,
     build: { label: 'agentic-SDLC-build', maxScopeRequirements: 100, maxTasks: 12, maxJobs: 80, maxFiles: 60,
-      maxChangeBytes: 1000000, tag: false },
+      maxChangeBytes: 1000000, tag: false, statusIssue: null },
   });
   for (const statusIssue of [null, 42]) {
     assert.equal(policySchema.parse({ ...policy, spec: { build: { statusIssue } } }).spec!.build.statusIssue, statusIssue);
@@ -122,7 +122,8 @@ test('spec and build data have independent content, scope, and serialized size b
   assert.ok(withinSpecBudget({ spec, plan }));
   assert.equal(withinSpecBudget({ spec, plan }, { ...limits, maxRequirementChars: 1237 }), false);
   assert.equal(withinSpecBudget({ spec, plan }, { ...limits, maxProposalChars: JSON.stringify(proposal).length - 1 }), false);
-  assert.equal(withinSpecBudget({ spec }, { ...limits, maxSpecBytes: 10 }), false);
+  assert.ok(withinSpecBudget({ spec }, { ...limits, maxSpecBytes: 10 }));
+  assert.equal(withinSpecBudget({ spec: { ...spec, features: ['x'.repeat(1_000_000)] } }), false);
   assert.equal(withinSpecBudget({ spec: { ...spec, features: Array(51).fill('012') } }), false);
   const modified = Array.from({ length: 100 }, (_, i) => `REQ-012-${String(i + 2).padStart(3, '0')}`);
   assert.equal(withinSpecBudget({ build: { ...build, scope: { ...build.scope, modified } } }), false);

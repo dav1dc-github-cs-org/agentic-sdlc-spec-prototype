@@ -5,7 +5,7 @@ import { digest } from './domain.ts';
 import { isProtectedPath, isTestPath, mergeSnapshots, validateChanges } from './changes.ts';
 import { assertIntegration } from './recovery.ts';
 import { validateDependencyChanges } from './dependencies.ts';
-import { costSchema, lifecycleSchema, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
+import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSchema, targetRefSchema, withinSpecBudget, type Change, type Cost,
   type FeedbackThread, type Policy, type Report } from './contracts.ts';
 import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { activeDecisions, assertPublishable, formatObservedModels, validBranch, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
@@ -342,7 +342,7 @@ export class GitHub implements Platform {
   async load(number: number): Promise<RecordState | undefined> {
     try {
       const { data } = await this.controlApi.repos.getContent({ ...this.control, path: this.statePath(number), ref: this.policy.stateBranch });
-      if (Array.isArray(data) || data.type !== 'file' || data.size > 1_000_000) throw new Error('Invalid state file');
+      if (Array.isArray(data) || data.type !== 'file' || data.size > maxStateBytes) throw new Error('Invalid state file');
       const stored = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
       const state = migrateLifecycle(stored);
       if (state.issueNumber !== number || !this.ownsState(state) || !validBranch(state)) {
@@ -357,7 +357,7 @@ export class GitHub implements Platform {
     if (!this.ownsState(record.state) || !validBranch(record.state)) throw new Error('State identity mismatch');
     if (this.policy.spec && !withinSpecBudget(record.state, this.policy.spec)) throw new Error('Spec state budget exceeded');
     const content = JSON.stringify(record.state, null, 2) + '\n';
-    if (Buffer.byteLength(content) > 1_000_000) throw new Error('Lifecycle storage budget exceeded');
+    if (Buffer.byteLength(content) > maxStateBytes) throw new Error('Lifecycle storage budget exceeded');
     await this.ensureStateBranch();
     const { data } = await this.controlApi.repos.createOrUpdateFileContents({
       ...this.control, branch: this.policy.stateBranch, path: this.statePath(record.state.issueNumber),

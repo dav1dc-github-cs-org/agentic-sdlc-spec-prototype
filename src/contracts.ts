@@ -24,6 +24,7 @@ export const requirementIdSchema = {
 };
 const anyRequirementId = z.union([requirementIdSchema.delivery, requirementIdSchema.spec_change]);
 const maxPlanRequirements = 100;
+export const maxStateBytes = 1_000_000;
 const buildLimits = {
   maxTasks: numberSchema.max(12), maxJobs: numberSchema.max(100),
   maxFiles: numberSchema.max(60), maxChangeBytes: numberSchema.max(1_000_000),
@@ -40,7 +41,7 @@ export const specPolicySchema = z.object({
     maxScopeRequirements: numberSchema.max(maxPlanRequirements).default(maxPlanRequirements),
     maxTasks: buildLimits.maxTasks.default(12), maxJobs: buildLimits.maxJobs.default(80),
     maxFiles: buildLimits.maxFiles.default(60), maxChangeBytes: buildLimits.maxChangeBytes.default(1_000_000),
-    tag: z.boolean().default(false), statusIssue: numberSchema.nullable().optional(),
+    tag: z.boolean().default(false), statusIssue: numberSchema.nullable().default(null),
   }).strict().prefault({}),
 }).strict();
 export type SpecPolicy = z.infer<typeof specPolicySchema>;
@@ -562,16 +563,16 @@ const lifecycleObjectSchema = z.object({
 export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan'>, limits = specDefaults): boolean {
   const { spec, build, plan } = state;
   if (!spec && !build && !plan?.specProposal) return true;
-  if (spec && (spec.features.length > limits.maxFeatures || Object.keys(spec.allocation).length > limits.maxRequirements)) return false;
+  if (spec && (spec.features.length > limits.maxFeatures || Object.keys(spec.allocation).length > maxPlanRequirements)) return false;
   if (build) {
     const { added, modified, retired, rework } = build.scope;
     const ids = [...added, ...modified, ...retired];
-    if (ids.length > Math.min(limits.maxRequirements, limits.build.maxScopeRequirements) || new Set(ids).size !== ids.length ||
+    if (ids.length > limits.build.maxScopeRequirements || new Set(ids).size !== ids.length ||
         rework.length > limits.maxFeatures || (build.features?.length ?? 0) > limits.maxFeatures) return false;
   }
   const specProposal = plan?.specProposal;
   return (!specProposal || withinProposalBudget(specProposal, limits)) &&
-    Buffer.byteLength(JSON.stringify({ spec, build, specProposal }, null, 2)) <= limits.maxSpecBytes;
+    Buffer.byteLength(JSON.stringify({ spec, build, specProposal }, null, 2)) <= maxStateBytes;
 }
 
 function matchesLifecycleKind(state: Lifecycle): boolean {
