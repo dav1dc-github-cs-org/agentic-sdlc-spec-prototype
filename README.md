@@ -288,6 +288,7 @@ compiler upgrades require deliberate review and validation.
 | [Controller](src/controller.ts) | Approval commands, state transitions, cost reconciliation, retries, publication gates |
 | [PR feedback](src/feedback.ts) | Round limits, finding collection, triage validation, repair input and replies |
 | [Lifecycle model](src/lifecycle.ts) | Approved-plan integrity, commit-bound evidence, pending cost records |
+| [Spec and build locks](src/locks.ts) | Recoverable feature and build ownership, approval rollback, and PR release rules |
 | [Recovery](src/recovery.ts) | Blocker routing, amendments, permission-bound task splitting and retained work |
 | [Dependencies](src/dependencies.ts) | Pinned artifact preflight, alternatives, integrity and patch provenance |
 | [GitHub adapter](src/github.ts) | Compare-and-swap state, task links, authenticated run discovery, restricted publishing |
@@ -314,6 +315,11 @@ coalesced by Actions concurrency or callbacks are missed. Initial intake still
 requires a live authorized label event, or for a registered target an
 authenticated receipt of one. Jobs are persisted before dispatch and accepted only from the
 configured App, trusted workflow revision, expected job, and exact source SHA.
+
+Spec changes and builds use [create-only locks](docs/architecture.md#spec-and-build-locks)
+on the same state branch. A cancelled owner keeps its locks while its PR is
+open or its publication is uncertain. Delivery does not take locks. The lock
+protocol does not enable spec or build intake.
 
 Registered target repositories can request work without holding any controller
 credential: a pinned, permission-free caller workflow records the label event,

@@ -10,6 +10,7 @@ import { costSchema, lifecycleSchema, maxStateBytes, migrateLifecycle, reportSch
 import { feedbackSummary, type CopilotThread, type FeaturePull } from './feedback.ts';
 import { activeDecisions, assertPublishable, formatObservedModels, validBranch, type Job, type JobIdentity, type Lifecycle, type TargetRef, type Task } from './lifecycle.ts';
 import { RetryablePlatformError, type Baseline, type Comment, type Issue, type Platform, type RecordState, type Run } from './controller.ts';
+import { checkLockPath, lockFileSchema, lockRoot, provisionalBuild, type LockOwner } from './locks.ts';
 import { assertExposure, receiptWorkflow, registryPath, runTitle, sameRepository, splitRepository, targetBindingChanged } from './targets.ts';
 
 export function workerFile(job: Pick<Job, 'stage'>): string {
@@ -69,7 +70,7 @@ type Scope = { owner: string; repo: string };
 const reviewer = 'copilot-pull-request-reviewer';
 const copilotBot = (user: { type: string; login: string } | null) =>
   user?.type === 'Bot' && (user.login === reviewer || user.login === `${reviewer}[bot]`);
-const featureMarker = (state: Lifecycle) => `<!-- sdlc:feature:${state.issueNumber}:${state.plan!.hash} -->`;
+const featureMarker = (state: Lifecycle) => `<!-- sdlc:${state.kind ?? 'feature'}:${state.issueNumber}:${state.plan!.hash} -->`;
 type Page<T> = { nodes: T[]; pageInfo: { hasNextPage: boolean; endCursor: string | null } };
 type ReviewComment = {
   fullDatabaseId: string | number | null;
@@ -215,6 +216,43 @@ export class GitHub implements Platform {
 
   private statePath(number: number): string {
     return this.target ? `targets/${this.target.id}/issues/${number}.json` : `issues/${number}.json`;
+  }
+
+  async readLock(path: string) {
+    const kind = checkLockPath(path, this.target);
+    try {
+      const { data } = await this.controlApi.repos.getContent({ ...this.control, path, ref: this.policy.stateBranch });
+      if (Array.isArray(data) || data.type !== 'file' || data.size > 1024 || !data.sha) throw new Error('Invalid lock file');
+      const { owner } = lockFileSchema.parse(JSON.parse(Buffer.from(data.content, 'base64').toString('utf8')));
+      if (owner.kind !== kind) throw new Error('Lock owner kind mismatch');
+      return { owner, sha: data.sha };
+    } catch (error) { if (missing(error)) return undefined; throw error; }
+  }
+
+  async createLock(path: string, owner: LockOwner): Promise<void> {
+    if (checkLockPath(path, this.target) !== owner.kind) throw new Error('Lock owner kind mismatch');
+    const content = Buffer.from(JSON.stringify(lockFileSchema.parse({ owner })) + '\n').toString('base64');
+    const { data } = await this.controlApi.repos.createOrUpdateFileContents({ ...this.control, path,
+      branch: this.policy.stateBranch, content, message: `Acquire ${path} for #${owner.issueNumber}` });
+    if (!data.content?.sha) throw new Error('Lock creation did not return a version');
+  }
+
+  async deleteLock(path: string, sha: string): Promise<void> {
+    checkLockPath(path, this.target);
+    await this.controlApi.repos.deleteFile({ ...this.control, path, branch: this.policy.stateBranch, sha,
+      message: `Release ${path}` });
+  }
+
+  async discardBuildIntent(record: RecordState): Promise<void> {
+    const { state, version } = record;
+    if (!version || !this.ownsState(state) || !provisionalBuild(state)) throw new Error('Not a provisional build');
+    await this.controlApi.repos.deleteFile({ ...this.control, path: this.statePath(state.issueNumber),
+      branch: this.policy.stateBranch, sha: version, message: `Discard refused build intake #${state.issueNumber}` });
+  }
+
+  async featureLockPaths(): Promise<string[]> {
+    const path = `${lockRoot(this.target)}/feature`;
+    return (await this.stateDirectory(path)).map(name => `${path}/${name}`);
   }
 
   async baselineTests(state: Lifecycle): Promise<string[]> {
@@ -381,15 +419,32 @@ export class GitHub implements Platform {
     await this.controlApi.git.createRef({ ...this.control, ref: `refs/heads/${this.policy.stateBranch}`, sha: commit.sha });
   }
 
+  private async stateDirectory(path: string): Promise<string[]> {
+    try {
+      const { data } = await this.controlApi.repos.getContent({ ...this.control, path, ref: this.policy.stateBranch });
+      if (!Array.isArray(data)) throw new Error(`Invalid state directory: ${path}`);
+      if (data.length < 1000) return data.map(item => item.name);
+    } catch (error) { if (missing(error)) return []; throw error; }
+    // Contents stops at 1,000. Walk only this directory's ancestors, not the whole state branch.
+    const commit = await this.controlApi.git.getCommit({ ...this.control, commit_sha: await this.controlHead(this.policy.stateBranch) });
+    let sha = commit.data.tree.sha;
+    for (const name of path.split('/')) {
+      const { data } = await this.controlApi.git.getTree({ ...this.control, tree_sha: sha });
+      const child = data.tree.find(item => item.type === 'tree' && item.path === name);
+      if (data.truncated || !child?.sha) throw new Error('Incomplete state tree');
+      sha = child.sha;
+    }
+    const { data } = await this.controlApi.git.getTree({ ...this.control, tree_sha: sha });
+    if (data.truncated) throw new Error(`Incomplete state directory: ${path}`);
+    return data.tree.map(item => item.path ?? '');
+  }
+
   async activeIssues(): Promise<number[]> {
     const numbers = new Set<number>();
-    try {
-      const { data } = await this.controlApi.repos.getContent({ ...this.control,
-        path: this.target ? `targets/${this.target.id}/issues` : 'issues', ref: this.policy.stateBranch });
-      if (Array.isArray(data)) for (const item of data) {
-        if (/^[1-9]\d*\.json$/.test(item.name)) numbers.add(Number(item.name.replace('.json', '')));
-      }
-    } catch (error) { if (!missing(error)) throw error; }
+    const path = this.target ? `targets/${this.target.id}/issues` : 'issues';
+    for (const name of await this.stateDirectory(path)) {
+      if (/^[1-9]\d*\.json$/.test(name)) numbers.add(Number(name.replace('.json', '')));
+    }
     // Foreign intake arrives only through authenticated receipts, so a label alone never starts work there.
     if (this.target) return [...numbers].sort((first, second) => first - second);
     const labeled = await this.api.paginate(this.api.issues.listForRepo, {
@@ -619,6 +674,22 @@ export class GitHub implements Platform {
     return commit.sha;
   }
 
+  async findPublication(state: Lifecycle): Promise<number | undefined> {
+    const intent = state.publishIntent;
+    if (!intent || !state.kind || !state.plan || !this.ownsState(state) ||
+        intent.branch !== state.branch || intent.headSha !== state.headSha) throw new Error('Stale publication intent');
+    const pulls = await this.api.paginate(this.api.pulls.list, { ...this.scope, state: 'all',
+      head: `${this.scope.owner}:${intent.branch}`, per_page: 100 });
+    if (!pulls.length) return undefined;
+    const [pull] = pulls;
+    if (pulls.length !== 1 || !pull || pull.user?.login !== this.botLogin || !pull.body?.startsWith(featureMarker(state)) ||
+        pull.base.ref !== state.baseBranch || pull.head.ref !== intent.branch || pull.head.sha !== intent.headSha ||
+        !sameRepository(pull.head.repo?.full_name ?? '', `${this.scope.owner}/${this.scope.repo}`)) {
+      throw new Error('Uncertain publication: pull request does not match the saved intent');
+    }
+    return pull.number;
+  }
+
   async publish(state: Lifecycle): Promise<number> {
     assertPublishable(state);
     if (await this.head(state.branch) !== state.headSha) throw new Error('Final branch differs from reviewed commit');
@@ -628,6 +699,10 @@ export class GitHub implements Platform {
     const mine = existing.filter(candidate => candidate.user?.login === this.botLogin && candidate.body?.startsWith(marker));
     if (existing.length > mine.length) throw new Error('Working branch already has an unrelated pull request');
     const open = mine.find(candidate => candidate.state === 'open');
+    if (state.kind && open && (open.head.ref !== state.branch || open.base.ref !== state.baseBranch ||
+        open.head.sha !== state.headSha || !sameRepository(open.head.repo?.full_name ?? '', `${this.scope.owner}/${this.scope.repo}`))) {
+      throw new Error('Existing pull request does not match the gated head');
+    }
     if (state.prNumber && (open?.number !== state.prNumber || !open.draft || open.head.sha !== state.headSha)) {
       throw new Error('Feedback publication requires the original draft PR at the gated head');
     }

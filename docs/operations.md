@@ -1113,7 +1113,8 @@ this change adds no new required state fields or permissions.
 
 Drain older runs before you deploy the controller, workers, and workflows
 together. Older strict readers cannot read the optional version-2 fields
-`kind`, `intake`, `spec`, `build`, `locks`, `publishIntent`, `plan.specProposal`,
+`kind`, `intake`, `spec`, `build`, `locks` (including temporary `locks.retained`),
+`publishIntent`, `plan.specProposal`,
 `job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
 these records during rollback. Version 1 cannot contain these fields.
 An omitted `kind` means delivery. An omitted `intake` means label intake.
@@ -1281,6 +1282,19 @@ Controller runs are serialized. Actions may coalesce pending events; every
 be run manually from the Actions tab, optionally for one issue, one
 [registered target](#registered-targets), or one issue in a registered target.
 
+- For a busy feature or build, check the owner in the refusal comment.
+  Wait for that lifecycle to finish. If a cancelled owner has an open PR,
+  a human must close or merge the PR. Then run reconciliation for the owner
+  before you submit a new approval or build request.
+- For an interrupted approval, compare `locks.desired`, `locks.acquired`,
+  and any `locks.retained` with the files under `locks/` on `sdlc-state`.
+  For a target, use `targets/<id>/locks/`. Do not delete files by hand.
+  A retry checks ownership and the command again. If the API failed,
+  restore access and rerun the controller. Do not repeat the comment.
+- A `publishIntent` without a PR number means that publication is uncertain.
+  Check the bot, PR marker, base, branch, and commit against the saved plan
+  and intent. Correct any mismatch before retrying. Do not create a second PR.
+  See [Spec and build locks](architecture.md#spec-and-build-locks).
 - A lost dispatch is rediscovered by job identity, actor, and workflow revision,
   then retried within policy if no run appears.
 - A transient `404`, `408`, `429`, rate-limited `403`, or `5xx` while retrieving

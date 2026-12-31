@@ -13,7 +13,7 @@ const modelSchema = modelSelectorSchema.refine(model => !['auto', 'unknown'].inc
 // Validation must never rewrite stored text: persisted plan hashes are computed over the exact body.
 const text = z.string().min(1).regex(/\S/);
 const taskIdSchema = z.string().regex(/^[a-z][a-z0-9-]{0,39}$/);
-const featureSchema = z.string().regex(/^(?:\d{3}|[1-9]\d{3,15})$/)
+export const featureSchema = z.string().regex(/^(?:\d{3}|[1-9]\d{3,15})$/)
   .refine(value => numberSchema.safeParse(Number(value)).success);
 const placeholderSchema = z.string().regex(/^NEW-[1-9]\d{0,15}$/).refine(id => Number.isSafeInteger(Number(id.slice(4))));
 const finalIdSchema = z.string().regex(/^REQ-\d+-(?!000)\d{3}$/).refine(id => featureSchema.safeParse(id.split('-')[1]).success);
@@ -491,7 +491,10 @@ const lifecycleObjectSchema = z.object({
   kind: z.enum(['spec_change', 'build']).optional(),
   intake: z.enum(['label', 'comment']).optional(),
   spec: specStateSchema.optional(), build: buildStateSchema.optional(),
-  locks: z.object({ desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50) }).strict().optional(),
+  locks: z.object({
+    desired: z.array(text.max(240)).max(50), acquired: z.array(text.max(240)).max(50),
+    retained: z.array(text.max(240)).max(50).optional(),
+  }).strict().optional(),
   publishIntent: z.object({ branch: text.max(200), headSha: shaSchema }).strict().optional(),
   requester: text.max(100), request: text.max(60000), phase: phaseSchema,
   baseSha: shaSchema, headSha: shaSchema, controlSha: shaSchema,
