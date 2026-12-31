@@ -482,6 +482,7 @@ function tokens(source: string) {
   const stack = [{ end: '', tokens: root }];
   const pairs = new Map([['(', ')'], ['[', ']'], ['{', '}']]);
   let annotations = 0;
+  const annotationIds = new Set<string>();
   let ids: string[] | undefined;
   let newlines = 0;
   let lineStart = true;
@@ -495,13 +496,13 @@ function tokens(source: string) {
     const text = scanner.getTokenText();
     if (scanner.isUnterminated() || scanner.hasUnicodeEscape() || scanner.hasExtendedUnicodeEscape() ||
         kind === SyntaxKind.Unknown || kind === SyntaxKind.TemplateHead || kind === SyntaxKind.ConflictMarkerTrivia ||
-        text === '/' || text === '/=') return { root, valid: false, annotations };
+        text === '/' || text === '/=') return { root, valid: false, annotations, annotationIds };
     if (kind === SyntaxKind.SingleLineCommentTrivia || kind === SyntaxKind.MultiLineCommentTrivia) {
       const count = text.match(/@req\b/g)?.length ?? 0;
       annotations += count;
-      ids = count && lineStart
-        ? Array.from(text.matchAll(new RegExp(`@req[ \\t]+(${idPattern})(?![\\w-])`, 'g')), match => match[1]!)
-        : undefined;
+      const found = Array.from(text.matchAll(new RegExp(`@req[ \\t]+(${idPattern})(?![\\w-])`, 'g')), match => match[1]!);
+      for (const id of found) annotationIds.add(id);
+      ids = count && lineStart ? found : undefined;
       newlines = 0;
       lineStart = false;
       continue;
@@ -510,7 +511,7 @@ function tokens(source: string) {
     lineStart = false;
     const parent = stack.at(-1)!;
     if ([')', ']', '}'].includes(text)) {
-      if (parent.end !== text) return { root, valid: false, annotations };
+      if (parent.end !== text) return { root, valid: false, annotations, annotationIds };
       stack.pop();
     } else {
       const token: Token = { text, ids };
@@ -520,13 +521,13 @@ function tokens(source: string) {
       parent.tokens.push(token);
       const end = pairs.get(text);
       if (end) {
-        if (stack.length > 100) return { root, valid: false, annotations };
+        if (stack.length > 100) return { root, valid: false, annotations, annotationIds };
         stack.push({ end, tokens: token.children = [] });
       }
     }
     ids = undefined;
   }
-  return { root, valid: stack.length === 1, annotations };
+  return { root, valid: stack.length === 1, annotations, annotationIds };
 }
 
 function mentionsTest(tokens: Token[]): boolean {
@@ -585,10 +586,11 @@ function testCall(args: Token[], skipped: boolean, todo: boolean) {
 }
 
 function scanTestFile(source: string) {
-  const { root, valid, annotations } = tokens(source);
+  const { root, valid, annotations, annotationIds } = tokens(source);
   const tests: AnnotatedTest[] = [];
   const names = new Set<string>();
   let consumed = 0;
+  let suiteAnnotations = 0;
   let ambiguous = false;
   function statements(list: Token[], parents: string[], skipped: boolean, todo: boolean): boolean {
     let i = 0;
@@ -629,6 +631,7 @@ function scanTestFile(source: string) {
       const qualifiedName = [...parents, block.name];
       if (word === 'describe') {
         consumed += statement.ids?.length ?? 0;
+        suiteAnnotations += statement.ids?.length ?? 0;
         if (block.body[0]?.text !== '{' || !statements(block.body[0].children!, qualifiedName, block.skipped, block.todo)) return false;
       } else {
         if (mentionsTest(block.body)) return false;
@@ -646,7 +649,7 @@ function scanTestFile(source: string) {
   const orphanAnnotations = annotations - consumed;
   const fullyAnnotated = supported && !ambiguous && !orphanAnnotations && tests.length > 0 &&
     tests.every(test => test.ids.length > 0);
-  return { tests, supported, ambiguous, orphanAnnotations, fullyAnnotated };
+  return { tests, supported, ambiguous, orphanAnnotations, fullyAnnotated, annotationIds, suiteAnnotations };
 }
 
 export function scanAnnotations(testFiles: ReadonlyMap<string, string>) {

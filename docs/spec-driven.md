@@ -768,9 +768,8 @@ even if `policy.preflight` is off. That switch controls only the code scan,
 coverage measurement and dependency preflight. Only a writer can approve,
 revise or cancel. A successful approval hands off to decomposition. The
 controller then runs the execution stages, as the paragraphs below describe.
-The traceability gate at validation is planned, so a build cannot yet pass
-validation. The diagram also shows planned comment intake, the convergence
-review and manifest publication.
+Build validation and convergence review are implemented. The diagram also
+shows planned comment intake and manifest publication.
 
 ```mermaid
 flowchart TD
@@ -858,11 +857,9 @@ files are not baseline tests. They stay free, with one requirement ID for
 each file.
 
 **Execution.** After approval, the build runs the profile stages `decompose`,
-`code`, `scan`, `security`, `test`, `validate` and `document`. The `validate`
-stage also requires the traceability gate. That gate is planned, and the
-controller requires a successful job for each selected check, so a build
-cannot pass `validate` until the gate exists. Each agent stage uses a trusted
-overlay (`decompose.build`, `code.build` or `test.build`) and `specInputs` in
+`code`, `scan`, `security`, `test`, `validate`, `document` and `review`. The
+`validate` stage requires the tests job and the build-only traceability job.
+Build-specific agent roles use a trusted overlay and `specInputs` in
 `.sdlc-context.json`. That object holds the bounded in-scope feature files
 and the constitution at the frozen snapshot, marked as untrusted data. The
 worker derives the spec and manifest hashes from its own checkout before it
@@ -914,18 +911,25 @@ amend the build. After a human merges the spec change, a writer uses
 **Traceability.** Treat dynamic test names, loops, test-producing helpers,
 imported tests, unsupported constructs, and duplicate qualified names as
 incomplete annotation coverage. Match each leaf by path and qualified name
-(enclosing `describe` names plus the test name) to exactly one passing TAP
-result. Reject missing or ambiguous results, skipped or `todo` tests,
+(enclosing `describe` names plus the test name) to exactly one passing Node
+reporter result. Reject missing or ambiguous results, skipped or `todo` tests,
 unattached annotations, unknown IDs, and new unannotated tests. Check against
 the effective post-build set, including unchanged work outside a partial
-build. Each active in-scope ID needs a passing test. No retired ID in that
-build may retain an annotated test anywhere in the head tree.
+build. A retirement outside the partial build remains debt if the ID is
+still in the manifest. Each active in-scope ID, including rework, needs a
+passing test. No retired ID in that build may retain an annotated test in
+the candidate test tree.
 
-The gate proves a link, not that the test checks the right behavior. The test
-process can write the report. Human review of tests remains necessary.
-Review must supply a complete trace to existing paths. The controller checks
-paths and scope. The convergence verdict is advisory. Gaps use the existing
-`maxRepairs` bound. Traceability supplements coverage. It never replaces it.
+The gate proves a link, not that the test checks the right behavior. Test
+results are not independent of the test process. Human review of tests remains
+necessary. The validation evidence stores `traceability.tests` (ID to path
+and qualified name) with the job, run, head, spec hash, plan hash, and build
+hash. The entire traceability receipt has a 24,000-byte limit. Review evidence
+stores the accepted advisory `trace`. The controller checks that every trace
+path exists in the candidate commit and that each gap names an in-scope ID.
+Gaps use the existing `maxRepairs` bound. Traceability does not replace coverage.
+Until the build manifest publisher is available, a passing review does not
+permit the delivery publisher to open a build PR.
 
 **Publication.** Regenerate the manifest in `applyChanges` for each accepted
 change set, including repairs. Include its bytes in the replay digest and
@@ -948,10 +952,8 @@ merge commit. Reuse the same tag on retry. Stop if it points elsewhere.
 [Pipeline profiles](../src/profiles.ts) define the stage order, worker types,
 preflight, synthesized work and publication gates. Intake starts `delivery`,
 and it starts `spec_change` in spec mode. The `build` column describes the
-stages. The controller runs each stage from `decompose` through `document`.
-The traceability gate, the convergence review, and the build manifest and PR
-are planned. A missing implementation cannot satisfy a gate, so a build cannot
-pass `validate` until the traceability gate exists.
+stages. The controller runs each stage from `decompose` through `review`.
+Build manifest generation and publication are planned.
 
 | Step | `delivery` | `spec_change` | `build` |
 | --- | --- | --- | --- |
@@ -989,7 +991,7 @@ scan jobs. For `validate`, it selects the validator. The result job checks
 the required job conclusions and returns the verified kind. The controller
 checks the kind again and requires a successful job for each selected check,
 including each scanner in the matrix. A target also needs the Reader job.
-The build profile requires traceability even before that job is available.
+The build profile requires successful tests, coverage, and traceability.
 
 ## Authority
 

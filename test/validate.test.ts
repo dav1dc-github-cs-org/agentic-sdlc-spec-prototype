@@ -225,7 +225,9 @@ test('an enabled CodeQL workflow emits a single explicit advisory receipt only a
       'first.sarif': JSON.stringify({ runs: [{ tool: { driver: {} }, results: [] }] }),
     });
     symlinkSync(resolve('node_modules'), join(directory, 'node_modules'), 'dir');
-    for (const file of ['changes.ts', 'contracts.ts', 'sandbox.ts']) symlinkSync(resolve('src', file), join(directory, 'src', file));
+    for (const file of ['changes.ts', 'contracts.ts', 'sandbox.ts', 'traceability.ts']) {
+      symlinkSync(resolve('src', file), join(directory, 'src', file));
+    }
     const execute = () => {
       writeFileSync(output, '');
       return spawnSync(process.execPath, ['src/validate.ts', 'sarif', directory], {

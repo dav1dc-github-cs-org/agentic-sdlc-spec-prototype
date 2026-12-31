@@ -192,10 +192,10 @@ read-only in every stage. The tasks must cover the scope exactly. A removal
 task names retired requirements only, and each retired requirement has one.
 A build uses the task, job, file and byte limits of `policy.spec.build`. It
 never truncates the scope and stops with a `Build stopped` status when a limit
-is reached, with no retry. Validation also requires a traceability gate, and
-that gate is not complete. Until it exists, a build cannot pass validation, so
-it does not reach release publication. The committed policy does not enable
-spec mode.
+is reached, with no retry. Build validation requires tests, coverage, and
+[traceability](docs/spec-driven.md#build). The build review checks convergence
+against the frozen requirements. The manifest and build publication are not
+implemented. The committed policy does not enable spec mode.
 
 For a [spec change](docs/spec-driven.md#spec-change), check the request type,
 fix classification, requirement text, scenarios, and controller hashes before
@@ -444,9 +444,8 @@ controller records that kind once: a later policy change cannot change it.
 Without the policy section, intake and delivery behave as before. The committed
 policy has no `policy.spec` section, so it still starts only delivery.
 Spec review, publication and build approval are available for local tests. The
-controller runs the build stages from decomposition on. The build traceability
-gate, the convergence review and build publication are not complete. Keep spec
-mode off until the separate build flow is complete.
+controller runs the build stages from decomposition through convergence review.
+Keep spec mode off until the manifest and build publication are complete.
 
 The optional `pendingCosts` queue preserves unsettled accounting independently
 of the active job. Existing version-2 records load without it and keep their

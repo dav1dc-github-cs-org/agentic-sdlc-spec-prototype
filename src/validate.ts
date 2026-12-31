@@ -10,6 +10,7 @@ import { isRepairableSourcePath, isSafePath } from './changes.ts';
 import { maxFindingChars, maxFindings, policySchema, type Advisories, type Blocker, type Policy } from './contracts.ts';
 import { collectCoverage, prepareSandbox, probeFile, readUntrusted, runSandboxed, sandboxDirectories, sandboxFromEnvironment,
   sandboxPath, shareOutputs, type ProbeSpec, type Sandbox, type SandboxRun } from './sandbox.ts';
+import { runtimeReportLimit, traceReporter } from './traceability.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const percentage = z.number().finite().min(0).max(100);
@@ -245,7 +246,7 @@ function typecheckFailure(output: string, policy: Policy): ScannerFailure | unde
 const unquote = (value: string) => /^'(.*)'$/s.exec(value)?.[1]!.replaceAll("''", "'") ?? (value === '~' ? '' : value);
 const unescape = (value: string) => value.replace(/\\([\\#nrtbfv])/g, (_, character: string) => '\\#'.includes(character) ? character : ' ');
 
-function testFailure(tap: string, directory: string, policy: Policy): ScannerFailure | undefined {
+function testFailure(tap: string, directory: string, policy: Policy, build: boolean): ScannerFailure | undefined {
   const lines = tap.split(/\r?\n/);
   const parents: string[] = [];
   const diagnostics: Diagnostic[] = [];
@@ -295,8 +296,9 @@ function testFailure(tap: string, directory: string, policy: Policy): ScannerFai
   }
   if (!total) return undefined;
   return checkFailure(`Candidate tests failed: ${count(total, 'failing test')}`, diagnostics, total,
-    'Every baseline and candidate test must pass', ['Repair the candidate so that the failing tests pass',
-      'Keep existing baseline tests unchanged']);
+    build ? 'Every test in the candidate suite must pass' : 'Every baseline and candidate test must pass',
+    ['Repair the candidate so that the failing tests pass',
+      build ? 'Change or delete baseline tests only with the approved whole-file permissions' : 'Keep existing baseline tests unchanged']);
 }
 
 interface FileGaps { lines: number[]; branches: number[]; found: Record<Metric, number>; hit: Record<Metric, number> }
@@ -637,7 +639,7 @@ export function replay(result: Pick<SpawnSyncReturns<string>, 'stdout' | 'stderr
   process.stdout.write(`::stop-commands::${token}\n${output}${output.endsWith('\n') ? '' : '\n'}::${token}::\n`);
 }
 
-export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false, sandbox?: Sandbox): Coverage {
+export function runTestSuite(checkout: string, policy: Policy, reports: string, diagnose = false, sandbox?: Sandbox, trace = false): Coverage {
   const files = globSync(policy.testPaths, { cwd: checkout }).sort();
   if (!files.length || files.length > 1000) throw new Error('No tests discovered or test-file limit exceeded');
   // The compiler prints paths relative to the real working directory, so a symbolic link in the path must not differ.
@@ -659,16 +661,20 @@ export function runTestSuite(checkout: string, policy: Policy, reports: string, 
     'Typecheck or test execution failed', output => typecheckFailure(output, policy));
   const suite = openSuite(directory, files[0]!, environment, reports, sandbox);
   try {
-    const result = suite.run([process.execPath, '--test', '--test-reporter=spec', '--test-reporter-destination=stdout',
-      '--test-reporter=tap', `--test-reporter-destination=${join(suite.tap, 'tests.tap')}`, ...files]);
-    replay(result);
+    const result = suite.run([process.execPath, '--test', '--test-reporter=spec', `--test-reporter-destination=${trace ? 'stderr' : 'stdout'}`,
+      '--test-reporter=tap', `--test-reporter-destination=${join(suite.tap, 'tests.tap')}`,
+      ...trace ? [`--test-reporter=${traceReporter}`, '--test-reporter-destination=stdout'] : [], ...files]);
+    replay(trace ? { stdout: '', stderr: result.stderr } : result);
     if (result.error) throw new Error(`Typecheck or test execution could not complete: ${result.error.message}`);
     const report = readUntrusted(join(suite.tap, 'tests.tap'), 64 * 1024 * 1024)?.toString('utf8');
     if (report !== undefined) writeFileSync(join(reports, 'tests.tap'), report);
     // Only a normal failing exit with parsed evidence proves a candidate defect; a signal or unparsed output does not.
     if (result.status !== 0) {
-      throw (diagnose && !result.abnormal && report !== undefined ? testFailure(report, directory, policy) : undefined) ??
+      throw (diagnose && !result.abnormal && report !== undefined ? testFailure(report, directory, policy, trace) : undefined) ??
         new Error('Typecheck or test execution failed');
+    }
+    if (trace && !result.abnormal && result.stdout && Buffer.byteLength(result.stdout) <= runtimeReportLimit) {
+      writeFileSync(join(reports, 'trace-results.jsonl'), result.stdout);
     }
     collectCoverage(suite.raw, join(reports, 'raw'));
   } finally { suite.close(); }
@@ -721,7 +727,7 @@ function openSuite(directory: string, testFile: string, environment: Record<stri
 
 // Candidate code runs in this job and writes the test report that its outputs come from, so the check result accepts
 // only the narrow repair shape.
-export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string, sandbox?: Sandbox): Coverage {
+export function validateTests(candidate: string, baseline: string, policy: Policy, reports: string, sandbox?: Sandbox, trace = false): Coverage {
   const measured = validateHiddenLines(candidate, baseline, policy);
   let before: Coverage;
   try {
@@ -736,7 +742,7 @@ export function validateTests(candidate: string, baseline: string, policy: Polic
   } catch (error) {
     throw new Error(`Baseline tests failed before the candidate ran: ${error instanceof Error ? error.message : String(error)}`);
   }
-  const after = runTestSuite(candidate, policy, join(reports, 'candidate'), true, sandbox);
+  const after = runTestSuite(candidate, policy, join(reports, 'candidate'), true, sandbox, trace);
   const changed = changedSources(candidate, measured);
   if (changed.length) throw sourceFailure(changed, policy);
   const failures = coverageFailures(before, after, policy);
@@ -765,7 +771,7 @@ if (import.meta.main) {
     const baseline = resolve(process.argv[4] ?? 'baseline');
     const reports = resolve(process.env.SDLC_COVERAGE_DIR ?? '.sdlc-output/coverage');
     reportFailure(() => {
-      const after = validateTests(candidate, baseline, policy, reports, sandboxFromEnvironment());
+      const after = validateTests(candidate, baseline, policy, reports, sandboxFromEnvironment(), process.env.SDLC_KIND === 'build');
       console.log(`Coverage passed: lines ${after.total.lines.pct}%, branches ${after.total.branches.pct}%`);
     }, 'Test validation failed');
   } else if (command === 'baseline') {

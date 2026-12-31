@@ -1,11 +1,12 @@
-import { approvePlan, digest, makePlan, parseCommand, type Phase } from './domain.ts';
+import { approvePlan, buildHash, digest, makePlan, parseCommand, type Phase } from './domain.ts';
 import { approvedGrants, assertFrozen, bindBuildPlan, budgetStop, buildComment, buildPolicy, BuildRefusal, freezeBuild, frozenBuild,
   SpecBaselineDefect, staleBuild, type BuildBaseline } from './build.ts';
 import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, type LockStore, type PublicationState } from './locks.ts';
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
-import { acceptBudgetStop, changeAuthority, changeLimits, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
+import { acceptBudgetStop, changeAuthority, changeLimits, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges,
+  type SnapshotEntry } from './changes.ts';
 import { allocate, changeRecord, checkFeatures, classifyFindings, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
   type ProposalSnapshot } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
@@ -23,6 +24,7 @@ import {
 } from './lifecycle.ts';
 import { afterGate, afterTasks, isCheck, profileFor, runsBaselinePreflight, stageForPhase } from './profiles.ts';
 import { intakeDecision, labelPresence, refusalText, resolveSpecMode } from './intake.ts';
+import { validateConvergence, validateTraceReceipt } from './traceability.ts';
 
 export interface Issue {
   number: number;
@@ -61,6 +63,7 @@ export interface Platform extends LockStore {
   supersedeSpec(state: Lifecycle): Promise<void>;
   buildBaseline(base: Baseline, mode?: 'snapshot' | 'with-tests'): Promise<BuildBaseline>;
   baselineTests(state: Lifecycle): Promise<string[]>;
+  sourceFiles(sha: string): Promise<ReadonlyMap<string, SnapshotEntry>>;
   integration(state: Lifecycle): Promise<string>;
   applyIntegration(state: Lifecycle, job: Job, expectedHash: string): Promise<string>;
   publishMaintenance(state: Lifecycle, recoveryId: string, hash: string): Promise<number>;
@@ -533,6 +536,13 @@ export class Controller {
         state.resumePhase = 'coding';
         state.phase = 'blocked';
         state.error = this.message(error);
+        await this.platform.save(record);
+        await this.status(state);
+        return;
+      }
+      if (state.kind === 'build') {
+        state.phase = 'blocked';
+        state.error = 'Build gates passed. Build publication requires the build manifest publisher.';
         await this.platform.save(record);
         await this.status(state);
         return;
@@ -1023,6 +1033,16 @@ export class Controller {
       }
       if (state.kind === 'build' && report.changes.length) baselineTests = await this.platform.baselineTests(state);
       validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state, baselineTests));
+      if (state.kind === 'build' && job.stage === 'validate' && report.outcome === 'pass') {
+        const build = frozenBuild(state);
+        if (!job.planHash || run.conclusion !== 'success') throw new Error('Build validation did not complete successfully');
+        validateTraceReceipt(report.traceability, build, buildHash(build), job.planHash, this.policy);
+      }
+      if (state.kind === 'build' && job.stage === 'review' && job.purpose !== 'pr_feedback') {
+        if (report.outcome === 'pass' && !hasEvidence(state, 'validate')) throw new Error('Build review requires current traceability evidence');
+        const files = report.trace && Object.keys(report.trace).length ? await this.platform.sourceFiles(job.inputSha) : new Map();
+        validateConvergence(report, frozenBuild(state), files, this.policy);
+      }
       if (state.kind === 'spec_change' && job.stage === 'review' && job.purpose !== 'pr_feedback') {
         if (report.outcome === 'changes_requested' && !report.findings?.length ||
             report.outcome === 'pass' && report.findings?.length ||
@@ -1273,7 +1293,8 @@ export class Controller {
     }
     if (report.outcome === 'changes_requested') {
       if (['research', 'decompose'].includes(job.stage)) return this.failed(record, report.summary);
-      requestRepair(state, report.findings?.length ? JSON.stringify(report.findings) : report.summary, this.policy.maxRepairs);
+      requestRepair(state, Array.isArray(report.convergence) ? JSON.stringify(report.convergence) :
+        report.findings?.length ? JSON.stringify(report.findings) : report.summary, this.policy.maxRepairs);
       await this.platform.save(record);
       return;
     }
@@ -1363,6 +1384,8 @@ export class Controller {
       state.evidence.push({ stage: job.stage, sha: state.headSha, jobId: job.id, runId: run.id, summary: report.summary,
         ...(job.specHash ? { specHash: job.specHash } : {}),
         ...(state.kind ? { kind: state.kind } : {}),
+        ...(report.traceability ? { traceability: report.traceability } : {}),
+        ...(report.convergence === 'converged' && report.trace ? { trace: report.trace } : {}),
         ...(report.advisories && this.policy.prFeedback?.sources.includes('pipeline_codeql') ? { advisories: report.advisories } : {}) });
       if (state.decisionRecovery || state.prFeedback || state.kind === 'spec_change') {
         if (job.stage === 'document' && report.changes.length) {

@@ -5,17 +5,19 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
-import { checkedSpecInputs } from './build.ts';
+import { checkedBuildSnapshot, checkedSpecInputs, frozenBuild } from './build.ts';
 import { assessChanges, changeAuthority, changeLimits, describeCapabilities, isRepairableSourcePath, isSafePath, validateChanges,
   type Capabilities, type ChangeContext } from './changes.ts';
-import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, reportSchema, resolvePolicy, shaSchema, specPolicySchema, workerReportSchema, type Blocker, type Change,
-  type Policy } from './contracts.ts';
+import { advisoriesSchema, assertReportFor, blockerSchema, coverageNumbersSchema, lifecycleSchema, policySchema, reportSchema, resolvePolicy, shaSchema, specPolicySchema,
+  traceabilitySchema, workerReportSchema, type Blocker, type Change, type Policy } from './contracts.ts';
 import { dependencyChanges, dependencyPlan, validatePlanPolicy, verifyDependencyFiles } from './dependencies.ts';
+import { buildHash } from './domain.ts';
 import { feedbackFixes } from './feedback.ts';
 import { GitHub } from './github.ts';
 import { activeDecisions, assertJobAuthorization, BudgetExceeded, currentBaselineCoverage, executionHash, type Lifecycle, type LifecycleKind, type Stage,
   type TargetRef } from './lifecycle.ts';
 import { checkJobs, isCheck, lifecycleKinds, profileFor } from './profiles.ts';
+import { readUntrusted } from './sandbox.ts';
 import { bundleFile, createBundle, manifestFile, manifestSchema, materialize, readManifest, requireFrozenBuild,
   sourceCommits, sourceDirectory, sourceMetadata, verifyManifest, workerTarget } from './source.ts';
 import { checkSpecSnapshot, requirementsSchema, specFeature, specHash, specInputRules, specIssue,
@@ -23,6 +25,7 @@ import { checkSpecSnapshot, requirementsSchema, specFeature, specHash, specInput
 import { renderProposal } from './spec-proposal.ts';
 import { readSpecBase, readSpecFiles, SpecInputError } from './spec-io.ts';
 import { registryPath } from './targets.ts';
+import { buildTraceIds, encodeTraceability, readTraceTests, runtimeReportLimit, TraceFailure, traceTests } from './traceability.ts';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -300,12 +303,13 @@ function checkPermissions(): void {
   if (!result.allowed) process.exitCode = 1;
 }
 
-type Reporter = 'security' | 'codeql' | 'tests';
+type Reporter = 'security' | 'codeql' | 'tests' | 'traceability';
 const reporterLabels: Record<Reporter, string> = { security: 'Security scan diagnostics (untrusted scanner data)',
-  codeql: 'CodeQL diagnostics (untrusted scanner data)', tests: 'Test diagnostics (untrusted check data)' };
+  codeql: 'CodeQL diagnostics (untrusted scanner data)', tests: 'Test diagnostics (untrusted check data)',
+  traceability: 'Build traceability diagnostics' };
 
 // A check may request only the recovery that it can prove; any other blocker falls back to the generic one.
-function acceptsBlocker(reporter: Reporter, blocker: Blocker): boolean {
+function acceptsBlocker(reporter: Exclude<Reporter, 'traceability'>, blocker: Blocker): boolean {
   if (reporter === 'codeql') return true;
   const paths = [...blocker.paths, ...blocker.diagnostics.flatMap(item => item.path ? [item.path] : [])];
   const only = (tool: string) => blocker.diagnostics.length > 0 && blocker.diagnostics.every(item => item.tool === tool);
@@ -361,7 +365,7 @@ function checks(): void {
   if (!isCheck(stage)) throw new Error('Unexpected check stage');
   const results = JSON.parse(process.env.SDLC_CHECK_RESULTS ?? '{}') as Record<string, {
     result?: string; outputs?: { kind?: string; baseline_preflight?: string; spec_hash?: string; diagnostics?: string; blocker?: string; integration_hash?: string;
-      coverage?: string; advisories?: string };
+      coverage?: string; advisories?: string; traceability?: string };
   }>;
   const profile = profileFor(z.enum(lifecycleKinds).parse(results.prepare?.outputs?.kind ?? 'delivery'));
   if (process.env.SDLC_KIND !== undefined && process.env.SDLC_KIND !== results.prepare?.outputs?.kind) {
@@ -372,6 +376,14 @@ function checks(): void {
   const integrationJob = target ? 'source' : 'integration';
   const { required } = checkJobs(profile, stage, target);
   const failed = required.filter(name => results[name]?.result !== 'success');
+  let traceability: z.infer<typeof traceabilitySchema> | undefined;
+  if (required.includes('traceability') && !failed.length) {
+    const encoded = results.traceability?.outputs?.traceability;
+    if (encoded && encoded.length <= 24_000) {
+      try { traceability = traceabilitySchema.parse(JSON.parse(encoded)); } catch { /* Missing receipt fails the gate below. */ }
+    }
+    if (!traceability) failed.push('traceability_receipt');
+  }
   const baseline = results.prepare?.outputs?.baseline_preflight === 'true';
   const candidateHash = profile.kind === 'spec_change' && !baseline ? results.prepare?.outputs?.spec_hash : undefined;
   if (profile.kind === 'spec_change' && (baseline ? stage !== 'validate' : !candidateHash)) {
@@ -395,6 +407,7 @@ function checks(): void {
   }
   if (failed.includes('codeql')) reporters.push('codeql');
   if (stage === 'validate' && profile.validate.includes('tests') && results.tests?.result === 'failure') reporters.push('tests');
+  if (required.includes('traceability') && results.traceability?.result === 'failure') reporters.push('traceability');
   let diagnostics = '';
   for (const reporter of reporters) {
     const encoded = results[reporter]?.outputs?.diagnostics;
@@ -412,7 +425,7 @@ function checks(): void {
   let blocker: Blocker | undefined;
   for (const reporter of reporters) {
     const reported = decode(results[reporter]?.outputs?.blocker);
-    if (reported && acceptsBlocker(reporter, reported)) {
+    if (reported && reporter !== 'traceability' && acceptsBlocker(reporter, reported)) {
       blocker = reported;
       break;
     }
@@ -423,7 +436,8 @@ function checks(): void {
     results.tests?.result === 'failure' && failed.length === 1 ?
     specDefect(process.env.SDLC_SPEC_FAILURE, url, baseline) : undefined;
   if (defect) blocker = defect.blocker;
-  if (failed.length && !blocker) blocker = { category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
+  if (failed.length && !blocker && !(failed.length === 1 && failed[0] === 'traceability' && diagnostics)) blocker = {
+    category: 'incomplete_work' as const, scope: 'repository' as const, paths: [],
     constraint: 'Required deterministic checks have not completed successfully', diagnostics: failed.map(name => ({
       tool: 'platform' as const, message: `${name}: ${results[name]?.result ?? 'missing'}` })),
     remedies: ['Inspect the failed check and retry only within the bounded recovery budget'] };
@@ -438,7 +452,8 @@ function checks(): void {
     scan: profile.scan.includes('codeql') ? 'CodeQL, dependency audit, and secret scanning passed.' : 'Secret scanning passed.',
     integrate: 'Approved baseline and retained feature trees were integrated without overlapping changes.',
     validate: profile.validate.includes('spec-check') ? 'Spec check passed.' :
-      'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.',
+      'Baseline and candidate test suites passed; candidate coverage meets the fixed thresholds and non-regression requirement.' +
+        (traceability ? ' Build traceability passed.' : ''),
   };
   const report = reportSchema.parse({ jobId, inputSha, kind: profile.kind,
     ...(candidateHash ? { specHash: candidateHash } : {}),
@@ -446,11 +461,40 @@ function checks(): void {
     summary: defect?.summary ?? (failed.length ? `Required checks failed or did not run: ${failed.join(', ')}. Inspect ${url}.${diagnostics}` : success[stage]),
     ...(blocker ? { blocker } : {}), ...(stage === 'integrate' && !failed.length ? { integrationHash } : {}),
     ...(baselineCoverage ? { baselineCoverage } : {}),
+    ...(traceability ? { traceability } : {}),
     ...(advisories ? { advisories: advisoriesSchema.parse(JSON.parse(advisories)) } : {}),
     changes: [],
   });
   mkdirSync('.sdlc-output', { recursive: true });
   writeFileSync('.sdlc-output/result.json', JSON.stringify(report));
+}
+
+function checkTraceability() {
+  const { state, policy } = z.object({ state: lifecycleSchema, policy: policySchema })
+    .parse(JSON.parse(readFileSync('.sdlc-context.json', 'utf8')));
+  prepareContext(state, { issue: Number(process.env.SDLC_ISSUE), job: process.env.SDLC_JOB ?? '',
+    sourceSha: process.env.SDLC_SOURCE_SHA ?? '', controlSha: process.env.SDLC_CONTROL_SHA ?? '', stage: 'validate', kind: 'build' });
+  if (!policy.spec || !state.job?.planHash) throw new Error('Missing build validation policy or plan');
+  const build = frozenBuild(state);
+  const { records, manifest } = checkedBuildSnapshot(build, readSpecFiles('baseline', policy.spec), policy.spec);
+  const { active, retired } = buildTraceIds(build);
+  const effective = new Set(Object.values(records).flatMap(feature => [
+    ...Object.keys(feature.active),
+    ...Object.keys(feature.retired).filter(id => manifest?.built[id]),
+  ]).filter(id => !retired.has(id)));
+  const output = process.env.GITHUB_OUTPUT;
+  const report = process.env.SDLC_TRACE_RESULTS;
+  if (!output) throw new Error('Missing traceability output destination');
+  try {
+    const runtime = report ? readUntrusted(report, runtimeReportLimit) : undefined;
+    if (!runtime) throw new Error('Missing bounded test results for traceability');
+    const tests = traceTests(readTraceTests('source', policy), readTraceTests('baseline', policy), runtime.toString('utf8'),
+      active, effective, retired);
+    appendFileSync(output, `traceability=${encodeTraceability({ tests, buildHash: buildHash(build), planHash: state.job.planHash })}\n`);
+  } catch (error) {
+    if (error instanceof TraceFailure) appendFileSync(output, `diagnostics=${JSON.stringify(error.message)}\n`);
+    throw error;
+  }
 }
 
 function integrationBlocker(error: unknown) {
@@ -569,6 +613,7 @@ if (import.meta.main) {
   else if (operation === 'collect') collect();
   else if (operation === 'check') checkPermissions();
   else if (operation === 'checks') checks();
+  else if (operation === 'traceability') checkTraceability();
   else if (operation === 'integrate') await integration();
   else if (operation === 'dependencies') dependencies();
   else if (operation === 'source') await source();

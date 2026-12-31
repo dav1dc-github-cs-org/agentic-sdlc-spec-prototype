@@ -13,7 +13,7 @@ import type { CopilotThread, FeaturePull } from '../src/feedback.ts';
 import { acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertJobAuthorization, branchFor, createLifecycle,
   currentBaselineCoverage, resolvedRequirements, startJob, type Job, type Lifecycle, type Task } from '../src/lifecycle.ts';
 import type { LockOwner } from '../src/locks.ts';
-import { approvePlan, makePlan, planHash } from '../src/domain.ts';
+import { approvePlan, buildHash, makePlan, planHash } from '../src/domain.ts';
 import { fileDigest } from '../src/dependencies.ts';
 import { buildManifestPath, checkSpecSnapshot, computeDelta, constitutionPath, parseSpec, requirementBlocks,
   requirementHash, requirementsSchema, specHash, type BuildManifest } from '../src/spec.ts';
@@ -101,6 +101,8 @@ class FakePlatform implements Platform {
     return this.builds.get(base.sha)!;
   }
   async baselineTests() { return this.immutableTests; }
+  trees = new Map<string, Map<string, { type: string; mode: string }>>();
+  async sourceFiles(sha: string) { return this.trees.get(sha) ?? new Map(); }
   specFiles = new Map<string, string>();
   async specCandidate(state: Lifecycle) {
     return specHash((await this.proposalBase(state.headSha, ['012', '013'])).requirements);
@@ -5368,6 +5370,104 @@ async function buildCoding(setup?: BuildSetup, plan?: Partial<Report>, controlle
   assert.equal(context.platform.stored!.state.job!.stage, 'code');
   return context;
 }
+
+test('build validation binds traceability to the job, candidate, freeze, and approved plan', async () => {
+  const { platform, controller } = await buildCoding();
+  platform.patch(state => {
+    state.job = undefined;
+    state.phase = 'validating';
+    for (const task of state.tasks) task.completed = true;
+  });
+  await controller.tick(123);
+  const state = platform.stored!.state;
+  const job = state.job!;
+  const path = 'test/reader.test.ts';
+  const traceability = { buildHash: buildHash(frozenBuild(state)), planHash: job.planHash!,
+    tests: { 'REQ-012-001': [{ path, name: ['REQ-012-001 reads the note'] }] } };
+  platform.finish({ kind: 'build', traceability: { ...traceability, planHash: 'a'.repeat(64) } });
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Missing or mismatched build traceability evidence/);
+  assert.equal(platform.stored!.state.evidence.length, 0);
+  const retry = platform.stored!.state.job!;
+  assert.notEqual(retry.id, job.id);
+  platform.finish({ kind: 'build', traceability });
+  platform.reply('/sdlc pause', 'maintainer');
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'paused');
+  assert.equal(platform.stored!.state.evidence.length, 0);
+  platform.reply('/sdlc resume', 'maintainer');
+  await controller.tick(123);
+  const resumed = platform.stored!.state.job!;
+  assert.notEqual(resumed.id, retry.id);
+  platform.finish({ kind: 'build', jobId: retry.id, traceability });
+  await controller.tick(123);
+  assert.match(platform.stored!.state.error!, /Stale or unrecognized worker result/);
+  assert.equal(platform.stored!.state.evidence.length, 0);
+  const current = platform.stored!.state.job!;
+  platform.finish({ kind: 'build', traceability });
+  await controller.tick(123);
+  assert.deepEqual(platform.stored!.state.evidence[0]?.traceability, traceability);
+  assert.equal(platform.stored!.state.evidence[0]?.jobId, current.id);
+  assert.equal(platform.stored!.state.evidence[0]?.sha, current.inputSha);
+});
+
+test('build convergence rejects fake paths and incomplete traces and bounds the repair loop', async () => {
+  const id = 'REQ-012-001';
+  const path = 'test/reader.test.ts';
+  const code = 'apps/notes/main.js';
+  const complete = { [id]: { code: [code], tests: [path] } };
+  for (const variant of ['fake path', 'missing trace', 'outside scope', 'repair', 'converged'] as const) {
+    const { platform, controller } = await buildCoding(undefined, undefined, { ...specPolicy, maxRepairs: 1 });
+    const enter = async () => {
+      platform.patch(state => {
+        state.job = undefined;
+        state.phase = 'reviewing';
+        state.headSha = 'b'.repeat(40);
+        for (const task of state.tasks) task.completed = true;
+        const build = frozenBuild(state);
+        state.evidence = [{ stage: 'validate', kind: 'build', sha: state.headSha, jobId: 'validation', runId: 7,
+          summary: 'Build validation passed', specHash: build.specHash, traceability: {
+            buildHash: buildHash(build), planHash: state.plan!.hash, tests: { [id]: [{ path, name: [id] }] },
+          } }];
+        for (const stage of ['scan', 'security', 'test', 'document'] as const) {
+          state.evidence.push({ stage, kind: 'build', sha: state.headSha, jobId: stage, runId: 7,
+            summary: 'Passed', specHash: build.specHash });
+        }
+      });
+      await controller.tick(123);
+      platform.trees.set(platform.stored!.state.headSha, new Map([code, path].map(name => [name, { type: 'blob', mode: '100644' }])));
+    };
+    await enter();
+    if (variant === 'converged') {
+      platform.finish({ convergence: 'converged', trace: complete });
+      await controller.tick(123);
+      assert.deepEqual(platform.stored!.state.evidence.find(item => item.stage === 'review')?.trace, complete);
+      assert.match(platform.stored!.state.error!, /requires the build manifest publisher/);
+      assert.equal(platform.stored!.state.publishIntent, undefined);
+    } else if (variant !== 'repair') {
+      if (variant === 'outside scope') platform.finish({ outcome: 'changes_requested', convergence: [{ id: 'REQ-013-001', gap: 'Add a test' }] });
+      else platform.finish({ convergence: 'converged', trace: variant === 'missing trace' ? {} :
+        { [id]: { ...complete[id], code: ['apps/notes/missing.js'] } } });
+      await controller.tick(123);
+      assert.match(platform.stored!.state.error!, /Trace path is not a file|complete build trace|in-scope convergence gaps/);
+      assert.equal(platform.stored!.state.repairs, 0);
+    } else {
+      const gap: Partial<Report> = { outcome: 'changes_requested', trace: complete, convergence: [{ id, gap: 'Check the blank note case' }] };
+      platform.finish(gap);
+      await controller.tick(123);
+      assert.equal(platform.stored!.state.phase, 'coding');
+      assert.equal(platform.stored!.state.repairs, 1);
+      assert.match(platform.stored!.state.feedback, /REQ-012-001/);
+      await enter();
+      platform.finish(gap);
+      await controller.tick(123);
+      assert.equal(platform.stored!.state.phase, 'blocked');
+      assert.match(platform.stored!.state.error!, /Repair budget exhausted/);
+    }
+    assert.equal(platform.stored!.state.evidence.some(item => item.stage === 'review'), variant === 'converged');
+    assert.equal(platform.published, 0);
+  }
+});
 
 test('build decomposition accepts exactly the frozen scope and gives every retired requirement a removal task of its own', async () => {
   const setup: BuildSetup = input => { input.files.set(buildManifestPath, changedManifest); };

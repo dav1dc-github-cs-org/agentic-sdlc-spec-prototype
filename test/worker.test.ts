@@ -955,7 +955,16 @@ test('check results use the verified kind, not the dispatch kind or the last sca
       assert.throws(() => execute('spec_change', 'scan', { prepare: ok, security: ok }, target), /kind does not match/);
       const build = { ...inputs, prepare: { ...ok, outputs: { kind: 'build' } }, tests: ok };
       assert.match(execute('build', 'validate', build, target).summary, /traceability/);
-      assert.equal(execute('build', 'validate', { ...build, traceability: ok }, target).outcome, 'pass');
+      assert.match(execute('build', 'validate', { ...build, traceability: ok }, target).summary, /traceability_receipt/);
+      const evidence = { buildHash: digest('freeze'), planHash: digest('plan'), tests: {} };
+      const outputs = { traceability: JSON.stringify(evidence) };
+      assert.deepEqual(execute('build', 'validate', { ...build, traceability: { ...ok, outputs } }, target).traceability, evidence);
+      assert.equal(execute('build', 'validate', { ...build, traceability: { result: 'skipped', outputs } }, target).traceability, undefined);
+      const failure = execute('build', 'validate', { ...build, traceability: { result: 'failure',
+        outputs: { diagnostics: JSON.stringify('Unknown requirement: REQ-012-001: test/reader.test.ts') } } }, target);
+      assert.equal(failure.outcome, 'changes_requested');
+      assert.equal(failure.blocker, undefined);
+      assert.match(failure.summary, /Unknown requirement: REQ-012-001/);
     }
     writeFileSync(audit, JSON.stringify({ diagnostics: JSON.stringify('Audit failed first') }));
     const security = { result: 'failure', outputs: { diagnostics: JSON.stringify('Secret scan failed') } };

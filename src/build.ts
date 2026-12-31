@@ -238,15 +238,21 @@ function specInputs(build: FrozenBuild, files: ReadonlyMap<string, string>, limi
 // A worker derives the frozen spec and manifest hashes from its own checkout before it shows any text to an agent.
 // A checkout that fails the spec rules or lacks the constitution has left the frozen snapshot, so the refusal is the same.
 export function checkedSpecInputs(build: FrozenBuild, source: SpecFiles, limits: SpecPolicy) {
+  const { files } = checkedBuildSnapshot(build, source, limits);
+  return specInputs(build, files, limits);
+}
+
+export function checkedBuildSnapshot(build: FrozenBuild, source: SpecFiles, limits: SpecPolicy) {
   const files = new Map([...source].map(([path, file]) => [path, typeof file === 'string' ? file : file.content]));
   const manifest = files.get(buildManifestPath);
-  let current: string | undefined;
-  try { current = files.has(constitutionPath) ? specHash(checkedRecords(files, limits)) : undefined; }
+  let records: RequirementsByFeature | undefined;
+  try { if (files.has(constitutionPath)) records = checkedRecords(files, limits); }
   catch (error) { if (!(error instanceof SpecBaselineDefect)) throw error; }
-  if (current !== build.specHash || (manifest === undefined ? null : createHash('sha256').update(manifest).digest('hex')) !== build.manifestHash) {
+  if (!records || specHash(records) !== build.specHash ||
+      (manifest === undefined ? null : createHash('sha256').update(manifest).digest('hex')) !== build.manifestHash) {
     throw new BuildRefusal(staleBuild);
   }
-  return specInputs(build, files, limits);
+  return { files, records, manifest: manifest === undefined ? undefined : buildManifestSchema.parse(JSON.parse(manifest)) };
 }
 
 function checkSize(comment: string) {
