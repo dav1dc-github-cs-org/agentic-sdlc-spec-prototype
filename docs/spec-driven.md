@@ -338,7 +338,8 @@ One issue is unique in its repository or target. No counter is necessary.
 Use YAML front matter with the issue URL, `changeType` (`feature` or `fix`),
 the approved plan hash, the approver login, and, for a fix only, the `fix`
 classification (`spec_gap`, `spec_defect`, or `implementation_defect`).
-Follow it with the approved rationale and a delta table in ID order.
+Follow it with the first 2,000 Unicode code points of the trimmed approved
+plan and a delta table in final ID order.
 Use `add`, `modify`, or `retire`. Use `-` for the absent side of a change.
 The two plan approval hashes and the commit ID in these examples are sample
 external inputs, not digests of the feature files.
@@ -602,7 +603,10 @@ flowchart TD
   Review -->|Approved text finding| Stop
   Repair -->|Yes, within budget| Write
   Repair -->|No| Stop
-  Review -->|Pass| Publish["Controller publishes the spec PR"]
+  Review -->|Pass| Movement{"Default branch change?"}
+  Movement -->|Affected feature or constitution| Stop
+  Movement -->|Other specs| Integrate["Merge snapshots and discard all earlier evidence"] --> Gates
+  Movement -->|No spec or trusted change| Publish["Controller publishes the spec PR"]
   Publish -->|Revise while open| Revise["Close superseded PR and retain locks"]
   Revise --> Base
   Publish -->|Human review and merge| Merge["Verify merge and release locks; not yet built"]
@@ -704,7 +708,8 @@ affected features at the registered input commit. It checks the result
 against the approved baseline, not the previous repair. It checks exact
 block bytes and compares all additions, modifications, retirements and
 their hashes. It derives `requirements.json` with the new `bodyHash`,
-`planHash` and retained tombstones. Only the controller can supply these
+`planHash` and retained tombstones. It also generates one issue-specific
+[change record](#change-record), not a global index. Only the controller can supply these
 files to `applyChanges`. The commit, replay digest and expected tree include
 their exact bytes. The complete diff must qualify for the reduced gates.
 
@@ -958,10 +963,11 @@ separate security review.
 
 The table covers existing records. A writer can revise or cancel a refused
 build. For `spec_baseline_defect`, a writer can also retry the freeze after
-a human repairs the default branch. The table
-reserves `pr_open` revision for spec changes. Until spec publication can
-close and supersede the old PR, the controller refuses that operation and
-does not list it in the controls.
+a human repairs the default branch. Only a spec change allows revision
+in `pr_open`. The controller records the feedback and PR number before
+closure. It checks the bot, marker, repository, branch, base and exact head
+again on recovery. It resumes the same revision after a confirmed closure
+without releasing locks. A merge takes precedence over supersession.
 
 ### Lock recovery and publication
 

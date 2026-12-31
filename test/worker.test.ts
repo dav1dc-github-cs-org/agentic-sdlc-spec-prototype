@@ -371,11 +371,12 @@ globalThis.fetch = async (input, init) => {
         block: '#### REQ-123-001\n\nSee REQ-123-001.\n\n- Given a note, When I open it, Then I see it\n\n' }]);
     writer.job = undefined;
     writer.phase = 'scanning';
+    writer.spec.integratedSha = 'd'.repeat(40);
     writer.spec.specHash = digest('spec candidate');
     const specGate = startJob(writer, 'scan', job.createdAt);
     const specScan = execute('spec-scan', writer, { SDLC_JOB: specGate.id, SDLC_STAGE: 'scan', SDLC_KIND: 'spec_change' });
     assert.equal(specScan.result.status, 0, specScan.result.stderr);
-    assert.equal(readFileSync(specScan.output, 'utf8'), `base_sha=${sourceSha}\nscan_sha=${sourceSha}\nmeasure_baseline=false\n` +
+    assert.equal(readFileSync(specScan.output, 'utf8'), `base_sha=${writer.spec.integratedSha}\nscan_sha=${sourceSha}\nmeasure_baseline=false\n` +
       `kind=spec_change\nscanners=["secrets"]\ncodeql=false\nvalidation=spec-check\nbaseline_preflight=false\nspec_hash=${specGate.specHash}\n`);
     const plain = execute('plain-kind', state, { SDLC_KIND: 'delivery' });
     assert.equal(plain.result.status, 0, plain.result.stderr);

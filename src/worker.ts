@@ -182,7 +182,7 @@ export async function prepare(registry = join(root, registryPath)): Promise<void
     currentBaselineCoverage(record.state, job.controlSha));
   // Only a baseline preflight measures coverage, and only of the probed baseline that it scans.
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT,
-    `base_sha=${shaSchema.parse(record.state.baseSha)}\nscan_sha=${job.probeSha ?? input.sourceSha}\n` +
+    `base_sha=${sourceCommits(record.state).base}\nscan_sha=${job.probeSha ?? input.sourceSha}\n` +
     `measure_baseline=${job.purpose === 'baseline_preflight' && profile.preflight !== 'spec'}\n`);
   if (process.env.GITHUB_OUTPUT && input.kind !== undefined) {
     const scanners = profile.scan.filter(scanner => scanner !== 'codeql');

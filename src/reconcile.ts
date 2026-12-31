@@ -60,6 +60,15 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
     }
   };
 
+  // Include all stored owners, not just labeled issues. The terminal tick reaps locks before it needs issue access.
+  const scan = async (github: GitHub, controller: Controller, target?: Target, ticked?: Set<number>) => {
+    let ok = true;
+    for (const number of await github.activeIssues()) {
+      if (!ticked?.has(number)) ok = await tick(controller, number, target) && ok;
+    }
+    return ok;
+  };
+
   const reconcileTarget = async (target: Target, issues?: number[]) => {
     let ok = true;
     try {
@@ -84,9 +93,8 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
           error(`${target.repository} intake: ${message(failure)}`);
         }
       }
-      for (const number of issues ?? await github.activeIssues()) {
-        if (!ticked.has(number)) ok = await tick(controller, number, target) && ok;
-      }
+      if (!issues) ok = await scan(github, controller, target, ticked) && ok;
+      else for (const number of issues) ok = await tick(controller, number, target) && ok;
     } catch (failure) {
       error(`${target.repository}: ${message(failure)}`);
       return false;
@@ -108,12 +116,11 @@ export async function reconcile(options: ReconcileOptions): Promise<boolean> {
   const controller = new Controller(self, policy, options.clock);
   const intake = parseIntakeEvent(event, policy, controller.specMode);
   const selected = options.issue || intake?.issueNumber || event.issue?.number || run?.issue;
-  let ok = true;
-  for (const number of selected ? [selection(selected, 'issue number')] : await self.activeIssues()) {
-    ok = await tick(controller, number, undefined, intake?.issueNumber === number ? intake : undefined) && ok;
+  if (selected) {
+    const number = selection(selected, 'issue number');
+    return tick(controller, number, undefined, intake?.issueNumber === number ? intake : undefined);
   }
-  if (!selected) {
-    for (const target of options.registry.targets.filter(item => item.enabled)) ok = await reconcileTarget(target) && ok;
-  }
+  let ok = await scan(self, controller);
+  for (const target of options.registry.targets.filter(item => item.enabled)) ok = await reconcileTarget(target) && ok;
   return ok;
 }

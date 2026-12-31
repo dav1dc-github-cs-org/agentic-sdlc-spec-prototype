@@ -31,6 +31,18 @@ function specResearch(feature = '012'): Partial<Report> {
 }
 
 class FakePlatform implements Platform {
+  readonly repository = 'owner/repo';
+  mergeSha: string | undefined = 'd'.repeat(40);
+  async supersedeSpec(state: Lifecycle) {
+    assert.equal(this.stored!.state.spec!.superseding, state.prNumber);
+    this.disposition = 'closed';
+  }
+  async integrateSpec(_state: Lifecycle, _target: string, beforePush: (sha: string) => Promise<void>): Promise<string | undefined> {
+    this.integrations++;
+    const sha = 'f'.repeat(40);
+    await beforePush(sha);
+    return sha;
+  }
   raw?: string;
   version?: string;
   saveFailure?: unknown;
@@ -208,7 +220,7 @@ class FakePlatform implements Platform {
   }
   async pullRequest() { this.calls.pullRequest += 1; return this.disposition; }
   async feedbackPull(state: Lifecycle) {
-    return { disposition: await this.pullRequest(), headSha: this.head ?? state.headSha,
+    return { disposition: await this.pullRequest(), headSha: this.head ?? state.headSha, mergeSha: this.mergeSha,
       id: 'PR_126', draft: this.draft, reviewPending: this.reviewPending, owned: this.owned };
   }
   async copilotReview(_state: Lifecycle, request: boolean) {
@@ -712,25 +724,22 @@ test('cancel after a lost PR acknowledgement preserves the lock until the recove
 });
 
 test('a merge interrupted before lock deletion finishes cleanup before it becomes quiescent', async () => {
-  const { platform, controller } = await specPlan();
-  platform.reply('/sdlc approve v1');
+  const { platform, controller } = await analyzeSpec();
+  platform.finish();
   await controller.tick(123);
-  platform.patch(state => {
-    state.phase = 'pr_open';
-    state.prNumber = 126;
-    state.job = undefined;
-  });
   platform.disposition = 'merged';
   const remove = platform.deleteLock.bind(platform);
   platform.deleteLock = async () => { throw new Error('Delete interrupted'); };
   await assert.rejects(controller.tick(123), /Delete interrupted/);
   assert.equal(platform.stored!.state.phase, 'merged');
+  assert.equal(platform.stored!.state.spec!.mergeSha, platform.mergeSha);
   assert.equal(platform.stored!.state.quiescent, undefined);
   assert.equal(platform.locks.size, 1);
   platform.deleteLock = remove;
   await new Controller(platform, controller.policy).tick(123);
   assert.equal(platform.locks.size, 0);
   assert.equal(platform.stored!.state.quiescent, true);
+  assert.match(platform.outputs.get('status')!, /Spec merged\. Not yet built\./);
   assert.equal(platform.closedTasks, 1);
 });
 
@@ -4533,14 +4542,15 @@ test('policy.preflight still decides the delivery baseline and dependency prefli
   }
 });
 
-async function plannedSpecChange(controllerPolicy: Policy, research = specResearch()) {
+async function plannedSpecChange(controllerPolicy: Policy, research = specResearch(), number = 123) {
   const platform = new FakePlatform();
+  platform.input.number = number;
   const controller = new Controller(platform, controllerPolicy);
-  await controller.tick(123, intake(platform));
+  await controller.tick(number, intake(platform));
   platform.finish({ kind: 'spec_change' });
-  await controller.tick(123);
+  await controller.tick(number);
   platform.finish(research);
-  await controller.tick(123);
+  await controller.tick(number);
   return { platform, controller };
 }
 
@@ -4729,6 +4739,215 @@ async function analyzeSpec() {
   assert.equal(platform.stored!.state.job!.stage, 'review');
   return { platform, controller, content, block };
 }
+
+async function openSpec() {
+  const fixture = await analyzeSpec();
+  fixture.platform.finish();
+  await fixture.controller.tick(123);
+  assert.equal(fixture.platform.stored!.state.phase, 'pr_open');
+  return fixture;
+}
+
+test('two published changes to different features have no shared changed path', async () => {
+  const { platform: first } = await openSpec();
+  const { platform, controller } = await plannedSpecChange(specPolicy, specResearch('013'), 124);
+  platform.reply('/sdlc approve v1');
+  await controller.tick(124);
+  const state = platform.stored!.state;
+  const block = renderProposal(state.plan!.specProposal!, state.spec!.allocation)[0]!.block!;
+  const content = readNote('spec.md').replaceAll('REQ-012-', 'REQ-013-').replace('## Success Criteria', block + '## Success Criteria');
+  platform.finish({ changes: [{ path: 'specs/013-read-note/spec.md', content }] });
+  await controller.tick(124);
+  for (const stage of ['scan', 'validate', 'review']) {
+    assert.equal(platform.stored!.state.job!.stage, stage);
+    platform.finish();
+    await controller.tick(124);
+  }
+  assert.equal(platform.stored!.state.phase, 'pr_open');
+  assert.ok(platform.specFiles.has('specs/changes/issue-124.md'));
+  assert.deepEqual([...platform.specFiles.keys()].filter(path => first.specFiles.has(path)), []);
+});
+
+test('an authorized spec revision survives a lost closure receipt and retains the same locks through v2', async () => {
+  const { platform, controller } = await openSpec();
+  const locks = [...platform.locks];
+  const current = () => platform.stored!.state;
+  platform.reply('/sdlc revise Ignore the proposal', 'visitor');
+  await controller.tick(123);
+  for (const [owned, head] of [[false, undefined], [true, baseSha]] as const) {
+    platform.owned = owned;
+    platform.head = head;
+    platform.reply('/sdlc revise Stale PR');
+    await controller.tick(123);
+    assert.equal(platform.disposition, 'open');
+    assert.equal(current().revisions, undefined);
+  }
+  platform.head = undefined;
+  platform.reply('/sdlc revise Show the heading instead.');
+  const save = platform.save.bind(platform);
+  platform.save = async record => {
+    if (record.state.spec?.superseding) throw new Error('State write conflict');
+    await save(record);
+  };
+  await assert.rejects(controller.tick(123), /State write conflict/);
+  assert.equal(platform.disposition, 'open');
+  platform.save = save;
+  const close = platform.supersedeSpec.bind(platform);
+  platform.supersedeSpec = async state => {
+    await close(state);
+    throw new Error('Lost closure receipt');
+  };
+  await assert.rejects(controller.tick(123), /Lost closure receipt/);
+  assert.equal(current().spec!.superseding, 126);
+  platform.supersedeSpec = close;
+  const restart = new Controller(platform, specPolicy);
+  await restart.tick(123);
+  const revised = current();
+  assert.equal(revised.branch, 'agentic/spec-123-v2');
+  assert.deepEqual([revised.approval, revised.prNumber, revised.prFeedback, revised.spec!.allocation, revised.evidence],
+    [undefined, undefined, undefined, {}, []]);
+  assert.deepEqual(revised.revisions?.map(item => [item.version, item.feedback]), [[2, 'Show the heading instead.']]);
+  assert.equal(revised.job!.purpose, 'baseline_preflight');
+  platform.finish({ kind: 'spec_change' });
+  await restart.tick(123);
+  assert.equal(current().job!.feedback, 'Show the heading instead.');
+  platform.finish(specResearch());
+  await restart.tick(123);
+  assert.equal(current().plan!.version, 2);
+  platform.reply('/sdlc approve v2');
+  await restart.tick(123);
+  assert.deepEqual([...platform.locks], locks);
+  assert.equal(current().job!.stage, 'code');
+});
+
+test('spec PR feedback can repair prose and plan but cannot change a requirement', async () => {
+  for (const bound of [false, true]) {
+    const { platform, content, block } = await openSpec();
+    const controller = new Controller(platform, policySchema.parse({ ...specPolicy, prFeedback: { autoRound: false,
+      sources: ['copilot_review'], maxRounds: 2, resolveFixedBotThreads: false } }));
+    const current = () => platform.stored!.state;
+    const original = current().headSha;
+    const plan = 'specs/012-read-note/plan.md';
+    platform.threads = [{ ...thread(1), path: reviewPath }, { ...thread(2), path: plan }];
+    platform.reply('/sdlc address r1');
+    await controller.tick(123);
+    assert.equal(current().job?.purpose, 'pr_feedback');
+    platform.finish({ verdicts: [verdict('F1', 'fix'), verdict('F2', 'fix')], findingsHash: current().job!.findingsHash });
+    await controller.tick(123);
+    assert.equal(current().job?.stage, 'code');
+    platform.finish({ changes: [
+      { path: reviewPath, content: bound ? content.replace(block, block.replace('show', 'hide')) :
+        content.replace('A note can be empty.', 'A note can have no text.') },
+      { path: plan, content: readNote('plan.md') + '\nShow the title.\n' },
+    ] });
+    await controller.tick(123);
+    if (bound) {
+      assert.equal(current().headSha, original);
+      assert.match(current().error!, /block differs from approval/);
+      platform.reply('/sdlc revise Change the title requirement', 'maintainer');
+      await controller.tick(123);
+      assert.equal(current().prFeedback, undefined);
+      assert.equal(current().branch, 'agentic/spec-123-v2');
+      assert.equal(platform.locks.size, 1);
+    } else {
+      assert.notEqual(current().headSha, original);
+      for (const stage of ['scan', 'validate', 'review']) {
+        assert.equal(current().job?.stage, stage);
+        platform.finish();
+        await controller.tick(123);
+      }
+      assert.equal(current().prFeedback?.status, 'done');
+      assert.equal(current().prNumber, 126);
+      assert.equal(platform.draft, false);
+    }
+  }
+});
+
+test('movement during spec review blocks overlap or trusted drift, and integrates unrelated changes before all gates', async () => {
+  for (const movement of ['trusted', 'overlap', 'other']) {
+    const { platform, controller } = await analyzeSpec();
+    const current = () => platform.stored!.state;
+    const original = current();
+    platform.baselineSha = 'c'.repeat(40);
+    platform.trustedChange = movement === 'trusted';
+    if (movement === 'overlap') platform.integrateSpec = async () => { throw new SpecGateError('spec_conflict', reviewPath); };
+    platform.finish();
+    await controller.tick(123);
+    assert.equal(platform.published, 0);
+    if (movement !== 'other') {
+      assert.equal(current().phase, 'blocked');
+      assert.match(current().error!, /\/sdlc revise/);
+      assert.equal(current().headSha, original.headSha);
+      continue;
+    }
+    assert.equal(current().baseSha, baseSha);
+    assert.equal(current().spec?.integratedSha, platform.baselineSha);
+    assert.notEqual(current().headSha, original.headSha);
+    assert.deepEqual(current().evidence, []);
+    assertApproved(current());
+    for (const stage of ['scan', 'validate', 'review']) {
+      assert.equal(current().job!.stage, stage);
+      assert.equal(current().job!.specSha, current().headSha);
+      platform.finish();
+      await controller.tick(123);
+    }
+    assert.equal(platform.integrations, 1);
+    assert.equal(platform.published, 1);
+  }
+});
+
+test('a lost spec integration state write resumes from the exact saved target before checking a newer base', async () => {
+  const { platform, controller } = await analyzeSpec();
+  const target = 'c'.repeat(40);
+  const head = 'f'.repeat(40);
+  platform.baselineSha = target;
+  platform.finish();
+  const save = platform.save.bind(platform);
+  platform.save = async record => {
+    if (record.state.spec?.integratedSha) throw new Error('State write conflict');
+    await save(record);
+  };
+  await assert.rejects(controller.tick(123), /State write conflict/);
+  assert.deepEqual(platform.stored!.state.spec!.pendingIntegration, { targetSha: target, headSha: head });
+  platform.save = save;
+  platform.baselineSha = 'e'.repeat(40);
+  platform.integrateSpec = async (state, sha) => {
+    assert.equal(sha, target);
+    return state.spec!.pendingIntegration!.headSha;
+  };
+  await new Controller(platform, specPolicy).tick(123);
+  const state = platform.stored!.state;
+  assert.equal(state.spec!.integratedSha, target);
+  assert.equal(state.spec!.pendingIntegration, undefined);
+  assert.equal(state.job!.stage, 'scan');
+  assert.equal(state.job!.inputSha, head);
+  assert.deepEqual(state.evidence, []);
+});
+
+test('a closed spec PR releases locks but only an owned, gated merge receives credit', async () => {
+  for (const outcome of ['closed', 'outside', 'unowned', 'missing-sha', 'stale-evidence', 'cancelled-then-merged']) {
+    const { platform, controller } = await openSpec();
+    if (outcome === 'cancelled-then-merged') {
+      platform.input.open = false;
+      await controller.tick(123);
+      assert.equal(platform.locks.size, 1);
+    }
+    platform.disposition = outcome === 'closed' ? 'closed' : 'merged';
+    if (outcome === 'outside') platform.head = baseSha;
+    if (outcome === 'unowned') platform.owned = false;
+    if (outcome === 'missing-sha') platform.mergeSha = undefined;
+    if (outcome === 'stale-evidence') platform.patch(state => { state.evidence[0]!.specHash = '0'.repeat(64); });
+    await controller.tick(123);
+    const verified = outcome === 'cancelled-then-merged';
+    assert.equal(platform.stored!.state.phase, verified ? 'merged' : 'cancelled', outcome);
+    assert.equal(platform.stored!.state.spec!.mergeSha, verified ? platform.mergeSha : undefined);
+    assert.equal(platform.outputs.get('status')!.includes('Spec merged. Not yet built.'), verified);
+    assert.equal(platform.locks.size, 0);
+    const version = platform.version;
+    await controller.tick(123);
+    assert.equal(platform.version, version);
+  }
+});
 
 test('spec analyze blocks bound regions and approved IDs even when the reviewer calls them editable', async () => {
   for (const finding of [
@@ -4920,12 +5139,22 @@ test('a fix synthesizes one authorized task and derives the complete delta again
   assert.deepEqual(first.active, { 'REQ-012-003': approved.specProposal![2]!.contentHash });
   const second = record('013');
   assert.deepEqual(second.active, { [modified.id]: approved.specProposal![1]!.contentHash });
+  const change = platform.specFiles.get('specs/changes/issue-123.md')!;
+  assert.ok(change.includes(`issue: "https://github.com/owner/repo/issues/123"\nchangeType: fix\nplanHash: "${approved.hash}"\n` +
+    'approver: "maintainer"\nfix: implementation_defect\n---'));
+  assert.ok(change.includes(`## Rationale\n\n${approved.body}\n\n## Delta`));
+  assert.deepEqual(change.split('\n').filter(row => row.startsWith('| REQ-')), [
+    `| REQ-012-001 | retire | ${existing.contentHash} | - |`,
+    `| REQ-012-003 | add | - | ${first.active['REQ-012-003']} |`,
+    `| REQ-013-001 | modify | ${existing.contentHash} | ${second.active[modified.id]} |`,
+  ]);
   platform.finish({ kind: 'spec_change', outcome: 'changes_requested', summary: 'Clarify the plan.' });
   await restart.tick(123);
   assert.equal(platform.stored!.state.job?.stage, 'code');
   platform.finish({ changes: [{ path: 'specs/013-read-note/plan.md', content: readNote('plan.md').replace(existing.id, modified.id) + '\nClarified.\n' }] });
   await restart.tick(123);
   assert.equal(platform.changed, 2);
+  assert.equal(platform.specFiles.get('specs/changes/issue-123.md'), change);
   assert.deepEqual(record('012'), first);
   assert.notEqual(record('013').planHash, second.planHash);
   const current = await platform.proposalBase(platform.stored!.state.headSha, ['012', '013']);

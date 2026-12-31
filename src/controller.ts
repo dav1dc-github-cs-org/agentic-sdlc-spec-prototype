@@ -6,7 +6,7 @@ import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, ty
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
 import { changeAuthority, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges } from './changes.ts';
-import { allocate, checkFeatures, classifyFindings, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
+import { allocate, changeRecord, checkFeatures, classifyFindings, prepareSpecPlan, proposalFeatures, ProposalError, staleSpec, verifySpecWrite,
   type ProposalSnapshot } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
@@ -48,12 +48,15 @@ export class RetryablePlatformError extends Error {
 }
 
 export interface Platform extends LockStore {
+  readonly repository: string;
   issue(number: number, kind?: Lifecycle['kind']): Promise<Issue>;
   comments(number: number): Promise<Comment[]>;
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
   proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalSnapshot>;
   specCandidate(state: Lifecycle): Promise<string>;
+  integrateSpec(state: Lifecycle, targetSha: string, beforePush: (sha: string) => Promise<void>): Promise<string | undefined>;
+  supersedeSpec(state: Lifecycle): Promise<void>;
   buildBaseline(base: Baseline, mode?: 'snapshot' | 'with-tests'): Promise<BuildBaseline>;
   baselineTests(state: Lifecycle): Promise<string[]>;
   integration(state: Lifecycle): Promise<string>;
@@ -68,7 +71,7 @@ export interface Platform extends LockStore {
   report(run: Run, job: Job, kind?: Lifecycle['kind']): Promise<Report>;
   cost(run: Run, job: JobIdentity): Promise<Cost & { runnerMs: number }>;
   applyChanges(state: Lifecycle, job: Job, changes: Change[], beforePush?: (sha: string) => Promise<void>, derived?: Change[]): Promise<string>;
-  publish(state: Lifecycle): Promise<number>;
+  publish(state: Lifecycle, expectedBase?: string): Promise<number>;
   findPublication(state: Lifecycle): Promise<number | undefined>;
   pullRequest(number: number): Promise<'open' | 'closed' | 'merged'>;
   feedbackPull(state: Lifecycle): Promise<FeaturePull>;
@@ -93,7 +96,7 @@ function finished(state: Lifecycle): boolean {
 }
 
 function quiescent(state: Lifecycle): boolean {
-  return state.quiescent === true && finished(state) && !state.pendingCosts?.length &&
+  return state.quiescent === true && (finished(state) || !!state.spec && state.phase === 'cancelled') && !state.pendingCosts?.length &&
     !state.publishIntent && !state.locks?.desired.length && !state.locks?.acquired.length;
 }
 
@@ -132,6 +135,20 @@ export class Controller {
     if (record?.needsMigration) await this.platform.save(record);
     // Returning here still finds the stored record, so a relabel or a new receipt cannot start a second lifecycle.
     if (record && quiescent(record.state)) return;
+    // Reap terminal owners even when the issue is no longer readable. An intent still needs exact PR discovery.
+    if (record?.state.spec && terminalPhases.includes(record.state.phase) && !record.state.publishIntent) {
+      const { state } = record;
+      await this.reconcileCosts(record);
+      if (state.phase === 'cancelled' && state.prNumber) {
+        const pull = await this.platform.feedbackPull(state);
+        if (await this.stopIfClosed(record, pull.disposition, pull)) return;
+        await this.syncLocks(record, 'open');
+        await this.status(state);
+        return;
+      }
+      await this.syncLocks(record, state.phase === 'merged' ? 'merged' : 'none');
+      return this.finalStatus(record);
+    }
     const issue = await this.platform.issue(number, record?.state.kind);
     if (!record) {
       if (!intake || intake.issueNumber !== number || !issue.open) return;
@@ -187,23 +204,22 @@ export class Controller {
     } else if (state.locks && (!state.prNumber || state.phase === 'merged')) {
       await this.syncLocks(record, state.phase === 'merged' && state.prNumber ? 'merged' : publication);
     }
-    if (finished(state)) {
-      await this.status(state);
-      // Only a successful final status write makes the record quiescent; a failed write is retried by the next scan.
-      if (!state.pendingCosts?.length && !state.quiescent) {
-        state.quiescent = true;
-        await this.platform.save(record);
-      }
-      return;
-    }
+    if (finished(state)) return this.finalStatus(record);
     let pull: FeaturePull | undefined;
     if (state.prNumber) {
-      if (this.policy.prFeedback && !terminalPhases.includes(state.phase)) pull = await this.platform.feedbackPull(state);
+      if (state.spec || this.policy.prFeedback && !terminalPhases.includes(state.phase)) pull = await this.platform.feedbackPull(state);
       const disposition = pull?.disposition ?? await this.platform.pullRequest(state.prNumber);
-      if (await this.stopIfClosed(record, disposition)) return;
-      if (state.locks) await this.syncLocks(record, disposition);
+      if (state.spec?.superseding && disposition !== 'merged' && !intakeCancelled) {
+        await this.syncLocks(record, 'open');
+        await this.finishSpecRevision(record, issue);
+        pull = undefined;
+      } else {
+        if (await this.stopIfClosed(record, disposition, pull)) return;
+        if (state.locks) await this.syncLocks(record, disposition);
+      }
     }
     if (intakeCancelled) {
+      if (state.spec) delete state.spec.superseding;
       if (state.phase !== 'cancelled') await this.interrupt(record, 'cancelled');
       await this.status(state);
       return;
@@ -333,56 +349,20 @@ export class Controller {
             parseBuildRequest(issue.body, state.build.requestedBy, this.policy.spec!.maxFeatures));
           if (typeof request === 'string') throw new Error(request);
           if (command.kind === 'retry' && state.request !== this.request(issue)) throw new Error('Issue changed; use /sdlc revise.');
-          checkingSpec = !!request;
-          const baseline = await this.platform.baseline();
-          const previousJob = state.job;
-          if (previousJob) this.retainCost(state, previousJob);
-          state.retiredTasks.push(...state.tasks.flatMap(task => task.issueNumber ? [task.issueNumber] : []));
-          state.job = undefined;
-          if (state.amendment) state.planVersion = Math.max(previousPlanVersion(state), state.amendment.version);
-          state.amendment = undefined;
-          state.retention = undefined;
-          state.preflight = undefined;
-          state.vendorRepair = undefined;
-          state.maintenanceRecovery = undefined;
-          state.dependencyChoices = undefined;
-          for (const recovery of state.recoveries ?? []) recovery.status = 'resolved';
-          state.request = this.request(issue);
-          state.approval = undefined;
-          if (state.spec) {
-            state.spec.allocation = {};
-            delete state.spec.specHash;
-            delete state.spec.proposalRepair;
-          }
-          state.baseSha = baseline.sha;
-          state.controlSha = controlRevision(baseline);
-          state.headSha = baseline.sha;
-          state.baseBranch = baseline.branch;
-          const version = previousPlanVersion(state) + 1;
-          state.branch = branchFor(state.kind, number, version);
-          state.tasks = [];
-          state.tasksLinked = undefined;
-          state.evidence = [];
+          checkingSpec = !!request || !!state.spec;
+          const version = Math.max(previousPlanVersion(state), state.amendment?.version ?? 0) + 1;
           if (command.kind === 'revise') {
             state.feedback = command.feedback.slice(0, 24000);
             state.revisions = recordRevision(state.revisions, { version, feedback: state.feedback, actor: comment.actor,
               commentId: comment.id, at: comment.createdAt });
           }
-          state.error = undefined;
-          state.phase = 'researching';
-          state.resumePhase = undefined;
-          if (request) {
-            state.planVersion = previousPlanVersion(state) || undefined;
-            state.plan = undefined;
-            state.failures = 0;
-            state.retryAt = undefined;
-            await this.freeze(state, request);
-          } else if (this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'researching');
-          await this.platform.save(record);
-          if (previousJob) {
-            const run = await this.platform.findRun(previousJob);
-            if (run && run.status !== 'completed') await this.platform.cancelRun(run.id);
-          }
+          if (state.spec && state.prNumber) {
+            // Persist authorization and feedback before closing. A closed superseded PR is not a release signal.
+            state.spec.superseding = state.prNumber;
+            await this.platform.save(record);
+            await this.finishSpecRevision(record, issue);
+            pull = undefined;
+          } else await this.replan(record, issue, request);
         } else if (command.kind === 'cancel' || command.kind === 'pause') {
           if (command.kind === 'cancel' && recovered) {
             state.prNumber = recovered;
@@ -448,7 +428,8 @@ export class Controller {
       }
       // Only an exact controller commit persisted before the ref write can resume across a lost acknowledgement.
       const pending = round.pendingPush;
-      if (pull.headSha !== state.headSha && !(pending && pending.jobId === state.job?.id && pending.sha === pull.headSha)) {
+      if (pull.headSha !== state.headSha && pull.headSha !== state.spec?.pendingIntegration?.headSha &&
+          !(pending && pending.jobId === state.job?.id && pending.sha === pull.headSha)) {
         return this.discardFeedback(record, pull);
       }
     }
@@ -467,7 +448,7 @@ export class Controller {
 
     if (this.request(issue) !== (state.amendment?.request ?? state.request) && !['paused', 'blocked', 'cancelled'].includes(state.phase)) {
       await this.interrupt(record, 'blocked');
-      state.error = round ? 'Issue text changed. PR feedback cannot change the approved scope. Open a separate issue for new scope.' :
+      state.error = round && !state.spec ? 'Issue text changed. PR feedback cannot change the approved scope. Open a separate issue for new scope.' :
         state.kind ? 'Issue text changed. Use /sdlc revise <feedback> to start over.' :
         'Issue text changed. Use /sdlc amend <feedback> to retain approved work or /sdlc revise <feedback> to start over.';
       await this.platform.save(record);
@@ -481,7 +462,7 @@ export class Controller {
     if (current.branch !== state.baseBranch ||
         await this.platform.trustedPathsChanged(state.controlSha, controlRevision(current))) {
       await this.interrupt(record, 'blocked');
-      state.error = round ? 'The trusted revision changed. PR feedback cannot continue under a different trusted revision.' :
+      state.error = round && !state.spec ? 'The trusted revision changed. PR feedback cannot continue under a different trusted revision.' :
         state.kind ? 'The trusted revision changed. Use /sdlc revise <feedback> to start over.' :
         'The trusted revision changed. A maintainer can use /sdlc amend <feedback> to retain work, or /sdlc revise <feedback> to start over.';
       await this.platform.save(record);
@@ -554,12 +535,35 @@ export class Controller {
         await this.status(state);
         return;
       }
+      if (state.spec && !recovered) {
+        const target = state.spec.pendingIntegration?.targetSha ?? current.sha;
+        if (target !== (state.spec.integratedSha ?? state.baseSha)) {
+          try {
+            const head = await this.platform.integrateSpec(state, target, async headSha => {
+              state.spec!.pendingIntegration = { targetSha: target, headSha };
+              await this.platform.save(record);
+            });
+            if (head) {
+              recordChange(state, head);
+              state.spec.integratedSha = target;
+              delete state.spec.pendingIntegration;
+              state.phase = nextPublicationPhase(state);
+              await this.platform.save(record);
+            }
+          } catch (error) {
+            if (!(error instanceof SpecGateError)) throw error;
+            return this.rejectCandidate(record, error);
+          }
+        }
+      }
+    }
+    if (state.phase === 'publishing') {
       if (state.kind && !state.prNumber && !state.publishIntent) {
         state.publishIntent = { branch: state.branch, headSha: state.headSha };
         await this.platform.save(record);
       }
       let number: number;
-      try { number = await this.platform.publish(state); }
+      try { number = await this.platform.publish(state, state.spec && !recovered ? current.sha : undefined); }
       catch (error) {
         if (!(error instanceof SpecGateError)) throw error;
         return this.rejectCandidate(record, error);
@@ -621,6 +625,79 @@ export class Controller {
     await reconcileLocks(this.platform, record, publication, this.policy.spec?.maxFeatures ?? 0);
   }
 
+  private async finishSpecRevision(record: RecordState, issue: Issue): Promise<void> {
+    const { state } = record;
+    assertApproved(state);
+    const revision = state.revisions?.at(-1);
+    if (!revision || revision.version !== previousPlanVersion(state) + 1 || revision.feedback !== state.feedback) {
+      throw new Error('Spec revision does not match the saved command');
+    }
+    if (state.prFeedback?.pendingReopen) {
+      const pull = await this.platform.feedbackPull(state);
+      this.assertReplyable(state, pull);
+      if (!pull.owned || pull.disposition !== 'open' || pull.headSha !== state.headSha) {
+        throw new Error('The spec PR changed before thread recovery');
+      }
+      await this.platform.retryReopen(pull, state.prFeedback.pendingReopen);
+      state.prFeedback.pendingReopen = undefined;
+      await this.platform.save(record);
+    }
+    await this.platform.supersedeSpec(state);
+    state.prNumber = undefined;
+    state.prFeedback = undefined;
+    delete state.spec!.superseding;
+    await this.replan(record, issue);
+  }
+
+  private async replan(record: RecordState, issue: Issue, request?: BuildRequest): Promise<void> {
+    const { state } = record;
+    const baseline = await this.platform.baseline();
+    const previousJob = state.job;
+    if (previousJob) this.retainCost(state, previousJob);
+    state.retiredTasks.push(...state.tasks.flatMap(task => task.issueNumber ? [task.issueNumber] : []));
+    state.job = undefined;
+    if (state.amendment) state.planVersion = Math.max(previousPlanVersion(state), state.amendment.version);
+    state.amendment = undefined;
+    state.retention = undefined;
+    state.preflight = undefined;
+    state.vendorRepair = undefined;
+    state.maintenanceRecovery = undefined;
+    state.dependencyChoices = undefined;
+    for (const recovery of state.recoveries ?? []) recovery.status = 'resolved';
+    state.request = this.request(issue);
+    state.approval = undefined;
+    if (state.spec) {
+      state.spec.allocation = {};
+      delete state.spec.specHash;
+      delete state.spec.proposalRepair;
+      delete state.spec.integratedSha;
+      delete state.spec.pendingIntegration;
+    }
+    state.baseSha = baseline.sha;
+    state.controlSha = controlRevision(baseline);
+    state.headSha = baseline.sha;
+    state.baseBranch = baseline.branch;
+    state.branch = branchFor(state.kind, state.issueNumber, previousPlanVersion(state) + 1);
+    state.tasks = [];
+    state.tasksLinked = undefined;
+    state.evidence = [];
+    state.error = undefined;
+    state.phase = 'researching';
+    state.resumePhase = undefined;
+    if (request) {
+      state.planVersion = previousPlanVersion(state) || undefined;
+      state.plan = undefined;
+      state.failures = 0;
+      state.retryAt = undefined;
+      await this.freeze(state, request);
+    } else if (this.baselinePreflight(state)) enterPreflight(state, 'baseline', 'researching');
+    await this.platform.save(record);
+    if (previousJob) {
+      const run = await this.platform.findRun(previousJob);
+      if (run && run.status !== 'completed') await this.platform.cancelRun(run.id);
+    }
+  }
+
   private async freeze(state: Lifecycle, request: BuildRequest): Promise<void> {
     if (!state.locks?.acquired.length) throw new Error('Build freeze requires the build lock');
     try {
@@ -654,23 +731,47 @@ export class Controller {
     return this.platform.buildBaseline({ branch: state.baseBranch, sha: frozenBuild(state).specSha, controlSha: state.controlSha }, mode);
   }
 
-  private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition']): Promise<boolean> {
+  private async stopIfClosed(record: RecordState, disposition: FeaturePull['disposition'], pull?: FeaturePull): Promise<boolean> {
     const state = record.state;
-    if (disposition === 'open' || disposition === 'closed' && state.phase === 'cancelled') return false;
-    if (disposition === 'closed' || state.job) await this.interrupt(record, 'cancelled');
-    if (disposition === 'merged') {
+    if (disposition === 'open' || !state.spec && disposition === 'closed' && state.phase === 'cancelled') return false;
+    const verified = !state.spec || pull?.owned && pull.headSha === state.headSha && pull.mergeSha &&
+      nextPublicationPhase(state) === 'publishing';
+    if (state.spec) delete state.spec.superseding;
+    if (disposition === 'merged' && !verified) {
+      state.error = 'Spec merge not credited. The PR identity, gated head or merge commit could not be verified.';
+    }
+    if (state.job || (disposition === 'closed' || !verified) && state.phase !== 'cancelled') {
+      await this.interrupt(record, 'cancelled');
+    }
+    if (disposition === 'merged' && verified) {
+      if (state.spec) {
+        assertApproved(state);
+        state.spec.mergeSha = pull!.mergeSha;
+        state.error = undefined;
+      }
       state.phase = 'merged';
       await this.platform.closeTasks(state);
       await this.platform.save(record);
     }
     if (state.locks) await this.syncLocks(record, disposition);
-    await this.status(state);
+    if (state.spec) await this.finalStatus(record);
+    else await this.status(state);
     return true;
+  }
+
+  private async finalStatus(record: RecordState): Promise<void> {
+    const { state } = record;
+    await this.status(state);
+    // A failed status write or unsettled cost keeps this record in the scheduled scan.
+    if (!state.pendingCosts?.length && !state.quiescent) {
+      state.quiescent = true;
+      await this.platform.save(record);
+    }
   }
 
   private async currentFeedbackPull(record: RecordState): Promise<FeaturePull | undefined> {
     const pull = await this.platform.feedbackPull(record.state);
-    if (await this.stopIfClosed(record, pull.disposition)) return;
+    if (await this.stopIfClosed(record, pull.disposition, pull)) return;
     if (!pull.owned) return this.blockFeedback(record, ownershipLost);
     if (pull.headSha === record.state.headSha) return pull;
     await this.discardFeedback(record, pull);
@@ -694,7 +795,7 @@ export class Controller {
     if (round.pendingReady && !pull.draft) {
       await this.platform.setDraft(pull, true);
       const current = await this.platform.feedbackPull(state);
-      if (await this.stopIfClosed(record, current.disposition)) return;
+      if (await this.stopIfClosed(record, current.disposition, current)) return;
       if (!current.owned) return this.blockFeedback(record, ownershipLost);
       if (current.id !== pull.id || !current.draft) throw new Error('The PR draft rollback was not confirmed');
       pull = current;
@@ -947,6 +1048,7 @@ export class Controller {
           documents.set(path, content);
         }
         derived = verifySpecWrite(base, documents, state.plan!.specProposal!, allocation, this.policy.spec!);
+        derived.push(changeRecord(state, this.platform.repository));
         validateControllerChanges(derived, this.policy, ...changeAuthority(state));
       }
       if (report.advisories && (job.stage !== 'scan' || !profileFor(state.kind).scan.includes('codeql') || report.outcome !== 'pass')) {
@@ -1485,6 +1587,7 @@ export class Controller {
     }
     await this.platform.comment(state.issueNumber, 'status',
       `## Agentic SDLC\n\nState: **${state.phase}**\n\n${kindLine}` +
+      (state.spec?.mergeSha ? `Spec merged. Not yet built.\n\nMerge commit: \`${state.spec.mergeSha}\`.\n\n` : '') +
       (state.approval?.specBinding ? `Approved v${state.plan!.version}. Requirement allocation: \`${JSON.stringify(state.spec!.allocation)}\`.\n\n` : '') +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +

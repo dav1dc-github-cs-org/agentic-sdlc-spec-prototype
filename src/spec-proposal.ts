@@ -1,7 +1,8 @@
 import { maxFindingChars, specProposalSchema, withinSpecBudget, type Change, type Report, type SpecPolicy, type SpecProposal,
   type SpecState } from './contracts.ts';
 import { makePlan, resolveRequirement } from './domain.ts';
-import { computeDelta, deriveRequirements, parseSpec, requirementBlocks, requirementHash, specFeature, validateSpecSet,
+import type { Lifecycle } from './lifecycle.ts';
+import { changeRecordSchema, computeDelta, deriveRequirements, parseSpec, requirementBlocks, requirementHash, specFeature, validateSpecSet,
   type RequirementsByFeature } from './spec.ts';
 
 type Delta = NonNullable<Report['specDelta']>;
@@ -18,6 +19,26 @@ export interface ProposalSnapshot extends ProposalBase {
 
 export class ProposalError extends Error {}
 export const staleSpec = 'the spec changed since the plan; use /sdlc revise';
+
+export function deltaTable(state: Lifecycle): string {
+  const rows = state.plan!.specProposal!.map(({ id, op, baseHash, contentHash }) =>
+    `| ${resolveRequirement(id, state.spec!.allocation)} | ${op} | ${baseHash ?? '-'} | ${contentHash ?? '-'} |`);
+  return ['| ID | Operation | Base hash | Content hash |', '| --- | --- | --- | --- |', ...rows.sort()].join('\n');
+}
+
+// verifySpecWrite proves that the cumulative candidate implements exactly this approved delta.
+export function changeRecord(state: Lifecycle, repository: string) {
+  const { plan, approval, issueNumber } = state;
+  const result = changeRecordSchema.safeParse({ issue: `https://github.com/${repository}/issues/${issueNumber}`,
+    changeType: plan?.changeType, planHash: approval?.planHash, approver: approval?.actor, fix: plan?.fix?.classification });
+  if (!result.success || !plan?.specProposal?.length) throw new ProposalError('invalid-change-record');
+  const { issue, changeType, planHash, approver, fix } = result.data;
+  const rationale = Array.from(plan.body.trim()).slice(0, 2000).join('');
+  return { path: `specs/changes/issue-${issueNumber}.md`,
+    content: `---\nissue: "${issue}"\nchangeType: ${changeType}\nplanHash: "${planHash}"\napprover: "${approver}"\n` +
+      (fix ? `fix: ${fix}\n` : '') + `---\n\n# Change ${issueNumber}: ${state.request.split('\n')[0]}\n\n` +
+      `## Rationale\n\n${rationale}\n\n## Delta\n\n${deltaTable(state)}\n` };
+}
 
 export function proposalFeatures(entries: Delta): string[] {
   return [...new Set(entries.map(entry => entry.feature))].sort();
