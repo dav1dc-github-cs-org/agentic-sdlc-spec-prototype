@@ -280,6 +280,8 @@ finds a `spec_defect` blocks and suggests text for a new spec change issue. The 
 creates no issue and edits no spec. A build over a limit needs `/sdlc revise <feedback>`
 with a smaller scope; see [Blocked Build](docs/operations.md#blocked-build).
 See the [recovery matrix](docs/operations.md#recovery-matrix) for each limit.
+See the [spec and build threat model](docs/spec-driven.md#spec-and-build-threat-model)
+for the controls, regression evidence, and limits of those controls.
 
 Structured blockers distinguish temporary failures, candidate defects, incomplete
 work, approval conflicts, baseline defects, capability gaps, decision requests,

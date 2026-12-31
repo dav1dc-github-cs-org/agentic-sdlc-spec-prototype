@@ -2586,6 +2586,17 @@ AI-credit cache; agent-selected safe outputs cannot use it for repository
 mutation. Plan and evidence Markdown is treated as untrusted and issue-closing
 keywords are neutralized before the controller builds the final PR.
 
+### Spec and build threat model
+
+The [spec and build control table](spec-driven.md#spec-and-build-threat-model)
+links each threat to its control and regression evidence. Spec text, candidate
+files, and test reports cannot grant authority. The controller checks registered
+inputs before it accepts a result. The state branch and a human-reviewed
+default branch are separate trust boundaries. Branch rules must restrict state
+writes to the controller, and humans must review spec text, manifest changes,
+and tests before merge. Local tests do not attest to deployed rules or to
+candidate-generated test results.
+
 The current prototype does not implement parallel coding integration, automatic
 rebasing, deployment, automatic merging, or a Projects dashboard. Targets share
 this repository's policy and Node.js/npm check stack. Receipt artifacts are
