@@ -7,7 +7,7 @@ body:
     id: release
     attributes:
       label: Release name
-      description: Use 1 to 40 letters (A-Z or a-z), digits, dots, underscores, or hyphens.
+      description: Use 1 to 40 letters (A-Z or a-z), digits, dots, underscores, or hyphens. Do not use "..", a leading or trailing dot, or a ".lock" suffix.
       placeholder: "v1.2"
     validations:
       required: true

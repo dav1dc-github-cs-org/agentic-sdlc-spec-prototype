@@ -1,7 +1,7 @@
 import { Octokit } from '@octokit/rest';
 import { createHash } from 'node:crypto';
 import { unzipSync } from 'fflate';
-import { buildHash, digest } from './domain.ts';
+import { buildHash, digest, validReleaseName } from './domain.ts';
 import { assertSourceConstitution, baselineTestPaths, changeAuthority, changeLimits, isBuildManifest, isProtectedPath, isTestPath,
   maintenanceForbidden, mergeSnapshots, SourceConstitutionChanged, SpecGateError, validateChanges, validateControllerChanges, validateSpecCandidate } from './changes.ts';
 import { approvedGrants, assertFrozen, budgetStop, buildDebt, buildManifest, BuildRefusal, checkedBuildSnapshot, frozenBuild, initialBuildWrite, manifestHash,
@@ -52,11 +52,6 @@ export function decodeCostArchive(bytes: Uint8Array): Cost {
 
 function missing(error: unknown): boolean {
   return error instanceof Error && 'status' in error && error.status === 404;
-}
-
-function validBuildTagName(name: string): boolean {
-  return /^[A-Za-z0-9._-]{1,40}$/.test(name) && !name.includes('..') &&
-    !name.startsWith('.') && !name.endsWith('.') && !name.endsWith('.lock');
 }
 
 export function neutralizeClosingKeywords(markdown: string): string {
@@ -1003,7 +998,7 @@ export class GitHub implements Platform {
         state.buildOutput?.headSha !== state.headSha || !authority) throw new Error('Missing build publication authority');
     await this.requireBuildLock(state);
     const build = frozenBuild(state);
-    if (this.policy.spec.build.tag && build.name && !validBuildTagName(build.name)) {
+    if (this.policy.spec.build.tag && build.name && !validReleaseName(build.name)) {
       throw new BuildRefusal('The build release name is not a valid Git tag. Use /sdlc revise.');
     }
     const base = { branch: state.baseBranch, controlSha: state.controlSha };
@@ -1423,7 +1418,7 @@ export class GitHub implements Platform {
   }
 
   async releaseBuildTag(name: string, mergeSha: string): Promise<'complete' | 'conflict'> {
-    if (!this.policy.spec?.build.tag || !validBuildTagName(name) ||
+    if (!this.policy.spec?.build.tag || !validReleaseName(name) ||
         !shaSchema.safeParse(mergeSha).success) throw new Error('Invalid or disabled build tag');
     const tag = `build/${name}`;
     const ref = `tags/${tag}`;

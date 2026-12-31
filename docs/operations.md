@@ -583,7 +583,9 @@ apply the configured label instead.
 In the spec-enabled control repository, a writer can instead post
 `/sdlc build [name]` in a new, unedited comment on an open issue with no
 lifecycle. Leave the build label off. The command sets the optional release
-name and requests the default build scope. The controller records the writer,
+name and requests the default build scope. The name follows the
+[release name rule](spec-driven.md#layout-and-names). The controller rejects
+an invalid name with a fixed reply and writes no state. The controller records the writer,
 comment, and event's issue title and body before it acquires the build lock.
 Closing the issue cancels the build; the absence of a build label does not.
 If another build takes the lock after this request is recorded, the

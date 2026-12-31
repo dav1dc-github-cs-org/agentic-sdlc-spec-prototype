@@ -58,9 +58,10 @@ test('build intake parses form fields, not free text or notes, and never truncat
     assert.match(String(parse(form(invalid))), /Build refused: use 1 to 50/);
   }
   assert.match(String(parse(form('1, 2'), 1)), /Build refused: use 1 to 1/);
-  for (const name of ['', 'bad name', 'a/b', 'x'.repeat(41), '_No response_']) {
-    assert.match(String(parse(`### Release name\n${name}`)), /Build refused: .*release name/);
+  for (const name of ['', 'bad name', 'a/b', 'x'.repeat(41), '_No response_', '..', 'x.lock', '.hidden', 'trailing.']) {
+    assert.equal(parse(`### Release name\n${name}`), parse('### Release name\n'));
   }
+  assert.match(String(parse('### Release name\n')), /Build refused: the release name must be .*no `\.lock` suffix/);
   assert.match(String(parse('### Feature list\n12\n### Feature list\n13')), /only once/);
 });
 

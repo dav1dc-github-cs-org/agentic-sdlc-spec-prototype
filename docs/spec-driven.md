@@ -152,8 +152,10 @@ write different files.
   selects `012` and `015`. Empty elements, ranges, and slugs are invalid.
   Omit the list to consider all features.
 - An optional release tag is `build/<name>`. The name after `build/` must
-  match `^[A-Za-z0-9._-]{1,40}$` and be valid in a Git ref. The same
-  character limit applies to `/sdlc build [name]`.
+  match `^[A-Za-z0-9._-]{1,40}$`. It must not contain `..`, start or end
+  with `.`, or end with `.lock`. The form field, `/sdlc build [name]` and
+  the tag step use this one rule, so intake refuses a name that cannot be
+  tagged, before the lock. A revision keeps the name of a comment build.
 
 ### Spec and plan sections
 

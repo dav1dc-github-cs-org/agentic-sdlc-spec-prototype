@@ -66,9 +66,14 @@ test('build takes at most one bounded name and never parses as a control', () =>
   for (const name of ['Release-1.2_a', 'x'.repeat(40)]) {
     assert.deepEqual(parseCommand(`/sdlc build ${name}`), { kind: 'build', name });
   }
-  for (const name of ['a b', 'x'.repeat(41), 'a/b', 'a\n/sdlc resume', 'a!']) {
-    assert.equal(parseCommand(`/sdlc build ${name}`)?.kind, 'invalid');
+  const reasons = new Set<string>();
+  for (const name of ['a b', 'x'.repeat(41), 'a/b', 'a\n/sdlc resume', 'a!', '..', 'x.lock', '.hidden', 'trailing.']) {
+    const command = parseCommand(`/sdlc build ${name}`);
+    assert.ok(command?.kind === 'invalid' && command.operation === 'build', name);
+    reasons.add(command.reason);
   }
+  assert.equal(reasons.size, 1);
+  assert.match([...reasons][0]!, /no `\.\.`, no leading or trailing dot, and no `\.lock` suffix/);
   assert.equal(parseCommand('To start a build, post /sdlc build here.'), undefined);
 });
 

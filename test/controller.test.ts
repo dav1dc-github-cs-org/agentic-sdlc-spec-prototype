@@ -4216,6 +4216,31 @@ test('comment intake ignores non-writers, edited or deleted comments, closed iss
   assert.doesNotMatch(platform.outputs.get('comment:1')!, /bad name/);
 });
 
+test('comment and label intake refuse release names that are not valid Git tags before the lock', async () => {
+  const usage = parseCommand('/sdlc build a!');
+  assert.ok(usage?.kind === 'invalid');
+  const commandReason = usage.reason;
+  assert.match(commandReason, /no `\.lock` suffix/);
+  for (const name of ['..', 'x.lock', '.hidden', 'trailing.']) {
+    const commented = new FakePlatform();
+    const command = buildCommentEvent(commented, `/sdlc build ${name}`);
+    assert.equal(command.command.kind, 'invalid');
+    await new Controller(commented, specPolicy).tick(123, undefined, command);
+    assert.equal(commented.stored, undefined, name);
+    assert.equal(commented.locks.size, 0, name);
+    assert.deepEqual(commented.dispatched, [], name);
+    assert.equal(commented.outputs.get(`comment:${command.commentId}`), `Command rejected: ${commandReason} Edited comments are not read, so post the corrected command in a new comment.`, name);
+
+    const labeled = new FakePlatform();
+    const event = buildEvent(labeled);
+    await new Controller(labeled, specPolicy).tick(123, { ...event, body: `### Release name\n\n${name}` });
+    assert.equal(labeled.stored, undefined, name);
+    assert.equal(labeled.locks.size, 0, name);
+    assert.deepEqual(labeled.dispatched, [], name);
+    assert.match(labeled.outputs.get('build-refused')!, /release name must be .*no `\.lock` suffix/, name);
+  }
+});
+
 test('an interrupted comment build keeps its original snapshot and the lock owner on replay', async () => {
   const platform = new FakePlatform();
   platform.input.labeled = false;

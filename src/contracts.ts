@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { parseCommand, type Command } from './domain.ts';
+import { parseCommand, releaseNameRule, validReleaseName, type Command } from './domain.ts';
 import { intakeDecision, labelPresence } from './intake.ts';
 import { validBranch, type Lifecycle, type LifecycleKind, type Stage } from './lifecycle.ts';
 import { isCheck, lifecycleKinds, stages, usagePersona } from './profiles.ts';
@@ -121,9 +121,7 @@ export function parseBuildRequest(body: string, requestedBy: string, maxFeatures
     seen.add(field);
     const value = sections[index + 1]!.trim();
     if (field === 'release name') {
-      if (!value || !buildRequestSchema.shape.name.safeParse(value).success) {
-        return 'Build refused: use 1 to 40 letters, digits, dots, underscores or hyphens for the release name.';
-      }
+      if (!validReleaseName(value)) return `Build refused: the release name must be ${releaseNameRule}.`;
       request.name = value;
     } else if (value && value !== '_No response_') {
       const numbers = value.split(',').map(item => item.trim());
