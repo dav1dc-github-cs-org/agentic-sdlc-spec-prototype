@@ -587,7 +587,7 @@ flowchart TD
   Valid -->|One repair| Propose
   Valid -->|Repair exhausted| Stop["Blocked: use /sdlc revise"]
   Valid -->|Yes| Approval{"Requester or writer reviews the exact plan"}
-  Approval -->|Revise| Propose
+  Approval -->|Revise| Base
   Approval -->|Approve vN| Lock["Take feature locks and check base hashes"]
   Lock -->|Busy or stale| Reject["Release new locks and reject approval"]
   Lock -->|Current| Allocate["Allocate IDs and save approval"]
@@ -603,7 +603,7 @@ flowchart TD
   Repair -->|No| Stop
   Review -->|Pass| Publish["Controller publishes the spec PR"]
   Publish -->|Revise while open| Revise["Close superseded PR and retain locks"]
-  Revise --> Propose
+  Revise --> Base
   Publish -->|Human review and merge| Merge["Verify merge and release locks; not yet built"]
 ```
 
@@ -631,11 +631,38 @@ structure, characters, unresolved markers, sizes, the new feature rule, and
 the fix rule. Return bounded diagnostics for one repair. Never offer an
 invalid proposal for approval.
 
+Use `plan` for the summary, open questions and design changes. Send the
+requirement changes in `specDelta`, in allocation order. For example:
+
+```json
+{
+  "outcome": "pass",
+  "summary": "Cover archived notes.",
+  "plan": "Show the archive date when a note is archived.",
+  "changeType": "feature",
+  "specDelta": [{
+    "feature": "012",
+    "op": "add",
+    "id": "NEW-1",
+    "text": "The reader must show the archive date.",
+    "scenarios": [{"given": "an archived note", "when": "I open it", "then": "I see its archive date"}]
+  }]
+}
+```
+
+Use `NEW-<n>` only for additions. Use the published ID for a modification
+or retirement. For retirement, supply the current text and scenarios. Their
+normalized hash must match the published hash. The controller sets the
+absent side of a change to `null`: `baseHash` for an addition, `contentHash`
+for a retirement. If present, `planPolicy.requirements` must list the delta
+IDs once each. Use the same IDs for decision grants and `fix.requirementIds`.
+
 **Fix rule.** Show `changeType` (`feature` or `fix`) in the plan. For a fix,
 show the symptom, affected IDs, and classification: missing behavior
 (`spec_gap`), incorrect specification (`spec_defect`), or failure to implement
 the specification (`implementation_defect`). Even an implementation defect
-must add or change a scenario. Reject an empty fix. The next build must
+must add or change a scenario on an affected ID. Reordering, deleting or
+changing only whitespace in existing scenarios does not qualify. Reject an empty fix. The next build must
 implement the changed behavior and test it.
 
 **Approval.** The plan hash covers the proposal, request type, and fix
@@ -646,6 +673,18 @@ Reject duplicate or unmapped placeholders. Keep the approved proposal
 unchanged. Save approval and allocation together. Show the mapping in the
 confirmation. Bind execution to the mapping hash, feature, snapshot, and kind.
 Resolve grants and tasks with that mapping.
+
+The preview uses the research commit to predict IDs without reserving them.
+It substitutes references in the paragraph and all three scenario fields.
+Approval reads the source default branch again under the locks. A changed
+source constitution, a new directory with the issue prefix, a different
+base hash, or a substitution that changes a proposed hash requires revision.
+Keep the original `plan.specProposal`, `plan.changeType`, and `plan.fix`.
+The controller saves `spec.allocation` and `approval.specBinding` with the
+approval. The code job receives `requirementBlocks` in `.sdlc-context.json`.
+Each entry has `feature`, final `id`, `op` and `block`. `block` includes the
+final blank line. It is `null` for a retirement. The controller compares
+the actual block bytes, not normalized text or a copy in another section.
 
 **Write and review.** Synthesize one `update-specs` task for all delta IDs.
 Use `createTaskIssues: false`. The controller renders the approved blocks

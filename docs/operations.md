@@ -1192,7 +1192,8 @@ this change adds no new required state fields or permissions.
 Drain older runs before you deploy the controller, workers, and workflows
 together. Older strict readers cannot read the optional version-2 fields
 `kind`, `intake`, `spec`, `build`, `locks` (including temporary `locks.retained`),
-`publishIntent`, `plan.specProposal`,
+`publishIntent`, `plan.specProposal`, `plan.changeType`, `plan.fix`,
+`spec.proposalRepair`, `approval.specBinding`,
 `job.specSha`, `job.specHash`, or `evidence[].specHash`. Retain support for
 these records during rollback. Version 1 cannot contain these fields.
 An omitted `kind` means delivery. An omitted `intake` means label intake.
@@ -1491,6 +1492,15 @@ the retry exception. Only humans repair the constitution. The controller
 generates derived files in a lifecycle. For a human repair, regenerate
 requirements with [`npm run spec:derive`](spec-driven.md#human-spec-edits).
 Do not edit hashes or use maintenance to repair the spec set.
+
+For a [spec change](spec-driven.md#spec-change), the controller returns a
+bounded diagnostic to research for at most one correction within the job
+budget. If that correction fails, use `/sdlc revise <feedback>`, not retry.
+Review the type, classification and hashes in the plan comment. A large
+plan can have a separate details comment with the same hash. If a feature
+is busy, wait for its owner to finish before you post a new approval.
+If the spec or constitution changed, request a revision instead. Revision
+clears the ID mapping but keeps the locks until the next approval attempt.
 
 For delivery, only an approved plan with no pending amendment, a current
 trusted head and no ready work qualifies for an automatic amendment.

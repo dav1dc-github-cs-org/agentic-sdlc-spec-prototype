@@ -334,6 +334,37 @@ test('scheduled recovery can select an unlabelled holder past the Contents direc
 
 const specPolicy = policySchema.parse({ ...policy, spec: {} });
 
+test('proposal inputs use bounded regular blobs in the source repository and compare its constitution before allocation', async () => {
+  const files = ['requirements.json', 'spec.md'].map((name, i) => {
+    const bytes = readFileSync(`test/fixtures/spec/012-read-note/${name}`);
+    return { path: `specs/012-read-note/${name}`, sha: String(i + 1).repeat(40), type: 'blob', mode: '100644',
+      size: bytes.length, bytes };
+  });
+  let changed = false;
+  const client = api((method, path) => {
+    assert.equal(method, 'GET');
+    assert.ok(path.startsWith('/repos/owner/notes/git/'));
+    if (path.includes('/commits/')) return { tree: { sha: path.split('/').at(-1) } };
+    if (path.includes('/trees/')) return { truncated: false, tree: [...files.map(({ bytes, ...item }) => item),
+      { path: '.specify/memory/constitution.md', type: 'blob', mode: '100644', sha: changed && path.endsWith(newSha) ? newSha : baseSha }] };
+    const blob = files.find(file => path.endsWith(`/blobs/${file.sha}`))!;
+    return { content: blob.bytes.toString('base64'), encoding: 'base64' };
+  });
+  const github = new GitHub('owner/control', specPolicy, 'sdlc[bot]', api(() => assert.fail('Control repository read')),
+    'auto', { id: 42, repository: 'owner/notes', api: client });
+  const read = () => github.proposalBase(newSha, ['012', '123'], baseSha);
+  assert.deepEqual(await read(), { featureCount: 1, requirements: { '012': JSON.parse(files[0]!.bytes.toString()) },
+    specs: { '012': files[1]!.bytes.toString() } });
+  changed = true;
+  await assert.rejects(read(), /source constitution changed/);
+  changed = false;
+  files[0]!.mode = '120000';
+  await assert.rejects(read(), /invalid-spec-source/);
+  files[0]!.mode = '100644';
+  files[0]!.size = specPolicy.spec!.maxSpecBytes + 1;
+  await assert.rejects(read(), /invalid-spec-source/);
+});
+
 test('issue reports the build label only when the policy configures spec mode', async () => {
   const data = { number: 123, title: 'Feature', body: null, user: { login: 'requester' }, state: 'open',
     labels: ['agentic-SDLC', { name: 'agentic-SDLC-build' }, { name: 'bug' }] };

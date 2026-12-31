@@ -19,6 +19,7 @@ test('an authorized approval binds to the exact plan hash', () => {
 test('approved repair flexibility is hashed independently of object key order', () => {
   const policy = { allowTaskSplits: true, vendorSecurityPatches: [], dependencies: [] };
   const plan = makePlan('Keep the accepted requirements', 0, policy);
+  assert.equal(plan.hash, '208a7b3a1f5b54af4f0138b797bc9e656281bc839071cf953b72e4932e9db694');
   const reordered = makePlan(plan.body, 0, { dependencies: [], vendorSecurityPatches: [], allowTaskSplits: true });
   assert.equal(plan.hash, reordered.hash);
   assert.equal(approvePlan({ ...approvalInput, plan }).planHash, plan.hash);

@@ -186,6 +186,13 @@ then stops in `blocked` with **Build not yet supported.** No build job
 runs. A writer can use `/sdlc cancel` to release the lock. The committed
 policy does not enable spec mode.
 
+For a [spec change](docs/spec-driven.md#spec-change), check the request type,
+fix classification, requirement text, scenarios, and controller hashes before
+approval. The controller validates a preview first. It assigns final IDs only
+after it takes the existing feature locks and checks the current source.
+The status comment shows the ID mapping. Use `/sdlc revise <feedback>` if
+the source changed or the approved text needs correction.
+
 | Command | Who | Effect |
 | --- | --- | --- |
 | `/sdlc approve vN` | Requester or writer | Approve the current plan |

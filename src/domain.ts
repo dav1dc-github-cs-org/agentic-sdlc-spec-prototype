@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { PlanPolicy, SpecProposal } from './contracts.ts';
+import type { PlanPolicy, SpecProposal, SpecState } from './contracts.ts';
 
 export type Phase =
   | 'researching' | 'awaiting_approval' | 'decomposing' | 'coding'
@@ -13,12 +13,15 @@ export interface Plan {
   hash: string;
   policy?: PlanPolicy;
   specProposal?: SpecProposal;
+  changeType?: SpecState['changeType'];
+  fix?: SpecState['fix'];
 }
 
 export interface Approval {
   actor: string;
   commentId: number;
   planHash: string;
+  specBinding?: string;
   at: string;
 }
 
@@ -62,18 +65,27 @@ function ordered(value: unknown): unknown {
 
 export function planHash(plan: Omit<Plan, 'hash'>): string {
   return digest({ version: plan.version, body: plan.body, ...(plan.policy ? { policy: ordered(plan.policy) } : {}),
-    ...(plan.specProposal ? { specProposal: ordered(plan.specProposal) } : {}) });
+    ...(plan.specProposal ? { specProposal: ordered(plan.specProposal) } : {}),
+    ...(plan.changeType ? { changeType: plan.changeType } : {}), ...(plan.fix ? { fix: ordered(plan.fix) } : {}) });
 }
 
-export function makePlan(body: string, previousVersion: number, policy?: PlanPolicy, specProposal?: SpecProposal): Plan {
+export function makePlan(body: string, previousVersion: number, policy?: PlanPolicy, specProposal?: SpecProposal,
+  request?: Pick<SpecState, 'changeType' | 'fix'>): Plan {
   const normalized = body.trim();
   if (!normalized || normalized.length > 24000) throw new Error('Invalid plan length');
   if (!Number.isSafeInteger(previousVersion) || previousVersion < 0 ||
       previousVersion >= Number.MAX_SAFE_INTEGER) throw new Error('Invalid plan version');
   const version = previousVersion + 1;
   const plan = { version, body: normalized, ...(policy ? { policy: structuredClone(policy) } : {}),
-    ...(specProposal ? { specProposal: structuredClone(specProposal) } : {}) };
+    ...(specProposal ? { specProposal: structuredClone(specProposal) } : {}),
+    ...(request ? { changeType: request.changeType, ...(request.fix ? { fix: structuredClone(request.fix) } : {}) } : {}) };
   return { ...plan, hash: planHash(plan) };
+}
+
+export function resolveRequirement(id: string, allocation: SpecState['allocation']): string {
+  if (!id.startsWith('NEW-')) return id;
+  if (!allocation[id]) throw new Error('Unmapped requirement placeholder');
+  return allocation[id];
 }
 
 export function parseCommand(body: string): Command | undefined {

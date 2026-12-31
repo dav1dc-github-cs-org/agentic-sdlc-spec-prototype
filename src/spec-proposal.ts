@@ -1,0 +1,167 @@
+import { specProposalSchema, withinSpecBudget, type Report, type SpecPolicy, type SpecProposal, type SpecState } from './contracts.ts';
+import { makePlan, resolveRequirement } from './domain.ts';
+import { parseSpec, requirementBlocks, requirementHash, validateSpecSet, type RequirementsByFeature } from './spec.ts';
+
+type Delta = NonNullable<Report['specDelta']>;
+type Allocation = SpecState['allocation'];
+export interface ProposalBase {
+  requirements: RequirementsByFeature;
+  specs: Record<string, string>;
+  featureCount: number;
+}
+
+export class ProposalError extends Error {}
+export const staleSpec = 'the spec changed since the plan; use /sdlc revise';
+
+export function proposalFeatures(entries: Delta): string[] {
+  return [...new Set(entries.map(entry => entry.feature))].sort();
+}
+
+// The preview predicts numbering without reserving it. Approval repeats this on the locked snapshot.
+function projectIds(base: RequirementsByFeature, entries: Delta): Allocation {
+  const highest = new Map<string, number>();
+  const result: Allocation = {};
+  const seen = new Set<string>();
+  for (const { feature, id, op } of entries) {
+    if (seen.has(id)) throw new ProposalError('duplicate-id');
+    seen.add(id);
+    if (op !== 'add') {
+      if (!id.startsWith(`REQ-${feature}-`) || !base[feature]?.active[id]) throw new ProposalError('inactive-id');
+      continue;
+    }
+    if (!id.startsWith('NEW-')) throw new ProposalError('invalid-placeholder');
+    if (!highest.has(feature)) {
+      const record = base[feature];
+      const ids = [...Object.keys(record?.active ?? {}), ...Object.keys(record?.retired ?? {})];
+      highest.set(feature, ids.reduce((max, key) => Math.max(max, Number(key.slice(-3))), 0));
+    }
+    const next = highest.get(feature)! + 1;
+    if (next > 999) throw new ProposalError('id-exhausted');
+    highest.set(feature, next);
+    result[id] = `REQ-${feature}-${String(next).padStart(3, '0')}`;
+  }
+  return result;
+}
+
+function resolveEntry(entry: Delta[number], allocation: Allocation) {
+  function substitute(value: string) {
+    return value.replace(/\bNEW-[\w-]*/g, token => {
+      if (!allocation[token]) throw new ProposalError('unmapped-placeholder');
+      return allocation[token];
+    });
+  }
+  const id = resolveRequirement(entry.id, allocation);
+  const text = substitute(entry.text);
+  const scenarios = entry.scenarios.map(({ given, when, then }) =>
+    ({ given: substitute(given), when: substitute(when), then: substitute(then) }));
+  return { id, text, scenarios, contentHash: requirementHash(text, scenarios) };
+}
+
+export function allocate(base: RequirementsByFeature, proposal: SpecProposal): Allocation {
+  for (const entry of proposal) {
+    if ((base[entry.feature]?.active[entry.id] ?? null) !== entry.baseHash) throw new ProposalError(staleSpec);
+  }
+  const allocation = projectIds(base, proposal);
+  for (const entry of proposal) {
+    if (resolveEntry(entry, allocation).contentHash !== (entry.op === 'retire' ? entry.baseHash : entry.contentHash)) {
+      throw new ProposalError(staleSpec);
+    }
+  }
+  return allocation;
+}
+
+function render({ id, text, scenarios }: ReturnType<typeof resolveEntry>): string {
+  return `#### ${id}\n\n${text}\n\n` +
+    scenarios.map(({ given, when, then }) => `- Given ${given}, When ${when}, Then ${then}\n`).join('') + '\n';
+}
+
+// A null block removes the published requirement. The original plan always retains its placeholders.
+export function renderProposal(proposal: SpecProposal, allocation: Allocation) {
+  return proposal.map(entry => {
+    const resolved = resolveEntry(entry, allocation);
+    if (entry.op !== 'retire' && resolved.contentHash !== entry.contentHash) throw new ProposalError('content-hash');
+    return { feature: entry.feature, id: resolved.id, op: entry.op, block: entry.op === 'retire' ? null : render(resolved) };
+  });
+}
+
+export function assertProposalBlocks(markdown: string, feature: string, blocks: ReturnType<typeof renderProposal>): void {
+  const actual = requirementBlocks(markdown);
+  for (const entry of blocks) {
+    if (entry.feature === feature && (actual.get(entry.id) ?? null) !== entry.block) {
+      throw new ProposalError(`Requirement block differs from approval: ${entry.id}`);
+    }
+  }
+}
+
+export function checkFeatures(base: ProposalBase, features: string[], issue: number, limits: SpecPolicy): void {
+  const created = String(issue).padStart(3, '0');
+  const added = features.filter(feature => !base.requirements[feature]);
+  if (added.length > 1 || added.some(feature => feature !== created)) throw new ProposalError('new-feature-number');
+  if (features.includes(created) && base.requirements[created]) throw new ProposalError('duplicate-feature');
+  if (base.featureCount + added.length > limits.maxFeatures || features.length > 50) throw new ProposalError('feature-count');
+}
+
+const specHeader = '# Feature Specification: Preview\n## User Scenarios & Testing\n' +
+  '### User Story 1 - Preview (Priority: P1)\n### Edge Cases\n## Requirements\n### Functional Requirements\n\n';
+const planPreview = '# Implementation Plan: Preview\n## Summary\n## Technical Context\n## Constitution Check\n## Project Structure\n';
+
+export function prepareSpecPlan(report: Report, base: ProposalBase, issue: number, version: number, limits: SpecPolicy) {
+  const { specDelta, changeType, fix, planPolicy } = report;
+  if (!changeType || !specDelta?.length || (changeType === 'fix') !== !!fix) throw new ProposalError('missing-request-or-delta');
+  const features = proposalFeatures(specDelta);
+  checkFeatures(base, features, issue, limits);
+  const preview = projectIds(base.requirements, specDelta);
+  const ids = new Set(specDelta.map(entry => entry.id));
+  const declared = planPolicy?.requirements?.map(item => item.id);
+  for (const refs of [declared, fix?.requirementIds, ...planPolicy?.decisionGrants?.map(grant => grant.requirementIds) ?? []]) {
+    if (refs && (new Set(refs).size !== refs.length || refs.some(id => !ids.has(id)))) throw new ProposalError('invalid-reference');
+  }
+  if (declared && declared.length !== ids.size) throw new ProposalError('incomplete-requirements');
+
+  const files = new Map<string, string>();
+  const previous = new Map<string, ReturnType<typeof parseSpec>['requirements'][number]>();
+  for (const feature of features) {
+    const directory = `specs/${feature}-preview/`;
+    const published = base.specs[feature];
+    if (published) for (const item of parseSpec(published).requirements) previous.set(item.id, item);
+    files.set(directory + 'spec.md', specHeader);
+    files.set(directory + 'plan.md', planPreview);
+  }
+  let regression = false;
+  const proposal: SpecProposal = specDelta.map(entry => {
+    const resolved = resolveEntry(entry, preview);
+    const baseHash = base.requirements[entry.feature]?.active[entry.id] ?? null;
+    if ([resolved.text, ...resolved.scenarios.flatMap(item => Object.values(item))].some(value => /[\r\n]/.test(value))) {
+      throw new ProposalError('multiline-field');
+    }
+    const old = previous.get(entry.id);
+    if (entry.op !== 'add' && old?.contentHash !== baseHash) throw new ProposalError('base-requirements');
+    if (entry.op === 'modify' && resolved.contentHash === baseHash) throw new ProposalError('unchanged-requirement');
+    if (entry.op === 'retire' && resolved.contentHash !== baseHash) throw new ProposalError('retirement-content');
+    if (entry.op !== 'retire' && fix?.requirementIds.includes(entry.id)) {
+      const before = new Set(old?.scenarios.map(item => requirementHash('', [item])));
+      if (resolved.scenarios.some(item => !before.has(requirementHash('', [item])))) regression = true;
+    }
+    const path = `specs/${entry.feature}-preview/spec.md`;
+    files.set(path, files.get(path)! + render(resolved));
+    return { ...entry, baseHash, contentHash: entry.op === 'retire' ? null : resolved.contentHash };
+  });
+  for (const [path, body] of files) {
+    if (path.endsWith('/spec.md')) files.set(path, body + '## Success Criteria\n### Measurable Outcomes\n');
+  }
+  const [problem] = validateSpecSet(files, limits, { level: 'publication' });
+  if (problem) throw new ProposalError(`${problem.rule} ${problem.path}:${problem.line}`);
+  for (const feature of features) {
+    const parsed = parseSpec(files.get(`specs/${feature}-preview/spec.md`)!).requirements;
+    const expected = proposal.filter(item => item.feature === feature);
+    if (parsed.length !== expected.length || expected.some((entry, index) => {
+      const actual = parsed[index]!;
+      return actual.id !== resolveRequirement(entry.id, preview) || actual.contentHash !== (entry.contentHash ?? entry.baseHash);
+    })) throw new ProposalError('ambiguous-block');
+  }
+  if (fix && !regression) throw new ProposalError('missing-regression-scenario');
+  const spec: SpecState = { changeType, features, allocation: {}, ...(fix ? { fix } : {}) };
+  const plan = makePlan(report.plan ?? '', version, planPolicy, specProposalSchema.parse(proposal), spec);
+  if (!withinSpecBudget({ spec, plan }, limits)) throw new ProposalError('proposal-budget');
+  return { plan, spec };
+}

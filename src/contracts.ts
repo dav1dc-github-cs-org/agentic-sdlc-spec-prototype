@@ -77,7 +77,7 @@ const features = z.array(featureSchema).max(50);
 export const sortedUnique = (ids: string[]) => ids.every((id, index) => index === 0 || ids[index - 1]! < id);
 const specStateSchema = z.object({
   changeType: changeTypeSchema, features, allocation: z.record(placeholderSchema, finalIdSchema),
-  fix: fixSchema.optional(),
+  fix: fixSchema.optional(), proposalRepair: z.literal(true).optional(),
 }).strict().refine(spec => (spec.changeType === 'fix') === !!spec.fix, 'Only fixes require a classification')
   .refine(spec => new Set(Object.values(spec.allocation)).size === Object.keys(spec.allocation).length,
     'Each placeholder needs a distinct requirement ID');
@@ -183,7 +183,10 @@ export const planPolicySchema = z.object({
 });
 export type PlanPolicy = z.infer<typeof planPolicySchema>;
 export const planSchema = z.object({ version: numberSchema, body: text.max(24000), hash: hashSchema,
-  policy: planPolicySchema.optional(), specProposal: specProposalSchema.optional() }).strict();
+  policy: planPolicySchema.optional(), specProposal: specProposalSchema.optional(),
+  changeType: changeTypeSchema.optional(), fix: fixSchema.optional() }).strict()
+  .refine(plan => (plan.changeType === 'fix') === !!plan.fix && (!plan.changeType || !!plan.specProposal?.length),
+    'Invalid spec request');
 export const stepSchema = z.object({ id: taskIdSchema, description: text.max(2000),
   acceptanceIndexes: z.array(z.number().int().min(0).max(11)).min(1).max(12) }).strict();
 export const stageSchema = z.enum(stages);
@@ -526,7 +529,8 @@ const spendSchema = z.object({
 
 const stateTaskSchema = taskSchema.extend({ issueNumber: numberSchema.optional(), completed: z.boolean(),
   blockedBy: jobSchema.shape.id.optional(), steps: z.array(stepSchema.extend({ completed: z.boolean() })).min(2).max(12).optional() });
-const approvalSchema = z.object({ actor: text.max(100), commentId: numberSchema, planHash: hashSchema, at: z.iso.datetime() }).strict();
+const approvalSchema = z.object({ actor: text.max(100), commentId: numberSchema, planHash: hashSchema, at: z.iso.datetime(),
+  specBinding: hashSchema.optional() }).strict();
 export const amendmentSchema = z.object({
   version: numberSchema, baseSha: shaSchema, sourceSha: shaSchema, targetSha: shaSchema, controlSha: shaSchema,
   request: text.max(60000), feedback: text.max(24000), previousPlan: planSchema, previousApproval: approvalSchema,
@@ -640,6 +644,7 @@ export function withinSpecBudget(state: Pick<Lifecycle, 'spec' | 'build' | 'plan
 
 function matchesLifecycleKind(state: Lifecycle): boolean {
   const kind = state.kind ?? 'delivery';
+  if (state.approval?.specBinding && kind !== 'spec_change') return false;
   if (state.evidence.some(item => item.kind && item.kind !== state.kind)) return false;
   if ((kind === 'spec_change') !== !!state.spec || (kind === 'build') !== !!state.build ||
       state.intake === 'comment' && kind !== 'build') return false;

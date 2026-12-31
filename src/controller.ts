@@ -3,7 +3,10 @@ import { acquireBuildLock, provisionalBuild, reconcileLocks, withFeatureLocks, t
 import { assertReportFor, parseBuildRequest, reportSchema, type BuildRequest, type Change, type Cost, type FeedbackThread,
   type Intake, type Policy, type Report } from './contracts.ts';
 import { commandRefusal, controls, pendingMaintenance, usageRefusal, type Role } from './commands.ts';
-import { changeAuthority, validateChanges } from './changes.ts';
+import { changeAuthority, SourceConstitutionChanged, validateChanges } from './changes.ts';
+import { specFeature } from './spec.ts';
+import { allocate, assertProposalBlocks, checkFeatures, prepareSpecPlan, proposalFeatures, ProposalError, renderProposal,
+  staleSpec, type ProposalBase } from './spec-proposal.ts';
 import { advanceDependency, dependencyPlan, selectedDependencies, validateDependencyChanges, validatePlanPolicy } from './dependencies.ts';
 import { acceptTriage, beginFeedback, collectFindings, feedbackReply, feedbackStatus, feedbackSummary, notOwned,
   validateTriage, type CopilotThread, type FeaturePull } from './feedback.ts';
@@ -12,7 +15,7 @@ import { activateVendorRepair, baselineRecheck, beginAmendment, decideAmendment,
 import {
   acceptDelegatedDecision, adoptControlRevision, assertApproved, assertCurrentResult, assertPublishable, createLifecycle, deferCost, forgetCost, formatObservedModels,
   branchFor, createTaskIssues, hasEvidence, nextPublicationPhase, nextTask, observeCost, previousPlanVersion, recordChange,
-  recordUsageResult, requestRepair, settleCost, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
+  recordUsageResult, requestRepair, settleCost, specBinding, startJob, validateTasks, type Job, type JobIdentity, type Lifecycle, type PendingCost,
   type Task,
 } from './lifecycle.ts';
 import { afterGate, afterTasks, isCheck, profileFor, runsBaselinePreflight, stageForPhase } from './profiles.ts';
@@ -48,6 +51,7 @@ export interface Platform extends LockStore {
   comments(number: number): Promise<Comment[]>;
   canWrite(actor: string): Promise<boolean>;
   baseline(): Promise<Baseline>;
+  proposalBase(sha: string, features: string[], frozenSha?: string): Promise<ProposalBase>;
   baselineTests(state: Lifecycle): Promise<string[]>;
   integration(state: Lifecycle): Promise<string>;
   applyIntegration(state: Lifecycle, job: Job, expectedHash: string): Promise<string>;
@@ -254,15 +258,13 @@ export class Controller {
             await this.platform.baseline(), this.request(issue), command.kind === 'approve-amendment');
         } else if (command.kind === 'approve') {
           if (this.request(issue) !== state.request) throw new Error('Issue changed; request a revised plan first');
-          checkingSpec = specApproval;
-          const baseline = await this.platform.baseline();
-          checkingSpec = false;
-          const moved = baseline.sha !== state.baseSha;
-          const checkRevision = async () => baseline.branch !== state.baseBranch ||
+          let baseline: Baseline | undefined;
+          const checkRevision = async (baseline: Baseline) => baseline.branch !== state.baseBranch ||
             await this.platform.trustedPathsChanged(state.controlSha, controlRevision(baseline))
             ? 'The trusted revision changed since this plan; request a revised plan first' : undefined;
           if (!specApproval) {
-            const refusal = await checkRevision();
+            baseline = await this.platform.baseline();
+            const refusal = await checkRevision(baseline);
             if (refusal) throw new Error(refusal);
           }
           const approval = approvePlan({
@@ -270,18 +272,40 @@ export class Controller {
             actor: comment.actor, commentId: comment.id, at: comment.createdAt,
           });
           if (specApproval) {
-            if (!this.policy.spec) throw new Error('Spec mode is not enabled');
+            const limits = this.policy.spec;
+            if (!limits) throw new Error('Spec mode is not enabled');
+            const { specProposal, changeType, fix } = state.plan!;
+            const spec = state.spec!;
+            if (!specProposal?.length || changeType !== spec.changeType || JSON.stringify(fix) !== JSON.stringify(spec.fix) ||
+                JSON.stringify(proposalFeatures(specProposal)) !== JSON.stringify(spec.features)) {
+              throw new Error('Invalid spec request; use /sdlc revise');
+            }
             const created = String(number).padStart(3, '0');
-            const features = (state.plan!.specProposal?.map(entry => entry.feature) ?? state.spec!.features)
-              .filter(feature => feature !== created);
+            const features = spec.features.filter(feature => feature !== created);
             checkingSpec = true;
-            const rejected = await withFeatureLocks(this.platform, record, features, this.policy.spec.maxFeatures, checkRevision);
+            const rejected = await withFeatureLocks(this.platform, record, features, limits.maxFeatures, async () => {
+              baseline = await this.platform.baseline();
+              const refusal = await checkRevision(baseline);
+              if (refusal) return refusal;
+              try {
+                const base = await this.platform.proposalBase(baseline.sha, spec.features, state.baseSha);
+                checkFeatures(base, spec.features, number, limits);
+                spec.allocation = allocate(base.requirements, specProposal);
+              } catch (error) {
+                if (error instanceof SourceConstitutionChanged) return error.message;
+                if (error instanceof ProposalError) return staleSpec;
+                throw error;
+              }
+            });
             checkingSpec = false;
             if (rejected) throw new Error(rejected);
           }
+          if (!baseline) throw new Error('Missing approval baseline');
+          const moved = baseline.sha !== state.baseSha;
           state.approval = approval;
           // No work exists yet, so the approved plan starts from the revision it is approved against.
           state.baseSha = baseline.sha;
+          if (specApproval) approval.specBinding = specBinding(state);
           state.headSha = baseline.sha;
           adoptControlRevision(state, controlRevision(baseline));
           state.phase = 'decomposing';
@@ -303,6 +327,10 @@ export class Controller {
           for (const recovery of state.recoveries ?? []) recovery.status = 'resolved';
           state.request = this.request(issue);
           state.approval = undefined;
+          if (state.spec) {
+            state.spec.allocation = {};
+            delete state.spec.proposalRepair;
+          }
           state.baseSha = baseline.sha;
           state.controlSha = controlRevision(baseline);
           state.headSha = baseline.sha;
@@ -740,10 +768,15 @@ export class Controller {
     }
     if (failed) {
       if (await this.recoverCheckpoint(record, job, run)) return;
+      // The worker's strict schema can reject a malformed delta before a result artifact exists.
+      if (state.kind === 'spec_change' && job.stage === 'research' && run.conclusion === 'failure') {
+        return this.rejectProposal(record, 'research-failed');
+      }
       return this.failed(record, `Worker ${run.conclusion ?? 'failed'}: ${run.url}. ` +
         `The ${job.stage} stage is incomplete; see the attempt diagnostics.`);
     }
     let report: Report;
+    let proposed: ReturnType<typeof prepareSpecPlan> | undefined;
     let baselineTests: string[] | undefined;
     try {
       report = reportSchema.parse(await this.platform.report(run, job, state.kind));
@@ -751,6 +784,13 @@ export class Controller {
       assertReportFor(state.kind, job.stage, report, this.policy.spec);
       if (state.kind === 'build' && report.changes.length) baselineTests = await this.platform.baselineTests(state);
       validateChanges(report.changes, job.stage, this.policy, ...changeAuthority(state, baselineTests));
+      if (state.kind === 'spec_change' && job.stage === 'code' && report.outcome === 'pass') {
+        const blocks = renderProposal(state.plan!.specProposal!, state.spec!.allocation);
+        const documents = report.changes.filter(change => /^specs\/[^/]+\/spec\.md$/.test(change.path));
+        for (const change of documents) assertProposalBlocks(change.content ?? '', specFeature(change.path)!, blocks);
+        if (state.headSha === state.baseSha && state.spec!.features.some(feature =>
+          !documents.some(change => specFeature(change.path) === feature))) throw new ProposalError('missing-spec');
+      }
       if (report.advisories && (job.stage !== 'scan' || !profileFor(state.kind).scan.includes('codeql') || report.outcome !== 'pass')) {
         throw new Error('Only a passing scan can report CodeQL advisories');
       }
@@ -785,8 +825,14 @@ export class Controller {
       }
       if (job.stage === 'maintain' && report.outcome === 'pass' && !report.maintenanceChanges) throw new Error('Maintenance did not propose a patch');
       if (report.split && job.stage !== 'code') throw new Error('Only coding may propose execution steps');
-      if (job.stage === 'research' && report.outcome === 'pass') makePlan(report.plan ?? '',
-        job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
+      if (job.stage === 'research' && report.outcome === 'pass') {
+        if (state.kind === 'spec_change') {
+          if (!this.policy.spec || !report.specDelta?.length) throw new ProposalError('missing-spec-delta');
+          const base = await this.platform.proposalBase(job.inputSha, proposalFeatures(report.specDelta));
+          proposed = prepareSpecPlan(report, base, state.issueNumber, previousPlanVersion(state), this.policy.spec);
+        } else makePlan(report.plan ?? '',
+          job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
+      }
       if (report.blocker) {
         baselineTests ??= await this.platform.baselineTests(state);
         routeRecovery(structuredClone(state), job, report, this.policy, baselineTests, this.clock().toISOString());
@@ -796,6 +842,9 @@ export class Controller {
         const age = this.clock().getTime() - Date.parse(job.createdAt);
         if (age <= this.policy.jobTimeoutMinutes * 60_000) throw error;
         return this.failed(record, `Worker result remained unavailable: ${this.message(error)}`);
+      }
+      if (state.kind === 'spec_change' && job.stage === 'research') {
+        return this.rejectProposal(record, error instanceof ProposalError ? error.message : 'invalid-report');
       }
       const message = `Worker output rejected: ${this.message(error)}`;
       if (state.prFeedback) {
@@ -965,7 +1014,9 @@ export class Controller {
     state.error = undefined;
     const profile = profileFor(state.kind);
     if (job.stage === 'research') {
-      const plan = makePlan(report.plan!, job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
+      const plan = proposed?.plan ?? makePlan(report.plan!,
+        job.purpose === 'amendment' ? state.amendment!.version - 1 : previousPlanVersion(state), report.planPolicy);
+      if (proposed) state.spec = proposed.spec;
       state.planVersion = plan.version;
       if (job.purpose === 'amendment' && state.amendment) {
         state.amendment.plan = plan;
@@ -1152,6 +1203,22 @@ export class Controller {
     await this.platform.save(record);
   }
 
+  private async rejectProposal(record: RecordState, rule: string): Promise<void> {
+    const state = record.state;
+    const diagnostic = `Spec proposal rejected: ${rule.slice(0, 300)}.`;
+    if (state.spec!.proposalRepair || state.failures + 1 >= this.policy.maxJobAttempts) {
+      state.phase = 'blocked';
+      state.resumePhase = undefined;
+      state.error = `${diagnostic} Use /sdlc revise <feedback>.`;
+      state.job = undefined;
+      await this.platform.save(record);
+      return;
+    }
+    state.spec!.proposalRepair = true;
+    state.feedback = `${diagnostic} Return a corrected request and specDelta without hashes.\n${state.feedback}`.slice(0, 24000);
+    await this.failed(record, diagnostic);
+  }
+
   private async failed(record: RecordState, message: string, retainCost = true): Promise<void> {
     const state = record.state;
     if (retainCost && state.job) this.retainCost(state, state.job);
@@ -1219,13 +1286,27 @@ export class Controller {
         `\`/sdlc approve-amendment v${amendment.version}\` or \`/sdlc reject-amendment v${amendment.version}\`.`);
     }
     if (state.phase === 'awaiting_approval' && state.plan) {
+      const { changeType, fix, specProposal, hash, version } = state.plan;
+      let description = state.plan.body + permissionText(state.plan);
+      if (state.kind === 'spec_change') {
+        const request = `Request type: **${changeType}**` +
+          (fix ? `\n\nFix classification: **${fix.classification}**\n\n\`\`\`json\n${JSON.stringify(fix)}\n\`\`\`` : '') +
+          `\n\nRequirement changes (controller hashes):\n\n\`\`\`json\n${JSON.stringify(specProposal)}\n\`\`\``;
+        if (description.length + request.length > 60_000) {
+          await this.platform.comment(state.issueNumber, `plan-context:${hash}`,
+            `## Plan v${version} details\n\n${description}\n\nPlan hash: \`${hash}\``);
+          description = `See the plan v${version} details with the same plan hash.`;
+        }
+        description += `\n\n${request}`;
+      }
       await this.platform.comment(state.issueNumber, `plan:${state.plan.hash}`,
-        `## Proposed plan v${state.plan.version}\n\n${kindLine}${state.plan.body}${permissionText(state.plan)}\n\nPlan hash: \`${state.plan.hash}\`\n\n` +
+        `## Proposed plan v${state.plan.version}\n\n${kindLine}${description}\n\nPlan hash: \`${state.plan.hash}\`\n\n` +
         `${profile.writerOnly ? `Repository writers (requested by @${state.build!.requestedBy})` : `@${state.requester}`}: ` +
         `approve with \`/sdlc approve v${state.plan.version}\` or request changes with \`/sdlc revise <feedback>\`.`);
     }
     await this.platform.comment(state.issueNumber, 'status',
       `## Agentic SDLC\n\nState: **${state.phase}**\n\n${kindLine}` +
+      (state.approval?.specBinding ? `Approved v${state.plan!.version}. Requirement allocation: \`${JSON.stringify(state.spec!.allocation)}\`.\n\n` : '') +
       `Tasks: ${state.tasks.filter(task => task.completed).length}/${state.tasks.length}. ` +
       `Jobs: ${state.sequence}/${this.policy.maxJobs}. Repairs: ${state.repairs}/${this.policy.maxRepairs}.\n\n` +
       (state.retention && state.retention.version === state.plan?.version
