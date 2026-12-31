@@ -109,6 +109,8 @@ load_control() {
   api_get "repos/$CONTROL/contents/$POLICY_FILE?ref=$CONTROL_HEAD" "$SDLC_WORK/policy.json" || abort "Cannot read $POLICY_FILE at $CONTROL_HEAD: $API_ERROR"
   LABEL=$(decode_content "$SDLC_WORK/policy.json" | jq -r .label)
   [[ $LABEL =~ $LABEL_PATTERN ]] || abort "The policy label '$LABEL' cannot be rendered safely into a workflow"
+  BUILD_LABEL=$(decode_content "$SDLC_WORK/policy.json" | jq -r '.spec.build.label // "agentic-SDLC-build"')
+  [[ $BUILD_LABEL =~ $LABEL_PATTERN ]] || abort 'The build label cannot be rendered safely into a workflow'
   api_get "repos/$CONTROL/contents/$INTAKE_TEMPLATE?ref=$CONTROL_HEAD" "$SDLC_WORK/template.json" || abort "Cannot read $INTAKE_TEMPLATE at $CONTROL_HEAD: $API_ERROR"
   decode_content "$SDLC_WORK/template.json" >"$SDLC_WORK/template.yml"
 }
@@ -379,14 +381,17 @@ check_label() {
   esac
 }
 
-render_caller() { # REF OUT
+render_caller() { # REF OUT [legacy]
   [[ $1 =~ $SHA_PATTERN ]] || abort "Receipt pin $1 is not a full commit SHA"
   [[ $CONTROL =~ $REPOSITORY_PATTERN ]] || abort "Control repository name $CONTROL is invalid"
   # Mirrors renderIntakeWorkflow in src/receipts.ts; the controller compares the target's file to it byte for byte.
-  jq -Rsj --arg control "$CONTROL" --arg ref "$1" --arg label "$LABEL" '
+  jq -Rsj --arg control "$CONTROL" --arg ref "$1" --arg label "$LABEL" --arg build "$BUILD_LABEL" \
+    --arg filter " || github.event.label.name == '__BUILD_LABEL__'" --arg mode "${3:-current}" '
     . as $template
-    | if (["__CONTROL_REPOSITORY__", "__RECEIPT_REF__", "__LABEL__"] | all(. as $p | $template | contains($p)))
-      then $template | gsub("__CONTROL_REPOSITORY__"; $control) | gsub("__RECEIPT_REF__"; $ref) | gsub("__LABEL__"; $label)
+    | if (["__CONTROL_REPOSITORY__", "__RECEIPT_REF__", "__LABEL__", $filter] | all(. as $p | $template | contains($p)))
+      then (if $mode == "legacy" then split($filter) | join("") else . end)
+        | gsub("__CONTROL_REPOSITORY__"; $control) | gsub("__RECEIPT_REF__"; $ref)
+        | gsub("__LABEL__"; $label) | gsub("__BUILD_LABEL__"; $build)
       else error("the intake template is missing a placeholder") end' "$SDLC_WORK/template.yml" >"$2"
 }
 
@@ -403,7 +408,16 @@ check_caller() { # REF
         ok "$INTAKE_WORKFLOW on $TARGET_BRANCH matches the template pinned to $ref"
         return
       fi
-      message="$INTAKE_WORKFLOW on $TARGET_BRANCH differs from the template pinned to $ref" ;;
+      render_caller "$ref" "$SDLC_WORK/legacy.yml" legacy
+      if cmp -s "$SDLC_WORK/legacy.yml" "$current"; then
+        message="$INTAKE_WORKFLOW on $TARGET_BRANCH matches the legacy single-label caller; upgrade available"
+        if [ "$SDLC_MODE" = verify ]; then
+          note "$message"
+          return
+        fi
+      else
+        message="$INTAKE_WORKFLOW on $TARGET_BRANCH differs from the template pinned to $ref"
+      fi ;;
     4) message="$INTAKE_WORKFLOW is not on $TARGET_BRANCH" ;;
     *) fail "Cannot read $INTAKE_WORKFLOW in $TARGET: $API_ERROR"; return ;;
   esac
@@ -455,11 +469,12 @@ check_caller() { # REF
     ok "Pull request already open: $CALLER_PR"
     return
   fi
-  body=$(jq -cn --arg head "$branch" --arg base "$TARGET_BRANCH" --arg control "$CONTROL" --arg ref "$ref" --arg label "$LABEL" '{
+  body=$(jq -cn --arg head "$branch" --arg base "$TARGET_BRANCH" --arg control "$CONTROL" --arg ref "$ref" \
+    --arg label "$LABEL" --arg build "$BUILD_LABEL" '{
     title: "Install the SDLC intake caller",
     head: $head, base: $base,
     body: ("This adds the intake caller for the agentic SDLC control plane at `\($control)`.\n\n"
-      + "When a writer applies the `\($label)` label to an issue here, the caller runs `\($control)/.github/workflows/sdlc-intake-receipt.yml` "
+      + "For `\($label)` or `\($build)`, the caller runs `\($control)/.github/workflows/sdlc-intake-receipt.yml` "
       + "at `\($ref)`. That workflow holds no secrets and no token permissions; it uploads a snapshot of the label event that the controller "
       + "authenticates before acting.\n\nMerge this file unchanged. The controller compares it byte for byte with its rendered template, "
       + "so any edit stops intake instead of widening it.")

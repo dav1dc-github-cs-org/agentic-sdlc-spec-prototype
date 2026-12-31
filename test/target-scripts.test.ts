@@ -284,6 +284,24 @@ test('verify passes for a ready target, normalizing CRLF line endings in the cal
   assert.match(result.stdout, /Intake stays off until/);
 });
 
+test('a legacy caller passes verification and setup offers an upgrade without repinning', { skip }, () => {
+  const table = ready();
+  table[`GET ${callerPath}?ref=main`] = content(caller.replace(" || github.event.label.name == 'agentic-SDLC-build'", ''));
+  table[`GET repos/${control}/contents/.github/sdlc/policy.json?ref=${head}`] =
+    content(JSON.stringify({ label, spec: { build: { label: 'Build release' } } }));
+  const verify = run(verifyScript, ['--target', target], table, registry(entry()));
+  assert.equal(verify.status, 0, verify.stdout + verify.stderr);
+  assert.match(verify.stdout, /legacy single-label caller; upgrade available/);
+  assert.deepEqual(verify.writes, []);
+  const setup = run(setupScript, ['--target', target, '--apply'], table, registry(entry()));
+  assert.equal(setup.status, 0, setup.stdout + setup.stderr);
+  assert.match(setup.stdout, /upgrade available/);
+  assert.equal(setup.after, setup.before);
+  const file = setup.writes.find(call => call.path === callerPath);
+  assert.equal(Buffer.from(String(file?.body?.content), 'base64').toString('utf8'),
+    renderIntakeWorkflow(template, control, head, label, 'Build release'));
+});
+
 test('verify fails when the caller differs from the rendered template', { skip }, () => {
   const table = ready();
   table[`GET ${callerPath}?ref=main`] = content(`${caller}# edited\n`);

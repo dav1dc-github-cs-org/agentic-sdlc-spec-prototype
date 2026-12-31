@@ -176,8 +176,15 @@ also generate the controls for registered spec changes and builds. A spec
 change does not support amendments or maintenance. A build has the same
 restrictions and requires a current repository writer for **every** command.
 Issue authorship does not grant build access. `/sdlc build [name]` cannot
-start or resume work on an existing record. This does not enable build intake.
+start or resume work on an existing record. Comment intake is not available.
 See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
+
+In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)
+uses `agentic-SDLC-build` by default. A writer must apply the configured
+label. The controller records the request and takes the build lock. It
+then stops in `blocked` with **Build not yet supported.** No build job
+runs. A writer can use `/sdlc cancel` to release the lock. The committed
+policy does not enable spec mode.
 
 | Command | Who | Effect |
 | --- | --- | --- |
@@ -193,7 +200,8 @@ See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 | `/sdlc retry` | Repository writer | Retry an eligible block, including an exhausted PR feedback gate repair or a restored feature PR; cannot override a decision |
 | `/sdlc cancel` | Requester or writer | Stop the lifecycle permanently |
 
-Closing the issue or removing the intake label also cancels execution.
+Closing the issue cancels execution. Removing the matching label cancels
+only a lifecycle that started by label.
 In `pr_open`, the only possible command is `/sdlc address rN`. Use normal PR
 review for human feedback. Open a separate issue for work outside the approved
 plan. Neither `/sdlc amend` nor `/sdlc revise` can change the published plan.

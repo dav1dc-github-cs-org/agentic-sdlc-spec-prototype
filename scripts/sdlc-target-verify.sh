@@ -12,6 +12,7 @@ usage() {
 Usage: scripts/sdlc-target-verify.sh --target OWNER/REPO [options]
 
 Checks a registered target repository against this control plane using only read requests.
+A legacy single-label caller passes with "upgrade available" and cannot request builds.
 
 Options:
   --target OWNER/REPO   target repository (required)

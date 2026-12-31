@@ -815,11 +815,18 @@ repository cannot inherit the registration. `activatedAt` excludes earlier runs.
 the receipt workflow; the controller refuses receipts when it is not.
 
 Render the caller by replacing `__CONTROL_REPOSITORY__` with this repository's
-`owner/name`, `__RECEIPT_REF__` with `receiptRef`, and `__LABEL__` with the policy
-label. Commit the result unchanged to the target's default branch: any edit,
+`owner/name`, `__RECEIPT_REF__` with `receiptRef`, `__LABEL__` with the policy
+label, and `__BUILD_LABEL__` with `policy.spec.build.label` (default
+`agentic-SDLC-build`). Commit the result unchanged to the target's default branch: any edit,
 including whitespace other than line endings, makes every receipt fail
 authentication. Changing `receiptRef` requires re-rendering the caller in the
 same change window.
+
+An exact legacy caller still works for `agentic-SDLC` only. When the scripts
+report **upgrade available**, [upgrade the intake caller](target-setup.md#upgrading-the-intake-caller)
+at the registered pin. Check the configured label before you opt in a target.
+A build receipt requires spec mode, the matching live label, and a human
+sender who still has write access to the target.
 
 Install the controller App on each target, with the same App permissions listed
 in [Create a Controller App](#1-create-a-controller-app). A target owned by a
@@ -1335,7 +1342,10 @@ For a build, only a current repository writer can act, including the
 writer in `build.requestedBy`. The issue author has no special access.
 The controller ignores `/sdlc build` from non-writers. On an existing
 record it rejects a writer's `/sdlc build [name]`, even when paused.
-Build intake is separate. Neither new kind accepts amendment decisions,
+Build intake by label records the writer, not the issue author, as requester.
+It stops at **Build not yet supported** in `blocked`. There is no frozen
+snapshot or active job. A writer can cancel the request. Do not use retry
+or revision to start execution. Neither new kind accepts amendment decisions,
 requests for amendments, or `/sdlc propose-maintenance`.
 
 Controller runs are serialized. Actions may coalesce pending events; every

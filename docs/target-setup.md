@@ -342,6 +342,26 @@ before merging the target PR. Check that repairs use the same target PR,
 that the new head gets its own review and check, and that subsequent rounds
 require `/sdlc address rN` on the target's parent issue, not the PR.
 
+## Upgrading the Intake Caller
+
+The current caller sends receipts for `agentic-SDLC` and the configured
+build label (default `agentic-SDLC-build`). An exact single-label caller
+still works for the original label. Both scripts report **upgrade available**.
+To add the second label filter without changing the receipt pin:
+
+```sh
+scripts/sdlc-target-setup.sh --target octo-org/app
+scripts/sdlc-target-setup.sh --target octo-org/app --apply
+```
+
+Review the dry run before you use `--apply`. Merge the caller PR unchanged.
+Then run `scripts/sdlc-target-verify.sh --target octo-org/app`.
+The setup script manages the original label only. Before a build pilot,
+check that the configured build label exists with the exact spelling.
+The caller alone does not enable builds. The control policy needs `spec`,
+and the target entry needs `spec: true`. Build intake currently stops before
+preflight. The receipt workflow and its pin do not need to change.
+
 ## Upgrading the Receipt Pin
 
 Move the pin after the receipt workflow changes here, or to adopt a newer

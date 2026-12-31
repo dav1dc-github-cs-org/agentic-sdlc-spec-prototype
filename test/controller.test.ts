@@ -394,6 +394,36 @@ async function registeredPlan(kind: 'spec_change' | 'build') {
   return context;
 }
 
+test('a stored comment build needs an open issue, not a label, even during publication recovery', async () => {
+  const { platform, controller } = await registeredPlan('build');
+  platform.input.labeled = false;
+  platform.patch(state => { state.intake = 'comment'; });
+  await controller.tick(123);
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'awaiting_approval');
+  platform.published = 1;
+  const path = 'locks/build.json';
+  platform.locks.set(path, { owner: { kind: 'build', issueNumber: 123, intake: 'comment' }, sha: 'lock' });
+  platform.patch(state => {
+    state.phase = 'publishing';
+    state.locks = { desired: [path], acquired: [path] };
+    state.publishIntent = { branch: state.branch, headSha: state.headSha };
+  });
+  platform.commentFailure = new Error('Status interrupted');
+  await assert.rejects(controller.tick(123), /Status interrupted/);
+  assert.ok(platform.stored!.state.publishIntent);
+  assert.equal(platform.stored!.state.prNumber, undefined);
+  platform.commentFailure = undefined;
+  platform.input.open = false;
+  await controller.tick(123);
+  assert.equal(platform.stored!.state.phase, 'cancelled');
+  assert.equal(platform.stored!.state.prNumber, 126);
+  assert.equal(platform.locks.size, 1);
+  platform.disposition = 'closed';
+  await controller.tick(123);
+  assert.equal(platform.locks.size, 0);
+});
+
 test('a build requires current write access, not issue authorship or a previous writer identity', async () => {
   const { platform, controller } = await registeredPlan('build');
   const current = () => platform.stored!.state;

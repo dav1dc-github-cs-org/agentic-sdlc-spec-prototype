@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { assertReportFor, costSchema, lifecycleSchema, migrateLifecycle, parseIntakeEvent, planPolicySchema, policySchema,
+import { assertReportFor, costSchema, lifecycleSchema, migrateLifecycle, parseBuildRequest, parseIntakeEvent, planPolicySchema, policySchema,
   reportSchema, requirementIdSchema, resolvePolicy, withinSpecBudget, workerReportSchema, type SpecProposal } from '../src/contracts.ts';
 import { assessChanges, describeCapabilities, mergeSnapshots, validateChanges } from '../src/changes.ts';
 import { approvePlan, digest, makePlan } from '../src/domain.ts';
@@ -43,6 +43,36 @@ test('spec policy defaults are opt-in, and build limits use the global schema ce
     { maxScopeRequirements: 101 }, { maxFiles: 61 }, { maxChangeBytes: 1000001 }, { statusIssue: 0 }, { bypass: true }]) {
     assert.throws(() => policySchema.parse({ ...policy, spec: { build: invalid } }));
   }
+});
+
+test('build intake parses form fields, not free text or notes, and never truncates a partial build', () => {
+  const parse = (body: string, max = 50) => parseBuildRequest(body, 'writer', max);
+  const request = { requestedBy: 'writer', grants: [] };
+  const form = (list: string) => `### Release name\r\n\r\nv1.2_rc-1\r\n\r\n### Feature list\r\n\r\n${list}\r\n\r\n### Notes\r\n\r\n### Feature list\r\n3`;
+  assert.deepEqual(parse('Build all features'), request);
+  assert.deepEqual(parse(form('_No response_')), { ...request, name: 'v1.2_rc-1' });
+  assert.deepEqual(parse(form('12, 001, 012, 1234')), { ...request, name: 'v1.2_rc-1', features: ['001', '012', '1234'] });
+  const fifty = Array.from({ length: 50 }, (_, i) => String(1 + i)).join(',');
+  assert.deepEqual(parse(form(fifty)), { ...request, name: 'v1.2_rc-1', features: fifty.split(',').map(id => id.padStart(3, '0')) });
+  for (const invalid of ['0', '1,,2', '1,', '-1', '1.5', '1-2', '12-read', '1e2', '9007199254740992', `${fifty},51`]) {
+    assert.match(String(parse(form(invalid))), /Build refused: use 1 to 50/);
+  }
+  assert.match(String(parse(form('1, 2'), 1)), /Build refused: use 1 to 1/);
+  for (const name of ['', 'bad name', 'a/b', 'x'.repeat(41), '_No response_']) {
+    assert.match(String(parse(`### Release name\n${name}`)), /Build refused: .*release name/);
+  }
+  assert.match(String(parse('### Feature list\n12\n### Feature list\n13')), /only once/);
+});
+
+test('an unfrozen build can only persist as a stopped request without job or grant authority', () => {
+  const request = { requestedBy: 'writer', grants: [] };
+  const state = { ...createLifecycle(12, 'writer', 'Build', sha), kind: 'build', intake: 'label',
+    branch: branchFor('build', 12, 1), build: request, phase: 'blocked' };
+  assert.deepEqual(migrateLifecycle(state), state);
+  assert.equal(migrateLifecycle({ ...state, phase: 'cancelled' }).phase, 'cancelled');
+  for (const fields of [{ intake: undefined }, { requester: 'author' }, { phase: 'preflighting' }, { sequence: 1 },
+    { resumePhase: 'researching' }, { plan: makePlan('Plan', 0) }, { build: { ...request, grants: ['test/old.ts'] } },
+    { build: { ...request, specSha: sha } }]) assert.throws(() => migrateLifecycle({ ...state, ...fields }));
 });
 
 test('only version 2 accepts spec fields and only on a matching lifecycle', () => {
@@ -86,7 +116,7 @@ test('plans, grants, and tasks share the ID grammar and keep proposal text out o
     const plan = makePlan('Plan', 0, policy, kind === 'spec_change' ? proposal : undefined);
     const tasks = [{ ...task, requirementIds }];
     for (const candidate of [undefined, 'spec_change', 'build'] as const) {
-      const record = { ...state, kind: candidate, branch: branchFor(candidate, 12, 1),
+      const record: Lifecycle = { ...state, kind: candidate, branch: branchFor(candidate, 12, 1),
         spec: candidate === 'spec_change' ? spec : undefined, build: candidate === 'build' ? build : undefined };
       assert.equal(lifecycleSchema.safeParse({ ...record, plan }).success, kind === candidate);
       const finalIdsOnly = kind === 'build' && candidate === 'spec_change';

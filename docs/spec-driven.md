@@ -669,6 +669,20 @@ requires a new plan. After a verified merge, report "Spec merged. Not yet built.
 
 ### Build
 
+**Current implementation.** In spec mode, a human writer can apply
+`policy.spec.build.label` to an open issue. The [build form](../.github/ISSUE_TEMPLATE/agentic-build.yml)
+uses the default label. A plain issue can omit the release name and feature
+list. The controller reads the [form fields](#layout-and-names) from the
+label event or authenticated receipt, not from a later edit. An invalid
+field results in a refusal before lock acquisition. Notes do not set scope.
+
+The controller records `intake: label`, `kind: build`, the writer as
+`build.requestedBy`, and branch name `agentic/build-<N>-v1`. It acquires the
+build lock and stops in `blocked` with **Build not yet supported.**
+There is no snapshot, grant, preflight, job, or branch publication.
+Only a writer can cancel the request. The following diagram describes the
+planned stages, including comment intake and the freeze.
+
 ```mermaid
 flowchart TD
   Start["Writer starts a build by label or /sdlc build"] --> Lock{"Build lock available?"}

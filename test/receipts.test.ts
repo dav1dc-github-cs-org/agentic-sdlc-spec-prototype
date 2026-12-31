@@ -65,6 +65,7 @@ const artifact = (id: number, overrides: Record<string, unknown> = {}) =>
 
 interface Fixture {
   runs: ReturnType<typeof run>[];
+  caller?: string;
   artifacts?: Record<number, ReturnType<typeof artifact>[]>;
   archives?: Record<number, Uint8Array>;
   cursor?: unknown;
@@ -109,7 +110,7 @@ function fixture(options: Fixture) {
       return { total_count: options.runs.length, workflow_runs: options.runs };
     }
     if (method === 'GET' && path === `/repos/octo/app/contents/${intakeWorkflow}`) {
-      const content = query.get('ref') === forgedSha ? rendered.replace('permissions: {}', 'permissions: write-all') : rendered;
+      const content = query.get('ref') === forgedSha ? rendered.replace('permissions: {}', 'permissions: write-all') : options.caller ?? rendered;
       return { type: 'file', sha: 'blob', size: content.length, content: Buffer.from(content).toString('base64') };
     }
     const listing = /^\/repos\/octo\/app\/actions\/runs\/(\d+)\/artifacts$/.exec(path);
@@ -139,17 +140,31 @@ test('the intake template renders a pinned, label-filtered, secret-free caller',
   assert.deepEqual(workflow.permissions, {});
   assert.deepEqual(Object.keys(workflow.jobs), ['receipt']);
   assert.deepEqual(workflow.jobs.receipt, {
-    if: `github.event.label.name == '${policy.label}'`,
+    if: `github.event.label.name == '${policy.label}' || github.event.label.name == 'agentic-SDLC-build'`,
     uses: `owner/control/${receiptWorkflow}@${receiptRef}`,
   });
   assert.equal(rendered.includes('__'), false);
   assert.equal(/secrets|inherit|concurrency/.test(rendered), false);
   for (const label of ["x' || true || '", 'line\nbreak', '', ' padded', 'a'.repeat(51), 'dollar${{']) {
     assert.throws(() => renderIntakeWorkflow(template, 'owner/control', receiptRef, label), /rendered safely/);
+    assert.throws(() => renderIntakeWorkflow(template, 'owner/control', receiptRef, policy.label, label), /rendered safely/);
   }
   assert.throws(() => renderIntakeWorkflow(template, 'owner/control', 'main', policy.label));
   assert.throws(() => renderIntakeWorkflow(template, 'owner', receiptRef, policy.label));
   assert.throws(() => renderIntakeWorkflow('name: x', 'owner/control', receiptRef, policy.label), /placeholder/);
+});
+
+test('the unmodified single-label caller authenticates only the original label', async () => {
+  const caller = rendered.replace(" || github.event.label.name == 'agentic-SDLC-build'", '');
+  const context = fixture({ caller, runs: [run(101), run(102)], archives: {
+    102: archive(receipt({ label: 'agentic-SDLC-build' })),
+  } });
+  const outcomes = await pollReceipts(context.github, context.controller, target(), template, now);
+  assert.deepEqual(outcomes.map(item => item.outcome), ['accepted', 'rejected']);
+  assert.match(outcomes[1]!.reason, /legacy caller/);
+  assert.equal(context.ticks.length, 1);
+  const edited = fixture({ caller: `${caller}# edit\n`, runs: [run(101)] });
+  assert.equal((await pollReceipts(edited.github, edited.controller, target(), template, now))[0]!.outcome, 'rejected');
 });
 
 test('the receipt callee holds no credentials and snapshots only allowlisted event fields', { skip: spawnSync('jq', ['--version']).status !== 0 }, () => {

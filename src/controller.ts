@@ -145,6 +145,7 @@ export class Controller {
       await this.platform.save(record);
     }
     const state = record.state;
+    const intakeCancelled = !issue.open || state.intake !== 'comment' && !issue.labeled;
     await this.reconcileCosts(record);
     let recovered: number | undefined;
     let publication: PublicationState = 'none';
@@ -152,7 +153,7 @@ export class Controller {
       recovered = await this.platform.findPublication(state);
       if (recovered) publication = await this.platform.pullRequest(recovered);
       // An open PR still needs the idempotent review and check before normal publication can finish.
-      if (!recovered || publication !== 'open' || terminalPhases.includes(state.phase) || !issue.open || !issue.labeled) {
+      if (!recovered || publication !== 'open' || terminalPhases.includes(state.phase) || intakeCancelled) {
         state.prNumber = recovered;
         delete state.publishIntent;
         await this.platform.save(record);
@@ -179,7 +180,7 @@ export class Controller {
       if (await this.stopIfClosed(record, disposition)) return;
       if (state.locks) await this.syncLocks(record, disposition);
     }
-    if (!issue.open || !issue.labeled) {
+    if (intakeCancelled) {
       if (state.phase !== 'cancelled') await this.interrupt(record, 'cancelled');
       await this.status(state);
       return;

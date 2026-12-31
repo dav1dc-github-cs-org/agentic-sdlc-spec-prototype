@@ -13,7 +13,8 @@ usage() {
 Usage: scripts/sdlc-target-setup.sh --target OWNER/REPO [options]
 
 Checks a target repository against this control plane and prepares it for intake. Without --apply the
-script only reads from GitHub and lists the changes it would make.
+script only reads from GitHub and lists the changes it would make. A legacy single-label caller
+reports "upgrade available". Run with --apply to propose a two-label caller at the same pin.
 
 Options:
   --target OWNER/REPO   target repository (required)
