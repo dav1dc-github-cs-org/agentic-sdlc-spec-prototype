@@ -4202,7 +4202,7 @@ test('comment intake persists the initiating writer, progresses without a label 
   assert.equal(platform.dispatched.length, 1);
 });
 
-test('a target comment build resumes after interruption without an intake label', async () => {
+test('a target comment build resumes after interruption and a target writer\'s refused command gets a reply', async () => {
   const platform = new ForeignPlatform();
   platform.input.labeled = false;
   const controller = new Controller(platform, specPolicy, undefined, true);
@@ -4221,8 +4221,14 @@ test('a target comment build resumes after interruption without an intake label'
   assert.equal(platform.stored!.state.phase, 'awaiting_approval');
   const second = buildCommentEvent(platform, '/sdlc build Another');
   await controller.tick(123, undefined, second);
-  assert.equal(platform.outputs.has(`comment:${second.commentId}`), false);
+  assert.match(platform.outputs.get(`comment:${second.commentId}`)!, /^Command rejected: /);
   assert.equal(platform.stored!.state.build?.name, 'Release-1');
+  const fresh = new ForeignPlatform();
+  fresh.input.labeled = false;
+  const invalid = buildCommentEvent(fresh, '/sdlc build bad name');
+  await new Controller(fresh, specPolicy, undefined, true).tick(123, undefined, invalid);
+  assert.match(fresh.outputs.get(`comment:${invalid.commentId}`)!, /^Command rejected: .*post the corrected command in a new comment\.$/);
+  assert.equal(fresh.stored, undefined);
 });
 
 test('comment intake ignores non-writers, edited or deleted comments, closed issues and disabled spec mode', async () => {

@@ -137,7 +137,8 @@ repository writer for **every** command.
 Issue authorship does not grant build access. `/sdlc build [name]` cannot
 start or resume work on an existing record. In the spec-enabled control
 repository, a writer can post it on a new open issue without a build label.
-Registered targets still use label intake.
+A registered target accepts it through an authenticated comment receipt when
+it has the version 2 caller. Older callers keep label intake.
 See the [authority matrix](docs/spec-driven.md#command-and-authority-matrix).
 
 In spec mode, the [build form](.github/ISSUE_TEMPLATE/agentic-build.yml)

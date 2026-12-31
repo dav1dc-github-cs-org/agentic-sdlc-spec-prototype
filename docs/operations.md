@@ -870,7 +870,11 @@ The version 2 caller also accepts `/sdlc build [name]` in a new comment on an
 open issue with no lifecycle. Both build routes require spec mode and current
 write access. The label route requires the matching label. The comment route
 requires an unedited comment on the same issue and no label. The controller
-uses the live comment text, not the receipt. Before changing the pin,
+uses the live comment text, not the receipt. A mismatch or a missing write
+permission gets no reply. A writer's malformed command, or a command on an
+existing lifecycle, gets one `Command rejected` reply. Comment receipts use
+their own cursor capacity and inspection budget, so they cannot delay label
+intake. Before changing the pin,
 [drain old receipts](target-setup.md#upgrading-the-receipt-pin) and coordinate
 the caller and registry changes. Verify reports **upgrade available** for old
 callers and pins.

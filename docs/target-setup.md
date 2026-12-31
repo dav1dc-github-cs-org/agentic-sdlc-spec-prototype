@@ -425,7 +425,13 @@ Verification checks its exact spelling after the caller upgrade.
 A version 2 pin and its matching caller also accept `/sdlc build [name]`
 in a new comment on an open issue with no lifecycle. No label is necessary.
 The controller reads the comment again and rejects a missing, edited, or
-unauthorized command without a reply. The control policy still needs `spec`,
+unauthorized command without a reply. After that check, a writer's malformed
+command, or a command on an issue that already has a lifecycle, gets one
+`Command rejected` reply, as in the control repository. When the controller
+refuses a command, it also refuses that author's older commands. If the
+author gets write access later, they post the command again in a new comment.
+Comment receipts have their own cursor capacity and inspection budget, so a
+flood of comments cannot delay label intake. The control policy still needs `spec`,
 and the target entry needs `spec: true`. The [build freeze](spec-driven.md#build)
 checks both constitutions before it starts a job. The pilot can keep the label route.
 
@@ -459,7 +465,7 @@ post the build command in a new comment.
 
 To roll back to label-only intake, drain again and restore the old caller and
 its pin. Keep the current controller: an older controller does not read the
-new comment cursor field.
+new comment cursor fields.
 
 ## Disabling and Removing a Target
 

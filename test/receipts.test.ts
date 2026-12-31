@@ -276,29 +276,74 @@ test('a comment receipt cannot start a build for a mismatched live comment or ca
   }
 });
 
-test('comment cursor preserves a rejection through cursor pressure and later permission changes', async () => {
-  const commentRuns = Array.from({ length: 999 }, (_, index) =>
-    ({ id: index + 1000, commentId: index + 100, createdAt: commentAt }));
-  const options = { runs: [run(601, { event: 'issue_comment' })], caller: commentCaller, policy: specPolicy,
-    archives: { 601: archive(commentReceipt()) } };
+test('comment decisions have their own cursor capacity and budget, so they never hold back label intake', async () => {
   const selected = target({ spec: true });
-  const cursor = { schemaVersion: 1, targetId: 42, since: '2026-09-10T11:00:00Z', processed: [], commentRuns };
-  const rejected = fixture({ ...options, cursor, permission: 'read' });
-  assert.equal((await pollReceipts(rejected.github, rejected.controller, selected, template, now))[0]?.outcome, 'rejected');
-  const fullCursor = rejected.saved[0]!.content;
-  const retry = fixture({ ...options, cursor: fullCursor });
-  assert.deepEqual(await pollReceipts(retry.github, retry.controller, selected, template, now), []);
-  assert.deepEqual(retry.ticks, []);
-  const full = fixture({ ...options, cursor: fullCursor, runs: [run(602, { event: 'issue_comment' })] });
-  assert.match((await pollReceipts(full.github, full.controller, selected, template, now))[0]!.reason, /cursor is full/);
-  assert.deepEqual(full.ticks, []);
-  const expired = fixture({ ...options, cursor: { ...cursor,
-    commentRuns: [{ id: 600, commentId: 17, createdAt: '2026-09-09T11:59:59Z' }, ...commentRuns] }, runs: [
-    ...options.runs, run(600, { event: 'issue_comment', created_at: '2026-09-09T11:59:59Z' }),
-  ] });
-  assert.deepEqual((await pollReceipts(expired.github, expired.controller, selected, template, now)).map(item => item.outcome), ['accepted']);
-  assert.equal((expired.saved[0]!.content.commentRuns as unknown[]).length, 1000);
-  assert.deepEqual(expired.saved[0]!.content.processed, []);
+  const filler = Array.from({ length: 1000 }, (_, index) => ({ id: index + 1000, commentId: index + 100, createdAt: commentAt }));
+  const cursor = { schemaVersion: 1, targetId: 42, since: '2026-09-10T11:00:00Z', processed: [], commentRuns: filler };
+  const label = fixture({ runs: [run(800, { event: 'issue_comment' }), run(801)], caller: commentCaller, policy: specPolicy,
+    archives: { 800: archive(commentReceipt()) }, permission: 'read', cursor });
+  const outcomes = await pollReceipts(label.github, label.controller, selected, template, now);
+  assert.deepEqual(outcomes.map(item => [item.runId, item.outcome]), [[800, 'deferred'], [801, 'accepted']]);
+  assert.match(outcomes[0]!.reason, /cursor is full/);
+  assert.equal(label.ticks.length, 1);
+  assert.equal((label.saved[0]!.content.commentRuns as unknown[]).length, 1000);
+  const flood = Array.from({ length: maxInspectedRuns + 1 }, (_, index) => run(900 + index, { event: 'issue_comment' }));
+  const busy = fixture({ runs: [...flood, run(1000)], caller: commentCaller, policy: specPolicy });
+  const results = await pollReceipts(busy.github, busy.controller, selected, template, now);
+  assert.equal(results.find(item => item.runId === 1000)?.outcome, 'accepted');
+  assert.match(results.find(item => item.runId === 900 + maxInspectedRuns)!.reason, /budget/);
+});
+
+test('a refused comment stays refused after a permission change, with one cursor entry per author', async () => {
+  const selected = target({ spec: true });
+  const options = { runs: [run(601, { event: 'issue_comment' }), run(602, { event: 'issue_comment' })], caller: commentCaller,
+    policy: specPolicy, archives: { 601: archive(commentReceipt()), 602: archive(commentReceipt()) } };
+  const rejected = fixture({ ...options, permission: 'read' });
+  assert.deepEqual((await pollReceipts(rejected.github, rejected.controller, selected, template, now)).map(item => item.outcome),
+    ['rejected', 'ignored']);
+  assert.deepEqual(rejected.saved[0]!.content.refused, [{ author: 'maintainer', before: commentAt }]);
+  // The run records leave the cursor with the scan window; only the per-author watermark remains.
+  const later = new Date('2026-09-10T13:00:00Z');
+  const moved = fixture({ ...options, runs: [], cursor: rejected.saved[0]!.content });
+  await pollReceipts(moved.github, moved.controller, selected, template, later);
+  assert.equal(moved.saved[0]!.content.commentRuns, undefined);
+  assert.deepEqual(moved.saved[0]!.content.refused, [{ author: 'maintainer', before: commentAt }]);
+  const granted = fixture({ ...options, runs: [run(603, { event: 'issue_comment', created_at: '2026-09-10T12:30:00Z' })],
+    archives: { 603: archive(commentReceipt()) }, cursor: { ...moved.saved[0]!.content, since: '2026-09-10T12:00:00Z' } });
+  const outcome = await pollReceipts(granted.github, granted.controller, selected, template, later);
+  assert.deepEqual(outcome.map(item => [item.outcome, item.reason]), [['rejected', 'a command from this author at or after this comment was refused']]);
+  assert.deepEqual(granted.ticks, []);
+  assert.equal(granted.requests.some(request => request.includes('/permission')), false);
+});
+
+test('comment receipts from one author are decided in order and the refused-author record fails closed', async () => {
+  const selected = target({ spec: true });
+  const pending = fixture({ runs: [run(601, { event: 'issue_comment', status: 'in_progress' }), run(602, { event: 'issue_comment' }), run(603)],
+    caller: commentCaller, policy: specPolicy, archives: { 602: archive(commentReceipt()) }, permission: 'read' });
+  const order = await pollReceipts(pending.github, pending.controller, selected, template, now);
+  assert.deepEqual(order.map(item => [item.runId, item.outcome]), [[601, 'deferred'], [602, 'deferred'], [603, 'accepted']]);
+  assert.match(order[1]!.reason, /earlier comment receipt from this author/);
+  const refused = Array.from({ length: 1000 }, (_, index) => ({ author: `user${index}`, before: commentAt }));
+  const full = fixture({ runs: [run(601, { event: 'issue_comment' }), run(602)], caller: commentCaller, policy: specPolicy,
+    archives: { 601: archive(commentReceipt()) },
+    cursor: { schemaVersion: 1, targetId: 42, since: '2026-09-10T11:00:00Z', processed: [], refused } });
+  const outcomes = await pollReceipts(full.github, full.controller, selected, template, now);
+  assert.deepEqual(outcomes.map(item => [item.runId, item.outcome]), [[601, 'deferred'], [602, 'accepted']]);
+  assert.match(outcomes[0]!.reason, /refused-author record is full/);
+  assert.equal(full.ticks.length, 1);
+});
+
+test('a writer\'s invalid build command reaches the controller for a reply and is not a refusal watermark', async () => {
+  const selected = target({ spec: true });
+  const body = '/sdlc build bad name';
+  const hash = createHash('sha256').update(body).digest('hex');
+  const context = fixture({ runs: [run(601, { event: 'issue_comment' })], caller: commentCaller, policy: specPolicy,
+    archives: { 601: archive(commentReceipt({ comment: { id: 17, author: 'maintainer', createdAt: commentAt, bodyHash: hash } })) },
+    comment: { ...liveComment, body } });
+  const outcomes = await pollReceipts(context.github, context.controller, selected, template, now);
+  assert.deepEqual(outcomes.map(item => [item.outcome, item.reason]), [['rejected', 'the build command is invalid']]);
+  assert.equal(context.ticks[0]?.comment?.command.kind, 'invalid');
+  assert.equal(context.saved[0]!.content.refused, undefined);
 });
 
 test('an authenticated receipt starts intake once and its replay is skipped', async () => {

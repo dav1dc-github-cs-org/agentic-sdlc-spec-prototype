@@ -2287,7 +2287,8 @@ a gate; being near the cap alone must not invalidate a completed review.
 | Registered foreign targets | 100 |
 | Target receipt lookback | 24 hours; older receipts are never accepted |
 | Target receipts inspected per reconciliation | 50; the rest are deferred |
-| Receipt cursor per target | 1,000 run decisions; final comment decisions take priority until they expire |
+| Receipt cursor per target | 1,000 label run decisions, 1,000 comment run decisions, and 1,000 refused-author watermarks, each a separate limit |
+| Comment receipts inspected per reconciliation | 50, separate from the label budget |
 | Receipt artifact retention and size | 3 days requested; 1,000,000 bytes |
 | Target source bundle | 256 MiB, with full history of the registered commits |
 | Source job timeout and source artifact retention | 10 minutes; 1 day requested |
@@ -2353,8 +2354,11 @@ Before intake, the controller gets the comment and issue from GitHub. It
 requires an open issue that is not a PR, a matching issue and comment author,
 an unedited comment, a body digest that matches the creation event, and current
 write access. It parses only the live comment text. A mismatch starts no
-lifecycle and gets no reply. A valid start acquires
-the target build lock and does not require the issue to have a label.
+lifecycle and gets no reply. After these checks pass, a target writer gets the
+same replies as in the control repository: a malformed build command or a
+build command on an existing lifecycle gets one `Command rejected` comment. A
+valid start acquires the target build lock and does not require the issue to
+have a label.
 
 <!-- mermaid-checked: quoted participant aliases, closed conditional blocks -->
 ```mermaid
@@ -2394,14 +2398,22 @@ sequenceDiagram
         end
       end
     end
-  CriControl->>CriState: Record decided runs and accepted comment IDs by compare-and-swap
+  CriControl->>CriState: Record decided runs, comment IDs, and refused-author watermarks by compare-and-swap
 ```
 
 The cursor at `targets/<repository-id>/intake.json` on the state branch records the
-scan window start and the run IDs already decided in it. Final comment
-decisions, including refusals, stay in the cursor for the full lookback. If
-those decisions fill the cursor, new comment receipts wait instead of replacing
-an earlier decision. A lifecycle is created
+scan window start and the run IDs already decided in it. Label runs and comment
+runs have separate capacities and separate inspection budgets, so comment
+traffic cannot delay label intake. Comment run decisions, with their comment
+IDs for deduplication, stay while their runs are in the scan window. A final
+comment refusal also sets a watermark for its author: the creation time of the
+refused comment, kept for the lookback. A comment from that author created at
+or before the watermark is refused without a new permission check, so a later
+permission change cannot revive it. The cursor keeps one watermark per author,
+not one entry per refused comment. Comment receipts from one author are decided
+in run order: when one is deferred, later ones from that author wait. If the
+comment capacity or the watermark capacity is full, only new comment receipts
+wait; label receipts continue. A lifecycle is created
 before its run is recorded, so an interruption repeats an idempotent tick instead
 of losing intake. Rejected runs are recorded and never revisited. Incomplete runs,
 receipts whose artifact is not visible yet, inspection-budget overflow, and failed

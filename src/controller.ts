@@ -155,7 +155,6 @@ export class Controller {
           if (!issue.open) return;
         }
         if (command.kind === 'invalid' || record) {
-          if (this.platform.target) return;
           const reason = command.kind === 'invalid' ?
             `${command.reason} Edited comments are not read, so post the corrected command in a new comment.` :
             commandRefusal(record!.state, 'build', 'maintainer', this.policy);

@@ -1085,7 +1085,8 @@ the issue author. A non-writer's build command gets no reply or state change.
 Bind a valid start to the open issue's title and body at that time. Reject
 `build` on an existing lifecycle, even when paused. Never interpret it as
 `resume` or `retry`. On a registered target, the controller ignores mismatched
-comment receipts without a reply.
+comment receipts without a reply. A target writer's refused build command gets
+the same `Command rejected` reply as in the control repository.
 
 The table covers existing records. A writer can revise or cancel a refused
 build. For `spec_baseline_defect`, a writer can also retry the freeze after
