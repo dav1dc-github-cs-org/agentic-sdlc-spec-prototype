@@ -372,17 +372,29 @@ These are load-bearing and currently unverified or only partially verified:
 
 ## Spec variant pilot
 
-These are hypotheses and measurements to collect in a registered target. They
-are not results from the delivery runs above. Use the label route and collect
-evidence from issue status, accepted job records, and the reviewed PR head.
-Report missed events, incomplete accounting, and work stopped before merge
+**Status: not run.** Enter results here after the approved
+[registered target pilot](pilot-spec-driven.md). The earlier delivery runs do
+not count as spec pilot results. Use the label route and keep links to issue
+status, registered jobs and receipts, and the reviewed PR head.
+
+### Results to record
+
+| Result | Pending evidence |
+| --- | --- |
+| Setup | Target ID, control revision, approved enablement, caller and check pins, and ruleset verification. |
+| Scenario outcomes | One row per scenario and trial: number, date, expected and observed outcome, pass/fail/not run, target issue, PR/head, and evidence links. Keep deliberately induced failures separate. |
+| Lifecycle measurements | One row per spec change or build: issue, disposition, credits, runner minutes, jobs by role, repair rounds, scope counts, traceability, human spec PR review time, unchanged tests, mutable grants, and observed models. Use the runbook's sources and mark unknowns. |
+| Drift and locks | Normal and forced trial counts: total builds, exposed builds, pre-publication blocks, stale open PRs, stale credited merges, lock refusals and delays, recovery time, and debt before and after. Link to the exact spec and merge SHAs. |
+| Human browser checks | Browser and device versions, tested head, steps, actual results, and any pending checks. |
+
+Record missed events, incomplete accounting, and work stopped before merge
 separately from successful work.
 
 | Hypothesis | Measurement |
 | --- | --- |
 | Separate spec approval exposes incorrect requirements before coding. | Count spec revisions and review findings on requirements before merge. Compare with requirement-related rework during builds. Record defects found after merge separately. |
 | A spec change costs less to revise than an implementation. | Record agent job count, credits, and elapsed time per spec change, build, and repair. Start with three agent jobs for an unrepaired spec change: research, write, and analyze. Report check jobs and retries separately. |
-| Incremental builds reduce work without losing unbuilt requirements. | Build two changed features in successive partial builds from the same spec. Check selected and unselected requirement debt after each merge. Compare scope size, tasks, credits, and elapsed time. Do not use the PR change-record list as a scope measure. |
+| Incremental builds reduce work without losing unbuilt requirements. | Compare the first full-scope build with the incremental build. Check selected and unselected debt in the later partial build. Compare scope size, tasks, credits, and elapsed time. Do not use the PR change-record list as a scope measure. |
 | The freeze, locks, and traceability expose stale or incomplete work. | Count lock refusals, stale snapshots, and missing, failing, or retired test annotations; record where each was detected. Record recovery time and which cases required revision. Include a human spec edit and cancellation with an open PR. |
 | Review and deterministic checks add different evidence. | Record model identities when available, findings by stage, the exact head each gate checked, and defects found in human review. Exercise a long requirement and a scope that exceeds a build bound. |
 
